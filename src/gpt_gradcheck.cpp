@@ -17,7 +17,6 @@
 
 #include <array>
 #include <cmath>
-#include <cstdlib>
 #include <iostream>
 #include <random>
 #include <string>
@@ -57,15 +56,10 @@ namespace
 // 用当前参数前向，返回 L = Σ logits*go
 Scalar eval_loss(ComputeEngine& engine, GPTModel& model, const Tensor& input, const Tensor& go)
 {
-    auto y = model.forward(input);
-    if (!y)
-    {
-        std::cerr << "  [eval] forward failed: " << y.error().message << "\n";
-        std::abort();
-    }
-    auto y_m = engine.to_matrix(*y);
-    auto go_m = engine.to_matrix(go);
-    return dot(*y_m, *go_m);
+    const Tensor y = EX_UNWRAP(model.forward(input), "eval_loss: model.forward");
+    const Matrix y_m = EX_UNWRAP(engine.to_matrix(y), "eval_loss: to_matrix(y)");
+    const Matrix go_m = EX_UNWRAP(engine.to_matrix(go), "eval_loss: to_matrix(go)");
+    return dot(y_m, go_m);
 }
 
 
@@ -143,11 +137,24 @@ int main(int argc, char* argv[])
     for (int i = 1; i < argc; ++i)
     {
         std::string a = argv[i];
-        if (a == "--tol" && i + 1 < argc) tol = static_cast<Scalar>(std::atof(argv[++i]));
+        if (a == "--tol" && i + 1 < argc)
+        {
+            auto v = exstl::parse_number<Scalar>(argv[++i]);
+            EX_EXIT(v, 1, "无效 --tol\n");
+            tol = *v;
+        }
         else if (a == "--layers" && i + 1 < argc)
-            num_layers = static_cast<std::size_t>(std::atoi(argv[++i]));
+        {
+            auto v = exstl::parse_number<std::size_t>(argv[++i]);
+            EX_EXIT(v, 1, "无效 --layers\n");
+            num_layers = *v;
+        }
         else if (a == "--batch" && i + 1 < argc)
-            batch = static_cast<std::size_t>(std::atoi(argv[++i]));
+        {
+            auto v = exstl::parse_number<std::size_t>(argv[++i]);
+            EX_EXIT(v, 1, "无效 --batch\n");
+            batch = *v;
+        }
         else if (a == "--pos-enc" && i + 1 < argc) pos_enc_name = argv[++i];
         else if (a == "--gpu") use_gpu = true;
         else if (a == "--help")

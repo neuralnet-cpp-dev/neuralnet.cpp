@@ -62,8 +62,7 @@ void write_file(const std::string& path, const std::string& bytes)
 }
 
 // 生成小数据集（BPE 词表内嵌；train 8 docs / test 2 docs）
-std::string make_dataset(const nn::BPETokenizer& tok, const std::string& path,
-                         std::size_t vocab_size)
+std::string make_dataset(const nn::BPETokenizer& tok, const std::string& path)
 {
     std::vector<std::string> docs;
     std::size_t pos = 0;
@@ -95,31 +94,10 @@ std::string make_dataset(const nn::BPETokenizer& tok, const std::string& path,
     EX_ASSERT_ALWAYS(wr, "text_trainer_test: write_nndataset 失败");
     write_file(path,
                nn::write_file_label(nn::NNDATASET_MAGIC, nn::NNDATASET_FILE_VERSION) + oss.str());
-    (void)vocab_size;
     return path;
 }
 
-[[nodiscard]] std::vector<nn::Scalar> params_snapshot(nn::ComputeEngine& eng, nn::Model& model)
-{
-    std::vector<nn::Scalar> out;
-    for (auto& t : model.parameters())
-    {
-        auto m = eng.to_matrix(t.get(), nn::Precision::F32);
-        EX_ASSERT_ALWAYS(m, "params_snapshot: to_matrix failed");
-        for (auto v : m->span())
-            out.push_back(v);
-    }
-    return out;
-}
-
-[[nodiscard]] double l1_move(const std::vector<nn::Scalar>& a, const std::vector<nn::Scalar>& b)
-{
-    double s = 0;
-    const std::size_t n = std::min(a.size(), b.size());
-    for (std::size_t i = 0; i < n; ++i)
-        s += std::fabs(a[i] - b[i]);
-    return s;
-}
+// snapshot_params / l1_move 收敛于 test_common.hpp（snapshot_params）。
 
 struct Fixture
 {
@@ -139,7 +117,7 @@ struct Fixture
     nn::BPETokenizer tok;
     const auto tr = tok.train(kCorpus, tcfg);
     EX_ASSERT_ALWAYS(tr, "text_trainer_test: tokenizer 训练失败");
-    f.dataset_path = make_dataset(tok, dir + "/trainer.nndataset", tcfg.vocab_size);
+    f.dataset_path = make_dataset(tok, dir + "/trainer.nndataset");
     f.spec = nn::make_gpt_spec(tok.vocab_size(), /*d_model=*/16, /*seq_len=*/8,
                                /*heads=*/2, /*d_ff=*/32, /*layers=*/1);
     return f;
@@ -189,7 +167,7 @@ void test_fit_end_to_end(const std::string& dir)
     }();
 
     nn::TrainingSession session = make_session(f);
-    auto before = params_snapshot(*f.engine, session.model());
+    auto before = snapshot_params(*f.engine, session.model());
 
     nn::TextTrainConfig cfg = default_cfg(session);
     cfg.identity.path = f.dataset_path;   // 调用方已算好身份：检查工厂不重算 sha
@@ -234,7 +212,7 @@ void test_fit_end_to_end(const std::string& dir)
     CHECK(text.find("test_loss=") != std::string::npos, "有 test 子集时打印测试 loss");
     CHECK(text.find("样本数") != std::string::npos, "打印样本数（不是 step 数）");
 
-    const auto after = params_snapshot(*f.engine, trainer.session().model());
+    const auto after = snapshot_params(*f.engine, trainer.session().model());
     CHECK(l1_move(before, after) > 1e-6, "fit 后参数确实移动");
 }
 

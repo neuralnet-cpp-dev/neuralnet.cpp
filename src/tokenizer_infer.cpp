@@ -116,6 +116,8 @@ Config parse_args(int argc, char* argv[])
 }
 
 // ==================== 解析 token IDs 字符串 ====================
+// 无效分段（非数字）：告警到 stderr 后跳过——静默丢弃会让解码结果悄悄少 token，
+// 用户看不出是输入错误还是分词器行为。
 std::vector<std::size_t> parse_ids(const std::string& s)
 {
     std::vector<std::size_t> ids;
@@ -131,6 +133,8 @@ std::vector<std::size_t> parse_ids(const std::string& s)
         if (token.empty()) continue;
         auto v = exstl::parse_number<std::size_t>(token);
         if (v) ids.push_back(*v);
+        else
+            std::cerr << "[警告] 忽略无效 token id: \"" << token << "\"（解码结果将少这一项）\n";
     }
     return ids;
 }
@@ -222,14 +226,12 @@ std::size_t utf8_char_count(std::string_view s) noexcept
 
 } // namespace
 
-void longest_lines_mode(const nn::Tokenizer& tokenizer, const std::string& path, std::size_t top_n)
+// 打开文件失败经 Result 上抛（本文件只有 main 转退出码），不在此终止进程
+exstl::Result<void> longest_lines_mode(const nn::Tokenizer& tokenizer, const std::string& path,
+                                       std::size_t top_n)
 {
     std::ifstream in(path, std::ios::binary);
-    if (!in)
-    {
-        std::cerr << "打开文件失败: " << path << '\n';
-        std::exit(1);
-    }
+    if (!in) EX_FAIL("打开文件失败: " + path);
 
     struct LineStat
     {
@@ -280,7 +282,7 @@ void longest_lines_mode(const nn::Tokenizer& tokenizer, const std::string& path,
     if (line_no == 0)
     {
         std::cout << "文件为空: " << path << '\n';
-        return;
+        return {};
     }
 
     // 堆弹出顺序是升序 → 反转成降序排行榜
@@ -335,6 +337,7 @@ void longest_lines_mode(const nn::Tokenizer& tokenizer, const std::string& path,
         std::cout << "   文本: \"" << preview << (truncated ? "...\"" : "\"") << '\n';
     }
     std::cout << std::flush;
+    return {};
 }
 
 // ==================== 主函数 ====================
@@ -383,7 +386,7 @@ int main(int argc, char* argv[])
     // ── 文本文件（位置参数）→ 自动统计最长行 token 数 ──────────
     if (!cfg.text_path.empty())
     {
-        longest_lines_mode(*tokenizer, cfg.text_path, cfg.top);
+        EX_EXIT(longest_lines_mode(*tokenizer, cfg.text_path, cfg.top), 1);
         return 0;
     }
 
@@ -404,7 +407,7 @@ int main(int argc, char* argv[])
                   << static_cast<double>(text_result->size()) / ids.size() << " bytes/token\n";
         std::cout << '\n';
         // 自动附加最长行 token 统计
-        longest_lines_mode(*tokenizer, cfg.encode_file, cfg.top);
+        EX_EXIT(longest_lines_mode(*tokenizer, cfg.encode_file, cfg.top), 1);
         return 0;
     }
 

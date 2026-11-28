@@ -19,7 +19,6 @@
 #include "compute_engine.hpp"
 #include "compute_tensor.hpp"
 #include "named_tensor_set.hpp"
-#include "model_spec.hpp"
 #include <neuralnet.cpp/precision.hpp>
 #include "tensor_schema.hpp"
 #include "expr_dsl.hpp"
@@ -59,6 +58,29 @@ inline void nn_dbg_scan(const char*, ComputeEngine&, const Tensor&) noexcept {}
 
 // ══════════════════════════════════════════════════════════════════════════
 // Layer — 引擎化计算层基类
+//
+// 本类成员**按协议分节**（节标号见类体内 §N 小标题），加新协议的落点是追加
+// 新节或落到既有节的对应小节，不要塞进前几节：
+//   §1 引擎绑定生命周期    BindingState / engine_ / engine_ref / init / init_impl
+//   §2 精度 profile 与能力校验  p_ / set_precision_profile / precision_support /
+//                          check_precision_support_ / check_param_precision_ /
+//                          precision_slot_error_
+//   §3 具名多输出协议      output_schema / forward_named / backward_named（docs 31 RL-0）
+//   §4 参数形态协议 v7     parameters / param_gradients / param_count /
+//                          export_param / import_param / param_children /
+//                          own_param_count_ / dense_entry_ / import_into_ /
+//                          grad_buffers_allocated（docs 23 §2.2）
+//   §5 参数收集工具        collect_refs / collect_block_refs_
+//   §6 Pre-Norm 残差共享件  prenorm_residual_forward_ / prenorm_residual_backward_
+//   §7 训练模式与缓存      zero_grad / set_training / extra_state /
+//                          set_flush_interval / set_doc_ids / checkpoint_mode* /
+//                          clear_cache / activation_cache / forward_recompute /
+//                          recompute_supported
+//   §8 检查点与 offload 钩子  set_checkpoint_every / set_activation_offload /
+//                          offload_ram_bytes（实际搬运在下方 ActivationOffloader）
+//
+// 分节只声明协议归属，与访问控制正交：protected/public 仍按"子类要实现什么 vs
+// 调用方要用什么"切。
 // ══════════════════════════════════════════════════════════════════════════
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -261,6 +283,7 @@ struct ParamEntry
 class Layer
 {
 public:
+    // ── §1 引擎绑定生命周期 ────────────────────────────────────────────
     // 层与引擎的绑定状态（显式状态机）。
     // 不用"engine_ 指针非空"推断：那既分不清"从未绑定 / init 失败 / 已就绪"，
     // 也分不清"绑定成功"与"引擎已销毁"。
@@ -324,7 +347,7 @@ public:
     // 诊断只能靠 file:line）。各层 override 返回自己的名字；复合层返回自身名。
     [[nodiscard]] virtual const char* layer_name() const noexcept { return "Layer"; }
 
-    // ── D7：精度配置注入（§9.2）─────────────────────────────────────────
+    // ── §2 精度 profile 注入（D7，§9.2）──────────────────────────────
     // virtual：复合层/持有辅助对象（RoPE、位置编码器）的层需要把 profile 继续
     // 下传（否则辅助对象内的 DSL 求值退回 F32，静默丢掉 f16 存储收益）。
     //
@@ -352,7 +375,7 @@ public:
     }
     [[nodiscard]] const PrecisionProfile& precision_profile() const noexcept { return p_; }
 
-    // ── 层能力声明（R1，§4.2）──────────────────────────────────────────
+    // ── §2 层能力声明（R1，§4.2）────────────────────────────────────
     // 默认 = 现状（f16/f32 × 四槽）→ 既有层零改动。声明支持的层 override。
     [[nodiscard]] virtual PrecisionSupport precision_support() const
     { return PrecisionSupport::rounding_all_slots(); }
@@ -362,7 +385,7 @@ public:
 
     [[nodiscard]] virtual exstl::Result<Tensor> backward(const Tensor& grad_output) = 0;
 
-    // ── 具名多输出协议（docs/internal/31 RL-0）─────────────────────────────
+    // ── §3 具名多输出协议（docs/internal/31 RL-0）──────────────────────
     // 默认层是单端口 "output"；复合层（OutputBundleLayer）覆盖下列入口。
     // 不接受 schema 的重载只供单层直接使用；序列中的最后一层由 Model 把
     // ModelSpec 中登记的 schema 显式传入。
@@ -420,7 +443,7 @@ public:
     [[nodiscard]] virtual std::vector<TensorRef> parameters() { return {}; }
     [[nodiscard]] virtual std::vector<TensorRef> param_gradients() { return {}; }
 
-    // ── 参数形态协议（v7；取代 dynamic_cast 与 sub_layers）────────────────
+    // ── §4 参数形态协议（v7；取代 dynamic_cast 与 sub_layers）───────────
     // `index` = 本层（含子层）参数扁平顺序中的下标，与 `parameters()` **同序**。
     //   · 叶子层：默认实现（Dense 直取 `parameters()[index]`）；
     //   · 复合层：默认实现按 `param_children()` 顺序转发（与 `parameters()`
@@ -531,7 +554,7 @@ protected:
         return engine_ref().cast_into(e.payload, dst);
     }
 
-    // ── 复合层参数收集（消除各复合层 parameters()/param_gradients() 的同构级联）──
+    // ── §5 复合层参数收集（消除各复合层 parameters()/param_gradients() 的同构级联）
     // 按实参顺序拼接若干列表；实参可以是 `Tensor`（隐式变成单元素）或
     // `std::vector<TensorRef>`（子层级联结果）。用法：
     //     return collect_refs(token_emb_, pos_encoder_->parameters(),
@@ -570,7 +593,7 @@ protected:
         return out;
     }
 
-    // ── Pre-Norm 残差块反向（GPTBlock / TransformerEncoderLayer / RAPTBlock 共用）──
+    // ── §6 Pre-Norm 残差块反向（GPTBlock / TransformerEncoderLayer / RAPTBlock 共用）
     // 前向：x2 = x1 + sub1(norm1(x))；out = x2 + sub2(norm2(x2))
     // 反向：grad_s2  = sub2.bwd(grad_out)
     //       grad_x2  = grad_out + norm2.bwd(grad_s2)     ← 残差 2 分流
@@ -595,7 +618,7 @@ protected:
                             grad_x2->cols(), add_prec);
     }
 
-    // ── Pre-Norm 残差块前向的一个残差分支 ─────────────────────────────────
+    // ── §6 Pre-Norm 残差块前向的一个残差分支 ────────────────────────────
     // 返回 x + sub(norm(x))（GPT/Transformer/RAPT 三块的两个残差分支共用）。
     //   add_prec 同上：显式传以保持各块历史精度行为逐位不变。
     [[nodiscard]] static exstl::Result<Tensor> prenorm_residual_forward_(ComputeEngine& engine,
@@ -608,6 +631,7 @@ protected:
     }
 
 public:
+    // ── §7 训练模式与缓存 ──────────────────────────────────────────────
     // 梯度清零（每个训练 step 开始前调用）
     [[nodiscard]] virtual exstl::Result<void> zero_grad()
     {
@@ -637,6 +661,7 @@ public:
     // 非可学习状态收集（默认空，BatchNorm 的 running 统计量等需要 override）
     [[nodiscard]] virtual std::vector<TensorRef> extra_state() { return {}; }
 
+    // ── §1 init（引擎绑定的公共 NVI 入口；init_impl 在类尾 §1 续）────────
     // 引擎相关初始化（创建/上传权重张量），替换构造函数中的 EX_ASSERT 模式。
     // **NVI（M6 段 C）**：公共入口负责绑定 engine_，各层 override `init_impl`
     //（层代码不感知绑定，改名由编译器穷尽驱动：`init(...) override` → `init_impl`）。
@@ -693,7 +718,7 @@ public:
         return init(*engine);
     }
 
-    // ── P1-6 R2：参数存储精度自检（2026-10-14）────────────────────────────
+    // ── §2 参数存储精度自检（P1-6 R2，2026-10-14）──────────────────────
     // `init` 之后逐个校验"层声明的 param 槽"与"参数张量的实际存储精度"一致。
     // 防的是一类**静默降级**：层把权重/梯度硬编码成 `Precision::F32`（或忘了
     // 用 `p_.param`），于是 `--f16` 下该层参数仍是 f32 —— 训练照跑、数值也不会
@@ -720,7 +745,7 @@ public:
     }
 
 protected:
-    // ── 能力校验实现：把 profile 的四个槽逐个对照 precision_support() ────────
+    // ── §2 能力校验实现：把 profile 的四个槽逐个对照 precision_support() ──
     [[nodiscard]] exstl::Result<void> check_precision_support_() const
     {
         const PrecisionSupport sup = precision_support();
@@ -744,6 +769,7 @@ protected:
     }
 
 public:
+    // ── §7 检查点 / 缓存钩子（训练模式与缓存的续节；契约见上方 §7）──────
     // 梯度检查点（激活重计算）契约 ──────────────────────────────────
     // checkpoint_mode_ = true 时，forward 不保留中间激活（供 L1 激活重计算）；
     // forward_recompute 重算 forward 并重建缓存（供 backward 使用）。
@@ -782,10 +808,12 @@ public:
     }
 
 protected:
+    // ── §1 init_impl（各层 override 点；公共入口见上方 init）──────────────
     // 各层的初始化实现（原 `init(ComputeEngine&)` override 全部改名至此）
     [[nodiscard]] virtual exstl::Result<void> init_impl(ComputeEngine& /*engine*/) { return {}; }
 
 public:
+    // ── §8 检查点与 offload 钩子（实际搬运在下方 ActivationOffloader）────
     // 梯度检查点粒度（默认 0 = 不启用；由 GPTModel 等 override）
     virtual void set_checkpoint_every(std::size_t /*stride*/) {}
 

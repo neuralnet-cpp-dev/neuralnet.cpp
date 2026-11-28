@@ -1280,38 +1280,44 @@ inline constexpr OptimizerMeta kOptimizerTable[] = {
 
 // ── 优化器工厂函数 ────────────────────────────────────────────────────────
 // 根据名称创建对应优化器（名单与校验口径见上方 kOptimizerTable）。
-// 未知名称返回 nullptr，由调用方处理。
+// 未知名 → 错误通道（消息带 optimizer_names()，不返回空指针）。
 // precision：模型级精度配置（§9.1）——状态张量按 p.optimizer 创建，参数更新
 // 走 in-place（存储精度不可变）。默认全 F32。
 // beta1/beta2：仅 adam/adamw 使用（sgd 家族与 muon 忽略）。默认 0.9/0.999；
 // LLM 预训练惯例常取 beta2=0.95（如 GPT-3 / LLaMA 配方）。
-[[nodiscard]] inline std::unique_ptr<Optimizer>
+[[nodiscard]] inline exstl::Result<std::unique_ptr<Optimizer>>
 create_optimizer(std::string_view name, ComputeEngine& engine, std::vector<TensorRef> params,
                  std::vector<TensorRef> grads, Scalar lr, Scalar weight_decay = 0,
                  PrecisionProfile precision = PrecisionProfile{}, Scalar beta1 = 0.9,
                  Scalar beta2 = 0.999)
 {
+    // 每个名字一个分支（构造器签名各异，无法表驱动）；名字集合仍以
+    // kOptimizerTable 为唯一真源——上面的表决定"有哪些名字"，本链只负责构造。
+    std::unique_ptr<Optimizer> opt;
     if (name == "sgd")
-        return std::make_unique<SGD>(engine, std::move(params), std::move(grads), lr, precision);
-    if (name == "sgd_momentum")
-        return std::make_unique<SGDWithMomentum>(engine, std::move(params), std::move(grads), lr,
-                                                 0.9, precision);
-    if (name == "adam")
-        return std::make_unique<Adam>(engine, std::move(params), std::move(grads), lr, beta1, beta2,
-                                      1e-8, precision);
-    if (name == "adamw")
-        return std::make_unique<AdamW>(engine, std::move(params), std::move(grads), lr, beta1,
-                                       beta2, 1e-8, weight_decay, precision);
-    if (name == "adamwquant")
-        return std::make_unique<AdamWQuant>(engine, std::move(params), std::move(grads), lr, beta1,
-                                            beta2, 1e-8, weight_decay, precision);
-    if (name == "adamwint8")
-        return std::make_unique<AdamWInt8>(engine, std::move(params), std::move(grads), lr, beta1,
+        opt = std::make_unique<SGD>(engine, std::move(params), std::move(grads), lr, precision);
+    else if (name == "sgd_momentum")
+        opt = std::make_unique<SGDWithMomentum>(engine, std::move(params), std::move(grads), lr,
+                                                0.9, precision);
+    else if (name == "adam")
+        opt = std::make_unique<Adam>(engine, std::move(params), std::move(grads), lr, beta1, beta2,
+                                     1e-8, precision);
+    else if (name == "adamw")
+        opt = std::make_unique<AdamW>(engine, std::move(params), std::move(grads), lr, beta1, beta2,
+                                      1e-8, weight_decay, precision);
+    else if (name == "adamwquant")
+        opt = std::make_unique<AdamWQuant>(engine, std::move(params), std::move(grads), lr, beta1,
                                            beta2, 1e-8, weight_decay, precision);
-    if (name == "muon")
-        return std::make_unique<Muon>(engine, std::move(params), std::move(grads), lr, 0.95f, true,
-                                      5, 1e-7f, precision);
-    return nullptr;  // 未知名称，调用方应处理
+    else if (name == "adamwint8")
+        opt = std::make_unique<AdamWInt8>(engine, std::move(params), std::move(grads), lr, beta1,
+                                          beta2, 1e-8, weight_decay, precision);
+    else if (name == "muon")
+        opt = std::make_unique<Muon>(engine, std::move(params), std::move(grads), lr, 0.95f, true, 5,
+                                     1e-7f, precision);
+    else
+        EX_FAIL("create_optimizer: 未知优化器名 '" + std::string(name) + "'（可用: " +
+                optimizer_names("/") + "）");
+    return std::move(opt);
 }
 
 } // namespace nn

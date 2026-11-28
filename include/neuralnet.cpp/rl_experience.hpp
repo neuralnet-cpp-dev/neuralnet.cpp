@@ -89,7 +89,7 @@ private:
         if (h.valid()) out = h;
     }
 
-    ExperienceSchema(TensorSchema schema, std::vector<std::string>) : schema_(std::move(schema))
+    ExperienceSchema(TensorSchema schema) : schema_(std::move(schema))
     {
         resolve_(schema_, "action", action_);
         resolve_(schema_, "old_log_prob", old_log_prob_);
@@ -141,7 +141,7 @@ public:
         }
         fields.insert(fields.end(), custom.begin(), custom.end());
         EX_TRY(schema, TensorSchema::create("experience", std::move(fields)));
-        return ExperienceSchema(std::move(*schema), std::move(required));
+        return ExperienceSchema(std::move(*schema));
     }
 
     [[nodiscard]] const TensorSchema& schema() const noexcept { return schema_; }
@@ -254,6 +254,21 @@ inline exstl::Result<void> rl_check_same_shape(const Tensor& reference, const Te
                 reference.shape_str() + "，实际 " + other->shape_str() + "）");
     return {};
 }
+
+// 继续系数 (1 − done)：终止转移的后续回报不计入。
+// `shape_anchor * 0` 不是多余项——它把表达式绑定到与 done 同形状的既有张量叶
+// （`done` 行与之同形），使常量 1 与 done 行按同一网格广播；同时让表达式的精度
+// 落点由该叶的存储精度决定。两个 rparam 常量不进 expr_spec_key。
+[[nodiscard]] inline exstl::Result<Tensor> rl_continuation(ComputeEngine& engine,
+                                                        const Tensor& shape_anchor,
+                                                        const Tensor& done_row, std::size_t rows,
+                                                        std::size_t cols, Precision p)
+{
+    return dsl::compute(engine,
+                        dsl::leaf(shape_anchor) * dsl::rparam(0) + dsl::rparam(1) -
+                            dsl::leaf(done_row),
+                        rows, cols, p);
+}
 } // namespace detail
 
 class GaeAdvantage
@@ -315,10 +330,7 @@ public:
             if (done != nullptr)
             {
                 EX_TRY(d, engine.slice_rows(*done, ti, 1));
-                EX_TRY(c, dsl::compute(engine,
-                                       dsl::leaf(*reward) * dsl::rparam(0) + dsl::rparam(1) -
-                                           dsl::leaf(*d),
-                                       1, batch, p));
+                EX_TRY(c, detail::rl_continuation(engine, *reward, *d, 1, batch, p));
                 continuation = std::move(*c);
             }
             else
@@ -411,10 +423,7 @@ public:
             if (done != nullptr)
             {
                 EX_TRY(d, engine.slice_rows(*done, ti, 1));
-                EX_TRY(c, dsl::compute(engine,
-                                       dsl::leaf(*reward) * dsl::rparam(0) + dsl::rparam(1) -
-                                           dsl::leaf(*d),
-                                       1, batch, precision_));
+                EX_TRY(c, detail::rl_continuation(engine, *reward, *d, 1, batch, precision_));
                 continuation = std::move(*c);
             }
             else

@@ -34,12 +34,44 @@
 #include <cmath>
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <neuralnet.cpp/core_config.hpp>   // nn::Scalar
 
 namespace nn
 {
+// ── 调度名单（唯一真源）────────────────────────────────────────────────────
+// 凡需要"schedule 名字集合"的地方（CLI 帮助与校验、配方字段注释、断点状态段
+// 注释）一律引用本表，不要各自再写一份字符串：
+//   fixed / constant   固定 base_lr（"constant" = "fixed" 的历史别名）
+//   cosine             线性 warmup + 余弦退火到 min_lr（epoch 级）
+//   multistep          每过一个 milestone 乘一次 gamma（epoch 级）
+//   step_cosine        分段余弦 + 段末重启（由 step 级调度接管）
+inline constexpr std::string_view kLrSchedules[] = {"fixed", "cosine", "multistep", "step_cosine"};
+
+// 名单文本（帮助/报错共用同一口径）；sep = '/' → "fixed/cosine/..."，
+// sep = ", " → "fixed, cosine, ..."。
+[[nodiscard]] inline std::string lr_schedule_names(std::string_view sep)
+{
+    std::string s;
+    for (std::string_view name : kLrSchedules)
+    {
+        if (!s.empty()) s += sep;
+        s += name;
+    }
+    return s;
+}
+
+// 是否已知 schedule（"constant" 是 "fixed" 的等价别名）。
+[[nodiscard]] inline bool is_known_lr_schedule(std::string_view name) noexcept
+{
+    if (name == "constant") return true;
+    for (std::string_view known : kLrSchedules)
+        if (known == name) return true;
+    return false;
+}
+
 // ── 学习率调度配置（epoch 级）────────────────────────────────────────────
 struct LrScheduleConfig
 {
@@ -47,8 +79,7 @@ struct LrScheduleConfig
     Scalar min_lr = 0.0f;             // 余弦退火最低学习率
     int warmup_epochs = 0;            // 线性预热轮数（0 = 不预热；对所有 schedule 生效）
     int total_epochs = 10;            // 总训练轮数（用于 cosine/step_cosine 进度计算）
-    // "constant"/"fixed"（固定）| "cosine"（余弦退火）|
-    // "multistep"（milestones 逐个 × gamma）| "step_cosine"（分段余弦 + 重启）
+    // 名单见 kLrSchedules（"fixed"/"cosine"/"multistep"/"step_cosine"）
     std::string schedule = "constant";
     // multistep：每过一个 milestone（epoch 号，1-based 语义见 compute_epoch_lr）
     // 就把 lr 乘一次 gamma。空 = 退化为"预热后恒定 base_lr"。
@@ -62,7 +93,8 @@ struct LrScheduleConfig
 };
 
 // ── 计算第 epoch 的学习率 ────────────────────────────────────────────────
-// 调度优先级：lr_per_epoch > cosine > constant
+// 调度优先级：lr_per_epoch > warmup+cosine/multistep/step_cosine > 固定 base_lr；
+// 分支与 kLrSchedules 一一对应（未匹配的名字 = 固定 base_lr 兜底）。
 [[nodiscard]] inline Scalar compute_epoch_lr(const LrScheduleConfig& cfg, int epoch)
 {
     // 手动指定优先

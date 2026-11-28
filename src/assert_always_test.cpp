@@ -55,7 +55,7 @@ int g_fail = 0;
 namespace
 {
 
-constexpr int kSkip = -1;   // std::system 无法启动子进程（区别于任何真实退出码）
+constexpr int kSkip = kTestSkipSystem;   // std::system 无法启动子进程（区别于任何真实退出码）
 
 std::string g_self;                              // argv[0]：子进程自举用
 const char* kLogPath = "nn_assert_always_child.log";   // 子进程 stderr 落地
@@ -63,50 +63,8 @@ const char* kLogPath = "nn_assert_always_child.log";   // 子进程 stderr 落�
 const char* kTagAssert = "EX_ASSERT_ALWAYS failed at";
 const char* kTagFatal = "EX_FATAL failed at";
 
-int run_self(const char* arg)
-{
-    // 子进程 stderr → 文件（父进程据此校验 file:line 打印；abort 消息在 stderr）
-    const std::string cmd = "\"" + g_self + "\" " + arg + " 2> " + kLogPath;
-    const int rc = std::system(cmd.c_str());
-    if (rc == -1)
-    {
-        std::printf("[SKIP] 无法启动子进程（system 返回 -1）\n");
-        return kSkip;
-    }
-    return rc;
-}
-
-int normalize_rc(int rc)
-{
-#ifdef _WIN32
-    return rc;
-#else
-    if (WIFEXITED(rc)) return WEXITSTATUS(rc);
-    if (WIFSIGNALED(rc)) return 128 + WTERMSIG(rc);
-    return rc;
-#endif
-}
-
-std::string read_log()
-{
-    std::string s;
-    // MSVC CRT 把 fopen 标记 deprecated（-Werror 下编译失败）→ 走 fopen_s；
-    // 与 core_profile.hpp 的落盘/读盘口径一致（clang++ 在 Windows 下也定义
-    // _MSC_VER，故这里不能用"编译器是 clang ⇒ 走 POSIX"来判）。
-    std::FILE* f = nullptr;
-#if defined(_MSC_VER)
-    if (fopen_s(&f, kLogPath, "rb") != 0) f = nullptr;
-#else
-    f = std::fopen(kLogPath, "rb");
-#endif
-    if (f == nullptr) return s;
-    char buf[512];
-    std::size_t n = 0;
-    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
-        s.append(buf, n);
-    std::fclose(f);
-    return s;
-}
+// run_self / normalize_rc / read_log（cmd /c、fopen_s）收敛于 test_common.hpp：
+// run_child(g_self, arg, kLogPath) + normalize_system_rc + read_file_contents(kLogPath)。
 
 // "<tag> failed at <file>:<line>: <msg>" —— 三个要素都要在：tag 命中 → 其后
 // **第一处"冒号 + 数字"**即 <file>:<line> 的分隔冒号 → 消息子串跟在它之后。
@@ -132,11 +90,11 @@ bool has_fatal_line(const std::string& log, const char* tag, const char* msg)
 // 一个负例：非零退出 + 打印 tag/file:line/消息
 void check_crash_case(const char* arg, const char* tag, const char* msg, const char* what)
 {
-    const int rc = normalize_rc(run_self(arg));
+    const int rc = normalize_system_rc(run_child(g_self, arg, kLogPath));
     if (rc == kSkip) return;
     CHECK(rc != 0, what);
 
-    const std::string log = read_log();
+    const std::string log = read_file_contents(kLogPath);
     const bool ok = has_fatal_line(log, tag, msg);
     CHECK(ok, (std::string(what) + "：stderr 含 tag/file:line/消息").c_str());
     if (!ok) std::printf("  子进程 stderr 捕获：<<<%s>>>\n", log.c_str());

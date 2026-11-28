@@ -2,11 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <iostream>
 #include <limits>
 #include <memory>
-#include <random>
 #include <vector>
 
 #include "compute_layer_base.hpp"
@@ -28,11 +25,9 @@ private:
     std::unique_ptr<Layer> fc2_;  // (d_ff → d_model)
     // 三值模式（构造期定型；决定 fc1_/fc2_ 的**具体类型**与 profile 分流）
     WeightQuant weight_quant_ = WeightQuant::None;
-    GeLU gelu_;
-    SwiGLU swiglu_;  // SwiGLU 激活（含 split/merge）
-    ReLU2GLU relu2glu_;  // 门控平方 ReLU 激活（BitNet 2B4T；同 split/merge 接线）
-    bool use_swiglu_ = false;
-    bool use_relu2_ = false;
+    // 激活子层走工厂（与 fc1_/fc2_、norm1_/sub_norm_ 同一先例）：GeLU / SwiGLU /
+    // ReLU2GLU 在构造期定型，forward/backward 是单路径。
+    std::unique_ptr<Layer> act_;
 
     // ── SubLN（BitNet b1.58 的"子层归一化"，docs/internal/22 §3.1）──────
     // **子层内部**的额外归一化：挂在中间激活（宽 d_ff）与输出投影 fc2 之间。
@@ -58,9 +53,7 @@ public:
                   : d_ff,
               weight_quant, inference_only)),
           fc2_(make_linear_layer(d_ff, d_model, weight_quant, inference_only)),
-          weight_quant_(weight_quant),
-          swiglu_(d_ff), relu2glu_(d_ff), use_swiglu_(activation == ActivationType::SwiGLU),
-          use_relu2_(activation == ActivationType::ReLU2)
+          weight_quant_(weight_quant), act_(make_activation_layer(activation, d_ff))
     {
         if (subln) sub_norm_ = make_norm_layer(d_ff, subln_norm_type);
     }
@@ -69,16 +62,10 @@ public:
     {
         EX_TRY(r1, fc1_->init(engine));
         EX_TRY(r2, fc2_->init(engine));
-        // M6 段 C：激活子层也是 Layer（engine 由 init 绑定），必须一并 init——
-        // 否则 forward 里调 gelu_/swiglu_.forward() 会在 engine_ref() 处 fail-fast。
+        // 激活子层也是 Layer（engine 由 init 绑定），必须一并 init——
+        // 否则 forward 里调 act_->forward() 会在 engine_ref() 处 fail-fast。
         {
-            EX_TRY(r, gelu_.init(engine));
-        }
-        {
-            EX_TRY(r, swiglu_.init(engine));
-        }
-        {
-            EX_TRY(r, relu2glu_.init(engine));
+            EX_TRY(r, act_->init(engine));
         }
         if (sub_norm_) { EX_TRY(r, sub_norm_->init(engine)); }
         return {};
@@ -114,22 +101,20 @@ public:
         return r;
     }
 
-    // 梯度检查点：把模式传播给内部 fc1/fc2/gelu/swiglu
+    // 梯度检查点：把模式传播给内部 fc1/fc2/激活
     void set_checkpoint_mode(bool enabled) override
     {
         Layer::set_checkpoint_mode(enabled);
         fc1_->set_checkpoint_mode(enabled);
         fc2_->set_checkpoint_mode(enabled);
-        gelu_.set_checkpoint_mode(enabled);
-        swiglu_.set_checkpoint_mode(enabled);
-        relu2glu_.set_checkpoint_mode(enabled);
+        act_->set_checkpoint_mode(enabled);
         if (sub_norm_) sub_norm_->set_checkpoint_mode(enabled);
     }
 
     // ── D7：精度配置下传（§9.2）──────────────────────────────────────────
-    // FeedForward 是复合层（fc1/fc2 + GeLU/SwiGLU）：必须把 profile 下传给
-    // 所有子层，否则子层 p_ 停在默认全 F32 —— FFN 是 d_ff=4·d_model 量级的
-    // 最大激活生产者，f16 配置下静默失效。
+    // FeedForward 是复合层（fc1/fc2 + 激活层）：必须把 profile 下传给所有子层，
+    // 否则子层 p_ 停在默认全 F32 —— FFN 是 d_ff=4·d_model 量级的最大激活生产者，
+    // f16 配置下静默失效。
     //
     // ── P1.5 三值分流（§4.8.3）───────────────────────────────────────────
     // `weight_quant_ = T1_58` 时：fc1_/fc2_ 是 BitLinear，拿 param=T1_58 的
@@ -142,9 +127,7 @@ public:
         Layer::set_precision_profile(sp.self);
         fc1_->set_precision_profile(sp.linear);
         fc2_->set_precision_profile(sp.linear);
-        gelu_.set_precision_profile(sp.self);
-        swiglu_.set_precision_profile(sp.self);
-        relu2glu_.set_precision_profile(sp.self);
+        act_->set_precision_profile(sp.self);
         if (sub_norm_) sub_norm_->set_precision_profile(sp.self);
     }
 
@@ -152,9 +135,7 @@ public:
     {
         fc1_->clear_cache();
         fc2_->clear_cache();
-        gelu_.clear_cache();
-        swiglu_.clear_cache();
-        relu2glu_.clear_cache();
+        act_->clear_cache();
         if (sub_norm_) sub_norm_->clear_cache();
     }
 
@@ -165,12 +146,8 @@ public:
         r.insert(r.end(), a.begin(), a.end());
         auto b = fc2_->activation_cache();
         r.insert(r.end(), b.begin(), b.end());
-        auto g = gelu_.activation_cache();
+        auto g = act_->activation_cache();
         r.insert(r.end(), g.begin(), g.end());
-        auto s = swiglu_.activation_cache();
-        r.insert(r.end(), s.begin(), s.end());
-        auto r2 = relu2glu_.activation_cache();
-        r.insert(r.end(), r2.begin(), r2.end());
         if (sub_norm_)
         {
             auto sn = sub_norm_->activation_cache();
@@ -182,22 +159,8 @@ public:
     [[nodiscard]] exstl::Result<Tensor> forward(const Tensor& input) override
     {
         EX_TRY(h1, fc1_->forward(input));
-        Tensor h2_out;
-        if (use_swiglu_)
-        {
-            EX_TRY(h2, swiglu_.forward(*h1));
-            h2_out = std::move(*h2);
-        }
-        else if (use_relu2_)
-        {
-            EX_TRY(h2, relu2glu_.forward(*h1));
-            h2_out = std::move(*h2);
-        }
-        else
-        {
-            EX_TRY(h2, gelu_.forward(*h1));
-            h2_out = std::move(*h2);
-        }
+        EX_TRY(h2, act_->forward(*h1));
+        Tensor h2_out = std::move(*h2);
         // SubLN：中间激活归一化后再进输出投影（关 = 直通，逐位不变）
         if (sub_norm_)
         {
@@ -216,30 +179,9 @@ public:
             EX_TRY(gs, sub_norm_->backward(g));
             g = std::move(*gs);
         }
-        if (use_swiglu_)
-        {
-            EX_TRY(bg, swiglu_.backward(g));
-            return fc1_->backward(*bg);
-        }
-        if (use_relu2_)
-        {
-            EX_TRY(bg, relu2glu_.backward(g));
-            return fc1_->backward(*bg);
-        }
-        EX_TRY(bg, gelu_.backward(g));
+        EX_TRY(bg, act_->backward(g));
         return fc1_->backward(*bg);
     }
 };
-
-// ══════════════════════════════════════════════════════════════════════════
-// TransformerEncoderLayer — Pre-Norm 编码器层（批量化）
-//
-// 算法（只在此处，不在 Engine/Shader）：
-//   x = x + SelfAttn(LN₁(x))
-//   x = x + FFN(LN₂(x))
-//
-// 输入/输出形状：(d_model, batch * seq_len)
-// seq_len > 0 时启用 MHA 批量化路径（消除 per-head 和 per-sample 循环）。
-// ══════════════════════════════════════════════════════════════════════════
 
 } // namespace nn

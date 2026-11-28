@@ -100,28 +100,7 @@ nn::ModelSpec ternary_spec()
     return static_cast<std::uint64_t>(f.tellg());
 }
 
-bool matrices_equal(const nn::Matrix& a, const nn::Matrix& b)
-{
-    if (a.rows() != b.rows() || a.cols() != b.cols()) return false;
-    const auto sa = a.span();
-    const auto sb = b.span();
-    for (std::size_t i = 0; i < sa.size(); ++i)
-        if (sa[i] != sb[i]) return false;
-    return true;
-}
 
-// 位级比较：**打包容器专用**（容器是"f32 张量承载原始字"，字里可能是 NaN 位型
-// —— 例如 0xffda75eb —— 而 NaN != NaN，用浮点比较会误报不等）。
-bool matrices_bit_identical(const nn::Matrix& a, const nn::Matrix& b)
-{
-    if (a.rows() != b.rows() || a.cols() != b.cols()) return false;
-    const auto sa = a.span();
-    const auto sb = b.span();
-    for (std::size_t i = 0; i < sa.size(); ++i)
-        if (std::bit_cast<std::uint32_t>(sa[i]) != std::bit_cast<std::uint32_t>(sb[i]))
-            return false;
-    return true;
-}
 
 void test_model_and_checkpoint_roles()
 {
@@ -192,7 +171,7 @@ void test_model_and_checkpoint_roles()
         auto y2_r = m2.forward(x);
         CHECK(y2_r.has_value(), "载入模型前向成功");
         if (y2_r.has_value())
-            CHECK(matrices_equal(y_ref, download(eng, *y2_r)), "前向输出与保存前**逐位一致**");
+            CHECK(matrices_exactly_equal(y_ref, download(eng, *y2_r)), "前向输出与保存前**逐位一致**");
     }
 
     // ── [2] Checkpoint 角色载入：latent 逐位一致 + 可继续训练 ──
@@ -214,7 +193,7 @@ void test_model_and_checkpoint_roles()
         if (bl_src != nullptr && bl_dst != nullptr)
         {
             CHECK(bl_dst->latent_weights().valid(), "断点载入后 latent 存在（可续训）");
-            CHECK(matrices_equal(download(eng, bl_src->latent_weights()),
+            CHECK(matrices_exactly_equal(download(eng, bl_src->latent_weights()),
                                  download(eng, bl_dst->latent_weights())),
                   "latent 逐位一致");
             // 可继续训练：一次前向 + 反向必须都成功（梯度回 f32 latent）
@@ -318,7 +297,7 @@ void test_ternary_warm_start()
         const nn::Matrix packed = download(eng, bl->quantized_weights_packed());
         const nn::Matrix tau = download(eng, bl->row_scales());
         CHECK(matrices_bit_identical(src_packed, packed), "打包字与文件里的逐位一致");
-        CHECK(matrices_equal(src_tau, tau), "τ 与文件里的逐位一致");
+        CHECK(matrices_exactly_equal(src_tau, tau), "τ 与文件里的逐位一致");
         CHECK(bl->quantize_calls() == 1, "载入时播种打包派生物（trit_pack 恰 1 次）");
     }
     // ③ 首次 forward 与源模型逐位一致，且用的是文件里的 wq/τ（不重算）
@@ -326,7 +305,7 @@ void test_ternary_warm_start()
         auto y2_r = m2.forward(x);
         CHECK(y2_r.has_value(), "warm start 前向成功");
         if (y2_r.has_value())
-            CHECK(matrices_equal(y_ref, download(eng, *y2_r)),
+            CHECK(matrices_exactly_equal(y_ref, download(eng, *y2_r)),
                   "首次 forward 与推理文件里的模型逐位一致");
         CHECK(bl->quantize_calls() == 1, "首次 forward 不重算 τ/wq（缓存命中）");
     }
@@ -358,11 +337,12 @@ void test_ternary_warm_start()
     }
     // ⑤ 8 步 Adam：backward 可跑、latent（f32 主权重）确实移动
     {
-        auto opt = nn::create_optimizer("adam", eng, m2.parameters(), m2.param_gradients(), 1e-2f,
-                                        0.0f, t1);
-        CHECK(opt != nullptr, "warm start 后能建 Adam 优化器");
-        if (opt != nullptr)
+        auto opt_r = nn::create_optimizer("adam", eng, m2.parameters(), m2.param_gradients(), 1e-2f,
+                                          0.0f, t1);
+        CHECK(opt_r.has_value(), "warm start 后能建 Adam 优化器");
+        if (opt_r)
         {
+            std::unique_ptr<nn::Optimizer>& opt = *opt_r;
             const nn::Matrix lat_before = download(eng, bl->latent_weights());
             nn::CrossEntropyLoss ce;
             ce.set_precision_profile(t1);
@@ -447,7 +427,7 @@ void test_ternary_warm_start()
                         auto pb = b.parameters();
                         bool same = (pa.size() == pb.size());
                         for (std::size_t i = 0; same && i < pa.size(); ++i)
-                            same = matrices_equal(download(eng, pa[i].get()),
+                            same = matrices_exactly_equal(download(eng, pa[i].get()),
                                                   download(eng, pb[i].get()));
                         CHECK(same, "dense 文件两种意图载入的参数逐位一致（零回归）");
                     }
@@ -531,19 +511,19 @@ void test_inference_only_build()
     auto y2_r = m2.forward(x);
     CHECK(y2_r.has_value(), "inference-only 模型前向成功");
     if (y2_r.has_value())
-        CHECK(matrices_equal(y_ref, download(eng, *y2_r)),
+        CHECK(matrices_exactly_equal(y_ref, download(eng, *y2_r)),
               "首次 forward 与正常构建路径逐位一致");
     std::remove(f.c_str());
 
     // ④ GPT 路径（text_infer 目标形态）
-    const std::size_t V = 32, D = 32, S = 8, H = 4, FF = 64, L = 2, B = 2;
-    nn::ModelSpec gspec = nn::make_gpt_spec(V, D, S, H, FF, L);
+    const std::size_t V = 32, D = 32, S = 8, GH = 4, FF = 64, L = 2, GB = 2;
+    nn::ModelSpec gspec = nn::make_gpt_spec(V, D, S, GH, FF, L);
     gspec.as<nn::GptSpec>()->weight_quant = nn::WeightQuant::T1_58;
     auto g_r = nn::build_gpt_model_from_spec(eng, gspec, t1);
     CHECK(g_r.has_value(), "三值 GPT 源构建成功");
     if (!g_r.has_value()) return;
     nn::Model& gsrc = *g_r;
-    nn::Matrix ids(S, B);
+    nn::Matrix ids(S, GB);
     std::mt19937 rng(42);
     std::uniform_int_distribution<int> ud(0, static_cast<int>(V) - 1);
     for (auto& v : ids.span()) v = static_cast<float>(ud(rng));
@@ -575,7 +555,7 @@ void test_inference_only_build()
     auto gy2_r = g2.forward(xt);
     CHECK(gy2_r.has_value(), "GPT inference-only 前向成功");
     if (gy2_r.has_value())
-        CHECK(matrices_equal(gy_ref, download(eng, *gy2_r)),
+        CHECK(matrices_exactly_equal(gy_ref, download(eng, *gy2_r)),
               "GPT 首次 forward 与正常路径逐位一致（text_infer 目标形态）");
     std::remove(gf.c_str());
 }

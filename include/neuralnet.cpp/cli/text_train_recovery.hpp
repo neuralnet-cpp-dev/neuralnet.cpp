@@ -176,7 +176,7 @@ adopt_resume_state(TrainConfig& cfg, std::ostream& out, std::ostream& err)
         // 已完成 update 边界继续。
         if (s.recipe.accum_steps == 0) EX_FAIL("旧断点的 accum_steps=0，无法转换 batch_size 语义");
         cfg.batch_size = static_cast<std::size_t>(s.recipe.batch_size * s.recipe.accum_steps);
-        if (s.recipe.accum_steps > 0) s.counters.step_in_epoch /= s.recipe.accum_steps;
+        s.counters.step_in_epoch /= s.recipe.accum_steps;
         s.recipe.batch_size = static_cast<std::uint64_t>(cfg.batch_size);
         s.recipe.micro_batch_size =
             static_cast<std::uint64_t>(s.recipe.batch_size / s.recipe.accum_steps);
@@ -226,7 +226,6 @@ adopt_resume_state(TrainConfig& cfg, std::ostream& out, std::ostream& err)
             "\n  断点文件: " + resume_path +
             "\n  · 换数据集 = 新任务 ⇒ 请从推理模型（.nnmodel）重开一轮（CLI 全权、优化器冷启动）；"
             "\n  · 仍要用这个断点 ⇒ 请提供与断点**内容完全一致**的 .nndataset。");
-    return {};
 }
 
 // ── 载入优化器状态（续训路径；建优化器之后调用）──────────────────────────

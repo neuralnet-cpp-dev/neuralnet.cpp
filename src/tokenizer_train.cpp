@@ -129,6 +129,21 @@ Config parse_args(int argc, char* argv[])
     return cfg;
 }
 
+// ==================== 训练分派 ====================
+// BPE / CharBPE 的训练接口同形（各自 Config 的字段与语义一致），只有类型不同 →
+// 一份模板接线，避免两个分支的 Config 赋值 + train 调用逐行同构。
+template <typename Tok>
+exstl::Result<void> train_with(Tok& tok, const std::string& text, const Config& cfg)
+{
+    typename Tok::Config tcfg;
+    tcfg.vocab_size = cfg.vocab_size;
+    tcfg.min_freq = cfg.min_freq;
+    tcfg.threads = cfg.threads;
+    tcfg.show_progress = true;
+    tcfg.log = [](std::string_view msg) { std::cout << msg << '\n'; };
+    return tok.train(text, tcfg);
+}
+
 // ==================== 主函数 ====================
 int main(int argc, char* argv[])
 {
@@ -174,27 +189,9 @@ int main(int argc, char* argv[])
     auto t_start = std::chrono::steady_clock::now();
     exstl::Result<void> train_result;
     if (cfg.tokenizer_type == "charbpe")
-    {
-        auto& tok = static_cast<nn::CharBPETokenizer&>(*tokenizer);
-        nn::CharBPETokenizer::Config tcfg;
-        tcfg.vocab_size = cfg.vocab_size;
-        tcfg.min_freq = cfg.min_freq;
-        tcfg.threads = cfg.threads;
-        tcfg.show_progress = true;
-        tcfg.log = [](std::string_view msg) { std::cout << msg << '\n'; };
-        train_result = tok.train(text, tcfg);
-    }
+        train_result = train_with(static_cast<nn::CharBPETokenizer&>(*tokenizer), text, cfg);
     else
-    {
-        auto& tok = static_cast<nn::BPETokenizer&>(*tokenizer);
-        nn::BPETokenizer::Config tcfg;
-        tcfg.vocab_size = cfg.vocab_size;
-        tcfg.min_freq = cfg.min_freq;
-        tcfg.threads = cfg.threads;
-        tcfg.show_progress = true;
-        tcfg.log = [](std::string_view msg) { std::cout << msg << '\n'; };
-        train_result = tok.train(text, tcfg);
-    }
+        train_result = train_with(static_cast<nn::BPETokenizer&>(*tokenizer), text, cfg);
 
     EX_EXIT(train_result, 1, "训练失败: ");
     auto t_end = std::chrono::steady_clock::now();

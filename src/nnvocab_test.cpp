@@ -149,8 +149,10 @@ void expect_same_semantics(const nn::Tokenizer& a, const nn::Tokenizer& b, const
     auto ka = a.to_kvrec();
     auto kb = b.to_kvrec();
     std::vector<std::uint64_t> ma, mb;
-    (void)ka.get("merges", ma);
-    (void)kb.get("merges", mb);
+    const bool has_ma = ka.get("merges", ma);
+    const bool has_mb = kb.get("merges", mb);
+    // 先判"拿得到"：两边都缺键时 ma == mb 会真空通过（本夹具的每个词表都带 merges）
+    expect(has_ma && has_mb, name + ": merges 键可读");
     expect(ma == mb, name + ": merges 三元组一致");
 
     expect(a.system_marker_id() == b.system_marker_id() &&

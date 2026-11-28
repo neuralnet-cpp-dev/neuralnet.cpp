@@ -173,8 +173,14 @@ exstl::Result<std::vector<Prediction>> predict_with_confidence(nn::Model& model,
     // 按概率排序取 top-k
     std::vector<int> indices(nn::MNIST_NUM_CLASSES);
     std::iota(indices.begin(), indices.end(), 0);
+    // 平局按类别下标升序打破：概率全等（logits 全等或均匀回退）时 top-k 取哪几个
+    // 类别必须确定，否则同一输入两次运行可能给出不同的 top-k 集合（铁律 #8）。
     std::partial_sort(indices.begin(), indices.begin() + topk, indices.end(),
-                      [&](int a, int b) { return probs[a] > probs[b]; });
+                      [&](int a, int b)
+                      {
+                          if (probs[a] != probs[b]) return probs[a] > probs[b];
+                          return a < b;
+                      });
 
     std::vector<Prediction> results;
     for (int k = 0; k < topk; ++k)
@@ -186,12 +192,13 @@ exstl::Result<std::vector<Prediction>> predict_with_confidence(nn::Model& model,
 // ==================== 显示像素矩阵 ====================
 void show_pixels(const nn::Matrix& img)
 {
-    for (int r = 0; r < 28; ++r)
+    const auto side = static_cast<int>(nn::MNIST_IMG_SIZE);
+    for (int r = 0; r < side; ++r)
     {
         std::cout << "  ";
-        for (int c = 0; c < 28; ++c)
+        for (int c = 0; c < side; ++c)
         {
-            Scalar val = img.at_unchecked(r * 28 + c, 0);
+            Scalar val = img.at_unchecked(static_cast<std::size_t>(r * side + c), 0);
             if (val > 0.5) std::cout << "##";
             else if (val > 0.1) std::cout << "..";
             else std::cout << "  ";

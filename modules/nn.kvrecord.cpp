@@ -11,6 +11,7 @@ export import nn.core;
 export using kvrec::KeyValueRecord;
 export using kvrec::KvReadAt;
 export using kvrec::kvrec_memory_source;
+// 内部实现细节：仅为与 include 面等价的镜像而导出，不承诺兼容性
 export namespace kvrec::detail
 {
     using kvrec::detail::append_u32;

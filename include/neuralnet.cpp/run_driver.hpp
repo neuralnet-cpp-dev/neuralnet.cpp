@@ -74,6 +74,7 @@ struct RunReport
     std::size_t steps_executed = 0;     // 本进程执行的训练步数
     std::size_t samples_executed = 0;   // 本进程实际消费的样本数
     std::size_t ckpt_failures = 0;      // 断点保存失败次数
+    std::size_t eval_failures = 0;      // 评估失败次数（评估失败不中止训练）
     int abort_code = 0;                 // 非 0 = 被探针中止（9）
     Scalar final_lr = 0;
     std::size_t final_epoch = 0;        // 停止时的 epoch（正常跑完 = epochs）
@@ -108,7 +109,7 @@ struct RunDriverConfig
     int stop_after_epoch = 0;           // >0 = 训到该 epoch（1-based，不含）存档退出
 
     // lr 调度（接线 compute_epoch_lr / compute_step_lr）
-    std::string lr_schedule = "fixed";  // fixed/cosine/multistep/step_cosine
+    std::string lr_schedule = "fixed";  // 名单见 kLrSchedules（lr_scheduler.hpp）
     Scalar lr = 0.001f;
     Scalar min_lr = 0;
     int warmup_epochs = 0;
@@ -146,286 +147,30 @@ public:
     void set_hooks(RunHooks hooks) { hooks_ = std::move(hooks); }
 
     // 驱动：epoch×step 循环 + lr 接线 + 断点节奏 + 报告。
+    // 循环形态留在本函数；单步更新序列、epoch 收尾、断点计数器装配由 FitRun 唯一实现。
     [[nodiscard]] exstl::Result<RunReport> fit()
     {
         if (!hooks_.do_update) EX_FAIL("RunDriver::fit: do_update 钩子必选（域的单步更新逻辑）");
 
         const auto t0 = std::chrono::steady_clock::now();
-        RunReport report;
-
         const auto spe = source_.steps_per_epoch();   // nullopt = 步进驱动
         const bool epoch_mode = spe.has_value() && cfg_.epochs > 0;
-        const std::size_t steps_per_epoch = spe.value_or(0);
 
-        // 起点（断点续训 = 计数器"下一步的位置"）
-        const std::size_t start_epoch = static_cast<std::size_t>(state_->counters.epoch);
-        const std::size_t start_step = static_cast<std::size_t>(state_->counters.step_in_epoch);
-        if (epoch_mode && start_epoch > static_cast<std::size_t>(cfg_.epochs))
-            EX_FAIL("RunDriver::fit: 断点 epoch 超出本次配方 epochs");
-
-        // lr 调度配置（epoch 级）
-        LrScheduleConfig epoch_lr_cfg;
-        epoch_lr_cfg.base_lr = cfg_.lr;
-        epoch_lr_cfg.min_lr = cfg_.min_lr;
-        epoch_lr_cfg.warmup_epochs = cfg_.warmup_epochs;
-        epoch_lr_cfg.total_epochs = (cfg_.epochs > 0) ? cfg_.epochs : 1;
-        epoch_lr_cfg.schedule = cfg_.lr_schedule;
-        for (Scalar v : cfg_.lr_per_epoch)
-            epoch_lr_cfg.lr_per_epoch.push_back(v);
-
-        // lr 调度配置（step 级；step_cosine 用）
-        StepLrScheduleConfig step_lr_cfg;
-        step_lr_cfg.base_lr = cfg_.lr;
-        step_lr_cfg.min_lr = cfg_.min_lr;
-        step_lr_cfg.warmup_steps = static_cast<int>(cfg_.warmup_steps);
-        step_lr_cfg.total_steps = static_cast<int>(
-            (steps_per_epoch > 0)
-                ? steps_per_epoch * static_cast<std::size_t>((cfg_.epochs > 0) ? cfg_.epochs : 1)
-                : cfg_.max_steps);
-        step_lr_cfg.cosine = (cfg_.lr_schedule == "step_cosine");
-
-        Scalar current_lr = cfg_.lr;
-        if (epoch_mode)
-        {
-            // 续训起点：先按起始 epoch 定 lr（与 TextTrainer 同口径）
-            if (cfg_.lr_schedule != "step_cosine")
-            {
-                const Scalar elr = compute_epoch_lr(epoch_lr_cfg, static_cast<int>(start_epoch));
-                if (elr != session_.current_lr()) session_.set_lr(elr);
-                current_lr = elr;
-            }
-        }
-
-        std::uint64_t steps_executed = 0;
-        std::size_t samples_executed = 0;
-        std::size_t ckpt_failures = 0;
-        std::size_t last_epoch = start_epoch;
-        std::size_t last_step_done = start_step;
-        bool stop_training = false;
-        int abort_code = 0;
-
-        // 定位数据源（断点续训：把游标移到起始位置）
-        EX_TRY(rw, source_.rewind(start_epoch, start_step));
-
-        // 绝对步号 = epoch·steps_per_epoch + step（与 step 级调度同定义；
-        // 跨续训累计，进程无关）。步进驱动退化为 step 本身。
-        auto abs_global_step = [steps_per_epoch](std::size_t epoch,
-                                                 std::size_t step) -> std::uint64_t
-        {
-            return static_cast<std::uint64_t>(epoch) * static_cast<std::uint64_t>(steps_per_epoch) +
-                   static_cast<std::uint64_t>(step);
-        };
-
-        auto do_checkpoint = [&](std::size_t epoch, std::size_t step_done) -> exstl::Result<void>
-        {
-            if (!cfg_.enable_checkpoint || !hooks_.on_checkpoint) return {};
-            // 计数器记"下一步的位置"，epoch 边界归一化（step_done >= steps_per_epoch
-            // ⇒ 下一 epoch 第 0 步）。
-            if (steps_per_epoch > 0 && step_done >= steps_per_epoch)
-            {
-                ++epoch;
-                step_done = 0;
-            }
-            state_->counters.epoch = epoch;
-            state_->counters.step_in_epoch = step_done;
-            state_->counters.global_step = abs_global_step(epoch, step_done);
-            state_->counters.lr = static_cast<double>(current_lr);
-            if (const auto r = hooks_.on_checkpoint(session_, *state_); !r) ++ckpt_failures;
-            return {};
-        };
+        FitRun run{*this, epoch_mode, spe.value_or(0)};
+        EX_TRY_CHECK(run.init_start());     // 起点校验 + 起始 epoch 的 lr
+        EX_TRY_CHECK(run.rewind_start());   // 数据源定位（断点续训 = 游标移到起点）
 
         if (epoch_mode)
         {
-            // ── epoch 驱动 ────────────────────────────────────────────────
-            for (int epoch = static_cast<int>(start_epoch); epoch < cfg_.epochs; ++epoch)
-            {
-                // epoch 级 lr（step_cosine 由 step 级接管）
-                if (cfg_.lr_schedule != "step_cosine")
-                {
-                    const Scalar elr = compute_epoch_lr(epoch_lr_cfg, epoch);
-                    if (elr != current_lr)
-                    {
-                        session_.set_lr(elr);
-                        current_lr = elr;
-                    }
-                }
-
-                const std::size_t epoch_first_step =
-                    (static_cast<std::size_t>(epoch) == start_epoch) ? start_step : 0;
-                EX_TRY(rw2, source_.rewind(static_cast<std::size_t>(epoch), epoch_first_step));
-
-                for (std::size_t step = epoch_first_step; step < steps_per_epoch; ++step)
-                {
-                    if (cfg_.lr_schedule == "step_cosine")
-                    {
-                        const int gstep =
-                            static_cast<int>(static_cast<std::uint64_t>(epoch) *
-                                                 static_cast<std::uint64_t>(steps_per_epoch) +
-                                             static_cast<std::uint64_t>(step));
-                        const Scalar slr = compute_step_lr(step_lr_cfg, gstep);
-                        if (slr != current_lr)
-                        {
-                            session_.set_lr(slr);
-                            current_lr = slr;
-                        }
-                    }
-
-                    const bool is_final =
-                        (cfg_.max_steps > 0) && (steps_executed + 1 >= cfg_.max_steps);
-                    ++steps_executed;
-
-                    UpdateRequest req;
-                    req.epoch = static_cast<std::size_t>(epoch);
-                    req.step = step;
-                    req.global_step = abs_global_step(static_cast<std::size_t>(epoch), step);
-                    req.lr = current_lr;
-                    req.is_final_step = is_final;
-                    req.steps_per_epoch = steps_per_epoch;
-
-                    EX_TRY(outcome, hooks_.do_update(session_, req));
-                    samples_executed += outcome->samples;
-
-                    if (outcome->aborted)
-                    {
-                        abort_code = 9;
-                        stop_training = true;
-                        last_epoch = static_cast<std::size_t>(epoch);
-                        last_step_done = step + 1;
-                        break;
-                    }
-
-                    // save_interval 断点（以 update step 计）
-                    if (cfg_.save_interval > 0 &&
-                        ((step + 1) % cfg_.save_interval == 0 || step + 1 == steps_per_epoch))
-                    {
-                        EX_TRY(ck, do_checkpoint(static_cast<std::size_t>(epoch), step + 1));
-                    }
-
-                    last_epoch = static_cast<std::size_t>(epoch);
-                    last_step_done = step + 1;
-
-                    if (is_final)
-                    {
-                        stop_training = true;
-                        break;
-                    }
-                }
-
-                if (stop_training) break;
-
-                // ── epoch 边界：断点 + 评估 + 指标 ────────────────────────
-                // 断点：save_interval==0 时以 epoch 边界为节奏；save_interval>0 时
-                // 末步（step+1==steps_per_epoch）已覆盖 epoch 末，这里不再双写。
-                if (cfg_.save_interval == 0)
-                {
-                    EX_TRY(ck, do_checkpoint(static_cast<std::size_t>(epoch) + 1, 0));
-                }
-
-                if (cfg_.enable_eval && hooks_.evaluate)
-                {
-                    // 评估失败不中止训练（与 TextTrainer 同口径）
-                    (void)hooks_.evaluate(session_, static_cast<std::size_t>(epoch));
-                }
-                if (cfg_.enable_metrics && hooks_.on_epoch_end)
-                {
-                    RunReport snapshot = report;
-                    snapshot.steps_executed = steps_executed;
-                    snapshot.samples_executed = samples_executed;
-                    snapshot.ckpt_failures = ckpt_failures;
-                    snapshot.final_lr = current_lr;
-                    snapshot.final_epoch = static_cast<std::size_t>(epoch) + 1;
-                    snapshot.final_step_in_epoch = 0;
-                    EX_TRY_MSG(hk, "on_epoch_end 失败",
-                               hooks_.on_epoch_end(snapshot, static_cast<std::size_t>(epoch)));
-                }
-
-                // --stop-after-epoch：训到该 epoch（1-based，不含）即退出
-                if (cfg_.stop_after_epoch > 0 && epoch + 1 >= cfg_.stop_after_epoch)
-                {
-                    stop_training = true;
-                    last_epoch = static_cast<std::size_t>(epoch) + 1;
-                    last_step_done = 0;
-                    break;
-                }
-            }
-
-            // 正常跑完（未中止/未提前停）⇒ 计数器归一化到 (epochs, 0)
-            // （"下一步位置"语义；与 epoch 边界断点一致）。
-            if (!stop_training && abort_code == 0 &&
-                static_cast<std::size_t>(cfg_.epochs) > start_epoch)
-            {
-                last_epoch = static_cast<std::size_t>(cfg_.epochs);
-                last_step_done = 0;
-            }
+            EX_TRY_CHECK(run.run_epochs());
         }
         else
         {
-            // ── 步进驱动（无固定 epoch；RL/在线学习）───────────────────────
-            const std::size_t total = cfg_.max_steps;   // 必 >0（create 已校验）
-            for (std::size_t step = start_step; step < total; ++step)
-            {
-                const int gstep = static_cast<int>(step);
-                const Scalar slr = compute_step_lr(step_lr_cfg, gstep);
-                if (slr != current_lr)
-                {
-                    session_.set_lr(slr);
-                    current_lr = slr;
-                }
-
-                const bool is_final = (step + 1 >= total);
-                ++steps_executed;
-
-                UpdateRequest req;
-                req.epoch = 0;
-                req.step = step;
-                req.global_step = abs_global_step(0, step);
-                req.lr = current_lr;
-                req.is_final_step = is_final;
-                req.steps_per_epoch = 0;
-
-                EX_TRY(outcome, hooks_.do_update(session_, req));
-                samples_executed += outcome->samples;
-
-                if (outcome->aborted)
-                {
-                    abort_code = 9;
-                    stop_training = true;
-                    last_step_done = step + 1;
-                    break;
-                }
-
-                if (cfg_.save_interval > 0 && (step + 1) % cfg_.save_interval == 0)
-                {
-                    EX_TRY(ck, do_checkpoint(0, step + 1));
-                }
-
-                last_step_done = step + 1;
-                if (is_final) break;
-            }
+            EX_TRY_CHECK(run.run_steps());
         }
 
-        // 非中止时停止位置按"下一步位置"归一化（step_done 越过 epoch 末 ⇒
-        // 下一 epoch 第 0 步）；中止保持原始 (epoch, step+1)，与旧口径一致。
-        if (abort_code == 0 && steps_per_epoch > 0 && last_step_done >= steps_per_epoch)
-        {
-            ++last_epoch;
-            last_step_done = 0;
-        }
-
-        const auto t1 = std::chrono::steady_clock::now();
-        report.seconds = std::chrono::duration<Scalar>(t1 - t0).count();
-        report.elapsed_ns = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-        report.steps_executed = steps_executed;
-        report.samples_executed = samples_executed;
-        report.ckpt_failures = ckpt_failures;
-        report.abort_code = abort_code;
-        report.final_lr = current_lr;
-        report.final_epoch = last_epoch;
-        report.final_step_in_epoch = last_step_done;
-
+        RunReport report = run.finish_report(std::chrono::steady_clock::now() - t0);
         hooks_ = {};   // 钩子只活到本次 fit 返回
-        (void)stop_training;
         return report;
     }
 
@@ -440,11 +185,319 @@ private:
     {
     }
 
+    // ── 一次 fit 的运行态（两种驱动共用同一套单步/收尾序列）────────────────
+    // epoch 驱动与步进驱动只在"循环形态"和 UpdateRequest 装配上不同：
+    // 单步更新序列（do_update → 记账 → 中止判定 → save_interval 断点）、epoch
+    // 收尾（断点 + 评估 + 指标）、断点计数器装配在本结构里各自唯一实现。
+    struct FitRun
+    {
+        FitRun(RunDriver& driver, bool mode_epoch, std::size_t spe);
+
+        RunDriver& d;
+        RunReport report;
+        LrScheduleConfig epoch_lr_cfg;
+        StepLrScheduleConfig step_lr_cfg;
+        bool epoch_mode;
+        std::size_t steps_per_epoch;
+        Scalar current_lr;
+        std::size_t start_epoch;
+        std::size_t start_step;
+        std::uint64_t steps_executed = 0;
+        std::size_t samples_executed = 0;
+        std::size_t ckpt_failures = 0;
+        std::size_t eval_failures = 0;
+        std::size_t last_epoch;
+        std::size_t last_step_done;
+        bool stop_training = false;
+        int abort_code = 0;
+
+        // 绝对步号 = epoch·steps_per_epoch + step（与 step 级调度同定义；
+        // 跨续训累计，进程无关）。步进驱动退化为 step 本身。
+        [[nodiscard]] std::uint64_t abs_global_step(std::size_t epoch,
+                                                    std::size_t step) const noexcept
+        {
+            return static_cast<std::uint64_t>(epoch) * static_cast<std::uint64_t>(steps_per_epoch) +
+                   static_cast<std::uint64_t>(step);
+        }
+
+        // 起点：续训位置校验 + 起始 epoch 的 lr（与 TextTrainer 同口径）
+        [[nodiscard]] exstl::Result<void> init_start();
+        // 数据源定位（断点续训：把游标移到起始位置）
+        [[nodiscard]] exstl::Result<void> rewind_start();
+
+        // epoch 级 lr（step_cosine 由 step 级接管）
+        void sync_epoch_lr(int epoch);
+        void sync_step_lr(std::uint64_t gstep);
+
+        // 单步更新序列。返回 true = 内层循环继续；false = 停止训练（中止 / final 步）
+        [[nodiscard]] exstl::Result<bool> execute_step(const UpdateRequest& req,
+                                                       bool checkpoint_at_epoch_end);
+        // 计数器记"下一步的位置"，epoch 边界归一化；失败计入 ckpt_failures。
+        [[nodiscard]] exstl::Result<void> checkpoint(std::size_t epoch, std::size_t step_done);
+        // epoch 边界：断点 + 评估 + 指标
+        [[nodiscard]] exstl::Result<void> finish_epoch(std::size_t epoch);
+        [[nodiscard]] exstl::Result<void> run_epochs();
+        [[nodiscard]] exstl::Result<void> run_steps();
+        [[nodiscard]] RunReport finish_report(std::chrono::steady_clock::duration elapsed);
+    };
+
     TrainingSession& session_;
     BatchSource& source_;
     std::unique_ptr<TrainState> state_;
     RunDriverConfig cfg_;
     RunHooks hooks_;
 };
+
+// ═══════════════════════════════════════════════════════════════════════
+//  RunDriver::FitRun —— 单步 / 收尾序列的唯一实现
+// ═══════════════════════════════════════════════════════════════════════
+inline RunDriver::FitRun::FitRun(RunDriver& driver, bool mode_epoch, std::size_t spe)
+    : d(driver), epoch_mode(mode_epoch), steps_per_epoch(spe), current_lr(driver.cfg_.lr),
+      start_epoch(static_cast<std::size_t>(driver.state_->counters.epoch)),
+      start_step(static_cast<std::size_t>(driver.state_->counters.step_in_epoch)),
+      last_epoch(static_cast<std::size_t>(driver.state_->counters.epoch)),
+      last_step_done(static_cast<std::size_t>(driver.state_->counters.step_in_epoch))
+{
+    const RunDriverConfig& cfg = d.cfg_;
+    epoch_lr_cfg.base_lr = cfg.lr;
+    epoch_lr_cfg.min_lr = cfg.min_lr;
+    epoch_lr_cfg.warmup_epochs = cfg.warmup_epochs;
+    epoch_lr_cfg.total_epochs = (cfg.epochs > 0) ? cfg.epochs : 1;
+    epoch_lr_cfg.schedule = cfg.lr_schedule;
+    for (Scalar v : cfg.lr_per_epoch)
+        epoch_lr_cfg.lr_per_epoch.push_back(v);
+
+    step_lr_cfg.base_lr = cfg.lr;
+    step_lr_cfg.min_lr = cfg.min_lr;
+    step_lr_cfg.warmup_steps = static_cast<int>(cfg.warmup_steps);
+    step_lr_cfg.total_steps = static_cast<int>(
+        (steps_per_epoch > 0)
+            ? steps_per_epoch * static_cast<std::size_t>((cfg.epochs > 0) ? cfg.epochs : 1)
+            : cfg.max_steps);
+    step_lr_cfg.cosine = (cfg.lr_schedule == "step_cosine");
+}
+
+inline exstl::Result<void> RunDriver::FitRun::init_start()
+{
+    if (epoch_mode && start_epoch > static_cast<std::size_t>(d.cfg_.epochs))
+        EX_FAIL("RunDriver::fit: 断点 epoch 超出本次配方 epochs");
+    if (epoch_mode && d.cfg_.lr_schedule != "step_cosine")
+    {
+        // 续训起点：先按起始 epoch 定 lr（与 TextTrainer 同口径）
+        const Scalar elr = compute_epoch_lr(epoch_lr_cfg, static_cast<int>(start_epoch));
+        if (elr != d.session_.current_lr()) d.session_.set_lr(elr);
+        current_lr = elr;
+    }
+    return {};
+}
+
+inline exstl::Result<void> RunDriver::FitRun::rewind_start()
+{
+    EX_TRY_CHECK(d.source_.rewind(start_epoch, start_step));
+    return {};
+}
+
+inline void RunDriver::FitRun::sync_epoch_lr(int epoch)
+{
+    const Scalar elr = compute_epoch_lr(epoch_lr_cfg, epoch);
+    if (elr != current_lr)
+    {
+        d.session_.set_lr(elr);
+        current_lr = elr;
+    }
+}
+
+inline void RunDriver::FitRun::sync_step_lr(std::uint64_t gstep)
+{
+    const Scalar slr = compute_step_lr(step_lr_cfg, static_cast<int>(gstep));
+    if (slr != current_lr)
+    {
+        d.session_.set_lr(slr);
+        current_lr = slr;
+    }
+}
+
+inline exstl::Result<bool> RunDriver::FitRun::execute_step(const UpdateRequest& req,
+                                                           bool checkpoint_at_epoch_end)
+{
+    EX_TRY(outcome, d.hooks_.do_update(d.session_, req));
+    samples_executed += outcome->samples;
+
+    if (outcome->aborted)
+    {
+        abort_code = 9;
+        stop_training = true;
+        return false;
+    }
+
+    // save_interval 断点（以 update step 计）；epoch 驱动的末步已覆盖 epoch 末。
+    if (d.cfg_.save_interval > 0 && ((req.step + 1) % d.cfg_.save_interval == 0 ||
+                                     (checkpoint_at_epoch_end && req.step + 1 == steps_per_epoch)))
+    {
+        EX_TRY_CHECK(checkpoint(req.epoch, req.step + 1));
+    }
+
+    if (req.is_final_step)
+    {
+        stop_training = true;
+        return false;
+    }
+    return true;
+}
+
+inline exstl::Result<void> RunDriver::FitRun::checkpoint(std::size_t epoch, std::size_t step_done)
+{
+    if (!d.cfg_.enable_checkpoint || !d.hooks_.on_checkpoint) return {};
+    // 计数器记"下一步的位置"，epoch 边界归一化（step_done >= steps_per_epoch
+    // ⇒ 下一 epoch 第 0 步）。
+    if (steps_per_epoch > 0 && step_done >= steps_per_epoch)
+    {
+        ++epoch;
+        step_done = 0;
+    }
+    d.state_->counters.epoch = epoch;
+    d.state_->counters.step_in_epoch = step_done;
+    d.state_->counters.global_step = abs_global_step(epoch, step_done);
+    d.state_->counters.lr = static_cast<double>(current_lr);
+    if (const auto r = d.hooks_.on_checkpoint(d.session_, *d.state_); !r) ++ckpt_failures;
+    return {};
+}
+
+inline exstl::Result<void> RunDriver::FitRun::finish_epoch(std::size_t epoch)
+{
+    // 断点：save_interval==0 时以 epoch 边界为节奏；save_interval>0 时
+    // 末步（step+1==steps_per_epoch）已覆盖 epoch 末，这里不再双写。
+    if (d.cfg_.save_interval == 0) EX_TRY_CHECK(checkpoint(epoch + 1, 0));
+
+    // 评估失败不中止训练（与 TextTrainer 同口径），但计入 RunReport 供调用方观测。
+    if (d.cfg_.enable_eval && d.hooks_.evaluate)
+    {
+        if (const auto r = d.hooks_.evaluate(d.session_, epoch); !r) ++eval_failures;
+    }
+
+    if (d.cfg_.enable_metrics && d.hooks_.on_epoch_end)
+    {
+        RunReport snapshot = report;
+        snapshot.steps_executed = steps_executed;
+        snapshot.samples_executed = samples_executed;
+        snapshot.ckpt_failures = ckpt_failures;
+        snapshot.eval_failures = eval_failures;
+        snapshot.final_lr = current_lr;
+        snapshot.final_epoch = epoch + 1;
+        snapshot.final_step_in_epoch = 0;
+        EX_TRY_MSG(hk, "on_epoch_end 失败", d.hooks_.on_epoch_end(snapshot, epoch));
+    }
+    return {};
+}
+
+inline exstl::Result<void> RunDriver::FitRun::run_epochs()
+{
+    for (int epoch = static_cast<int>(start_epoch); epoch < d.cfg_.epochs; ++epoch)
+    {
+        // epoch 级 lr（step_cosine 由 step 级接管）
+        if (d.cfg_.lr_schedule != "step_cosine") sync_epoch_lr(epoch);
+
+        const std::size_t epoch_first_step =
+            (static_cast<std::size_t>(epoch) == start_epoch) ? start_step : 0;
+        EX_TRY(rw2, d.source_.rewind(static_cast<std::size_t>(epoch), epoch_first_step));
+
+        for (std::size_t step = epoch_first_step; step < steps_per_epoch; ++step)
+        {
+            if (d.cfg_.lr_schedule == "step_cosine")
+                sync_step_lr(static_cast<std::uint64_t>(epoch) *
+                                 static_cast<std::uint64_t>(steps_per_epoch) +
+                             static_cast<std::uint64_t>(step));
+
+            const bool is_final =
+                (d.cfg_.max_steps > 0) && (steps_executed + 1 >= d.cfg_.max_steps);
+            ++steps_executed;
+            last_epoch = static_cast<std::size_t>(epoch);
+            last_step_done = step + 1;
+
+            UpdateRequest req;
+            req.epoch = static_cast<std::size_t>(epoch);
+            req.step = step;
+            req.global_step = abs_global_step(static_cast<std::size_t>(epoch), step);
+            req.lr = current_lr;
+            req.is_final_step = is_final;
+            req.steps_per_epoch = steps_per_epoch;
+
+            EX_TRY(cont, execute_step(req, /*checkpoint_at_epoch_end=*/true));
+            if (!*cont) break;   // false = 中止 / 达到 max_steps 收尾
+        }
+
+        if (stop_training) break;
+
+        EX_TRY_CHECK(finish_epoch(static_cast<std::size_t>(epoch)));
+
+        // --stop-after-epoch：训到该 epoch（1-based，不含）即退出
+        if (d.cfg_.stop_after_epoch > 0 && epoch + 1 >= d.cfg_.stop_after_epoch)
+        {
+            stop_training = true;
+            last_epoch = static_cast<std::size_t>(epoch) + 1;
+            last_step_done = 0;
+            break;
+        }
+    }
+
+    // 正常跑完（未中止/未提前停）⇒ 计数器归一化到 (epochs, 0)
+    // （"下一步位置"语义；与 epoch 边界断点一致）。
+    if (!stop_training && abort_code == 0 && static_cast<std::size_t>(d.cfg_.epochs) > start_epoch)
+    {
+        last_epoch = static_cast<std::size_t>(d.cfg_.epochs);
+        last_step_done = 0;
+    }
+    return {};
+}
+
+inline exstl::Result<void> RunDriver::FitRun::run_steps()
+{
+    // ── 步进驱动（无固定 epoch；RL/在线学习）───────────────────────────────
+    const std::size_t total = d.cfg_.max_steps;   // 0 = 0 步运行（合法）
+    for (std::size_t step = start_step; step < total; ++step)
+    {
+        sync_step_lr(static_cast<std::uint64_t>(step));
+
+        const bool is_final = (step + 1 >= total);
+        ++steps_executed;
+        last_step_done = step + 1;
+
+        UpdateRequest req;
+        req.epoch = 0;
+        req.step = step;
+        req.global_step = abs_global_step(0, step);
+        req.lr = current_lr;
+        req.is_final_step = is_final;
+        req.steps_per_epoch = 0;
+
+        EX_TRY(cont, execute_step(req, /*checkpoint_at_epoch_end=*/false));
+        if (!*cont) break;   // false = 中止 / 达到 max_steps 收尾
+    }
+    return {};
+}
+
+inline RunReport RunDriver::FitRun::finish_report(std::chrono::steady_clock::duration elapsed)
+{
+    // 非中止时停止位置按"下一步位置"归一化（step_done 越过 epoch 末 ⇒
+    // 下一 epoch 第 0 步）；中止保持原始 (epoch, step+1)，与旧口径一致。
+    if (abort_code == 0 && steps_per_epoch > 0 && last_step_done >= steps_per_epoch)
+    {
+        ++last_epoch;
+        last_step_done = 0;
+    }
+
+    report.seconds = std::chrono::duration<Scalar>(elapsed).count();
+    report.elapsed_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    report.steps_executed = steps_executed;
+    report.samples_executed = samples_executed;
+    report.ckpt_failures = ckpt_failures;
+    report.eval_failures = eval_failures;
+    report.abort_code = abort_code;
+    report.final_lr = current_lr;
+    report.final_epoch = last_epoch;
+    report.final_step_in_epoch = last_step_done;
+    return report;
+}
 
 } // namespace nn

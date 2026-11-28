@@ -38,28 +38,6 @@ int g_fail = 0;
 namespace
 {
 
-nn::Tensor matrix_tensor(nn::ComputeEngine& engine, std::size_t rows, std::size_t cols,
-                         std::initializer_list<float> values)
-{
-    nn::Matrix m(rows, cols);
-    EX_ASSERT_ALWAYS(values.size() == m.size(), "matrix_tensor size");
-    auto span = m.span();
-    std::size_t i = 0;
-    for (float v : values)
-        span[i++] = v;
-    return upload(engine, m);
-}
-
-std::vector<float> values_of(nn::ComputeEngine& engine, const nn::Tensor& tensor)
-{
-    auto m = download(engine, tensor);
-    std::vector<float> out;
-    out.reserve(m.size());
-    for (float v : m.span())
-        out.push_back(v);
-    return out;
-}
-
 class ForwardingDistribution final : public nn::PolicyDistribution
 {
 private:
@@ -90,14 +68,6 @@ public:
                                                   std::uint64_t seed) const override
     { return inner_.sample(engine, parameter_mesh, seed); }
 };
-
-bool near_values(const std::vector<float>& got, const std::vector<float>& want, float tol = 2e-5f)
-{
-    if (got.size() != want.size()) return false;
-    for (std::size_t i = 0; i < got.size(); ++i)
-        if (std::fabs(got[i] - want[i]) > tol * (1.0f + std::fabs(want[i]))) return false;
-    return true;
-}
 
 std::vector<float> softmax_column(const std::vector<float>& logits, std::size_t rows,
                                   std::size_t col)
@@ -170,7 +140,7 @@ void test_distribution()
     const std::vector<float> logits_v{1, 0, 0, 2, -1, 0};
     const auto p0 = softmax_column(logits_v, 3, 0);
     const auto p1 = softmax_column(logits_v, 3, 1);
-    CHECK(near_values(values_of(*owner, *logp), {std::log(p0[0]), std::log(p1[1])}),
+    CHECK(near_values(values_of(*owner, *logp), {std::log(p0[0]), std::log(p1[1])}, 2e-5f),
           "categorical log_prob hand reference");
 
     auto entropy = dist.entropy(*owner, logits);
@@ -182,7 +152,7 @@ void test_distribution()
             h0 -= p * std::log(p);
         for (float p : p1)
             h1 -= p * std::log(p);
-        CHECK(near_values(values_of(*owner, *entropy), {h0, h1}),
+        CHECK(near_values(values_of(*owner, *entropy), {h0, h1}, 2e-5f),
               "categorical entropy hand reference");
     }
 
@@ -199,9 +169,8 @@ void test_distribution()
         want_col1[0] = -want_col1[0];
         want_col1[1] = 1 - want_col1[1];
         want_col1[2] = -want_col1[2];
-        CHECK(near_values(values_of(*owner, eval->gradient),
-                          {want_col0[0], want_col1[0], want_col0[1], want_col1[1], want_col0[2],
-                           want_col1[2]}),
+        CHECK(near_values(values_of(*owner, eval->gradient), {want_col0[0], want_col1[0], want_col0[1], want_col1[1], want_col0[2],
+                           want_col1[2]}, 2e-5f),
               "log_prob gradient is onehot - softmax");
     }
 
@@ -212,7 +181,7 @@ void test_distribution()
     {
         CHECK(values_of(*owner, s1->action) == values_of(*owner, s2->action),
               "same categorical sample seed is reproducible");
-        CHECK(near_values(values_of(*owner, s1->log_prob), values_of(*owner, *logp)),
+        CHECK(near_values(values_of(*owner, s1->log_prob), values_of(*owner, *logp), 2e-5f),
               "sample log_prob matches distribution");
     }
 
@@ -304,7 +273,7 @@ void test_value_and_kl()
     auto value_loss = value_obj.forward(*owner, value, fixture->view);
     auto value_grad = value_obj.backward();
     CHECK(value_loss && std::fabs(*value_loss - 1.25f) < 1e-5f, "value regression loss");
-    CHECK(value_grad && near_values(values_of(*owner, *value_grad), {-1, -2}),
+    CHECK(value_grad && near_values(values_of(*owner, *value_grad), {-1, -2}, 2e-5f),
           "value regression gradient");
 
     nn::SampledKlObjective kl;

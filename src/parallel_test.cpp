@@ -1,4 +1,4 @@
-﻿// ── parallel_test — core_parallel.hpp：顶层并行算法（阈值回落语义）─────────
+// ── parallel_test — core_parallel.hpp：顶层并行算法（阈值回落语义）─────────
 // 覆盖：
 //   1. for_each / transform（一元/二元）/ transform_reduce（一元/二元）在
 //      小输入（< exstl::PARALLEL_THRESHOLD，串行回落）下与串行参考逐元素一致

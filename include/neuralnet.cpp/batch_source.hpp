@@ -59,8 +59,9 @@ public:
     [[nodiscard]] virtual std::optional<std::size_t> steps_per_epoch() const
     { return std::nullopt; }
 
-    // 断点定位：把内部游标移到 (epoch, start_step)。无固定 epoch 的域用空实现。
-    // 有固定 epoch 的域在此重排样本顺序（每 epoch shuffle）。
+    // 断点定位：告知本源"从头开始这一轮（epoch）、实际从第 start_step 步继续"。
+    // 实现只需把**取样顺序**恢复成 (seed, epoch) 决定的那一份——当前步位不在源内
+    // 保存，由调用方在 `next(step_hint)` 里携带（step_hint 是唯一的步位真源）。
     [[nodiscard]] virtual exstl::Result<void> rewind(std::size_t /*epoch*/, std::size_t /*start_step*/)
     { return {}; }
 };
@@ -131,7 +132,6 @@ public:
         for (std::size_t e = 0; e <= epoch; ++e)
             std::shuffle(order_.begin(), order_.end(), rng);
         epoch_ = epoch;
-        start_step_ = start_step;
         return {};
     }
 
@@ -159,7 +159,6 @@ private:
     AssembleFn assemble_;
     std::vector<std::size_t> order_;   // 当前 epoch 的样本顺序
     std::size_t epoch_ = 0;
-    std::size_t start_step_ = 0;
 };
 
 } // namespace nn

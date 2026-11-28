@@ -5,7 +5,7 @@
 //   [1] upload_span F32 往返逐位一致；
 //   [2] upload_span F16：RHE 舍入（与 from_matrix 同口径）+ download 升 f32 无损；
 //   [3] 形状/元素数不匹配报错；
-//   [4] nn::detail:: 旧名过渡别名仍可用（向后兼容）。
+//   [4] nn::download_vector 便捷取值形态（公开 API，round-trip）。
 // ─────────────────────────────────────────────────────────────────────────
 
 
@@ -14,6 +14,9 @@
 #include <iostream>
 #include <memory>
 #include <vector>
+
+int g_fail = 0;
+#include "test_common.hpp"
 import nn.cli;
 import nn.core;
 import nn.dataset;
@@ -30,20 +33,14 @@ import nn.train;
 using nn::upload_span;
 using nn::download_vector;
 
-int g_fail = 0;
-#define CHECK(cond, msg)                                                  \
-    do                                                                    \
-    {                                                                     \
-        if (!(cond))                                                      \
-        {                                                                 \
-            std::printf("[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
-            ++g_fail;                                                     \
-        }                                                                 \
-    } while (0)
-
 int main()
 {
     auto engine = nn::create_cpu_engine();
+    if (!engine)
+    {
+        std::printf("[FAIL] CPU 引擎创建失败: %s\n", nn::last_error());
+        return 1;
+    }
 
     // [1] F32 往返逐位一致
     {

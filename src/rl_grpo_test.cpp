@@ -36,36 +36,6 @@ int g_fail = 0;
 namespace
 {
 
-nn::Tensor matrix_tensor(nn::ComputeEngine& engine, std::size_t rows, std::size_t cols,
-                         std::initializer_list<float> values)
-{
-    nn::Matrix m(rows, cols);
-    EX_ASSERT_ALWAYS(values.size() == m.size(), "matrix_tensor size");
-    auto span = m.span();
-    std::size_t i = 0;
-    for (float v : values)
-        span[i++] = v;
-    return upload(engine, m);
-}
-
-std::vector<float> values_of(nn::ComputeEngine& engine, const nn::Tensor& tensor)
-{
-    auto m = download(engine, tensor);
-    std::vector<float> out;
-    out.reserve(m.size());
-    for (float v : m.span())
-        out.push_back(v);
-    return out;
-}
-
-bool near_values(const std::vector<float>& got, const std::vector<float>& want, float tol = 2e-5f)
-{
-    if (got.size() != want.size()) return false;
-    for (std::size_t i = 0; i < got.size(); ++i)
-        if (std::fabs(got[i] - want[i]) > tol * (1.0f + std::fabs(want[i]))) return false;
-    return true;
-}
-
 exstl::Result<nn::TensorRecord> grpo_record(nn::Tensor actions, nn::Tensor mask, nn::Tensor returns,
                                          nn::Tensor old_log_prob, nn::Tensor advantage = {})
 {
@@ -127,7 +97,7 @@ void test_grpo_multiple_groups()
     const float s = std::sqrt(2.0f / 3.0f);
     auto manual_adv = manual_view->advantage();
     CHECK(manual_adv &&
-              near_values(values_of(*owner, *manual_adv), {-1.0f / s, 0, 1.0f / s, 0, 0, 0}),
+              near_values(values_of(*owner, *manual_adv), {-1.0f / s, 0, 1.0f / s, 0, 0, 0}, 2e-5f),
           "GRPO group advantages");
 
     nn::ClippedPolicyObjective policy;

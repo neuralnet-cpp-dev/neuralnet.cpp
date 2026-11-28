@@ -18,7 +18,6 @@
 
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <iostream>
 #include <random>
 #include <string>
@@ -109,14 +108,7 @@ Matrix rand_mat(std::size_t F, std::size_t B, std::mt19937_64& rng)
     return m;
 }
 
-bool matrices_equal(const Matrix& a, const Matrix& b)
-{
-    if (a.rows() != b.rows() || a.cols() != b.cols()) return false;
-    const auto sa = a.span(), sb = b.span();
-    for (std::size_t i = 0; i < sa.size(); ++i)
-        if (sa[i] != sb[i]) return false;
-    return true;
-}
+// matrices_exactly_equal → test_common 的 matrices_exactly_equal（值相等）。
 
 // ── gradcheck 辅助（rmsnorm_gradcheck 同款：中心差分）────────────────────
 Scalar eval_loss(ComputeEngine& engine, nn::Layer& norm, const Tensor& x, const Tensor& go)
@@ -354,9 +346,9 @@ void test_running_stats(ComputeEngine& eng)
         auto x = upload(eng, x_m);
         auto y = bn.forward(x);
         CHECK(y, "推理态 forward");
-        CHECK(matrices_equal(download(eng, extras[0].get()), rm_before),
+        CHECK(matrices_exactly_equal(download(eng, extras[0].get()), rm_before),
               "推理态 forward 不更新 running_mean");
-        CHECK(matrices_equal(download(eng, extras[1].get()), rv_before),
+        CHECK(matrices_exactly_equal(download(eng, extras[1].get()), rv_before),
               "推理态 forward 不更新 running_var");
     }
 }
@@ -590,7 +582,7 @@ void test_model_level(ComputeEngine& eng)
         CHECK(a.size() == b.size(), "参数个数一致");
         bool same = a.size() == b.size();
         for (std::size_t i = 0; i < a.size() && same; ++i)
-            same = matrices_equal(download(eng, a[i].get()), download(eng, b[i].get()));
+            same = matrices_exactly_equal(download(eng, a[i].get()), download(eng, b[i].get()));
         CHECK(same, "参数 save/load 逐位一致");
     }
     // running 统计逐位一致（extra_state 往返）
@@ -599,7 +591,7 @@ void test_model_level(ComputeEngine& eng)
         CHECK(a.size() == b.size() && a.size() == 2 * n_norms, "extra_state 个数一致");
         bool same = a.size() == b.size();
         for (std::size_t i = 0; i < a.size() && same; ++i)
-            same = matrices_equal(download(eng, a[i].get()), download(eng, b[i].get()));
+            same = matrices_exactly_equal(download(eng, a[i].get()), download(eng, b[i].get()));
         CHECK(same, "running 统计 save/load 逐位一致");
     }
     std::remove(file.c_str());
@@ -616,7 +608,12 @@ int main(int argc, char* argv[])
     {
         std::string a = argv[i];
         if (a == "--gpu") use_gpu = true;
-        else if (a == "--tol" && i + 1 < argc) tol = static_cast<Scalar>(std::atof(argv[++i]));
+        else if (a == "--tol" && i + 1 < argc)
+        {
+            auto v = exstl::parse_number<Scalar>(argv[++i]);
+            EX_EXIT(v, 1, "无效 --tol\n");
+            tol = *v;
+        }
         else if (a == "--help")
         {
             std::cout << "用法: batchnorm_test [--gpu] [--tol <f>]\n";

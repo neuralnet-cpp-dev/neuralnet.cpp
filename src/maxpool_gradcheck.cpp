@@ -168,7 +168,7 @@ int main(int argc, char* argv[])
                     cs.W, cs.P, cs.S, cs.B, OH, OW);
 
         MaxPool2D pool(cs.C, cs.H, cs.W, cs.P, cs.S);
-        (void)pool.init(eng);   // M6 段 C：层由 init 绑定引擎
+        EX_EXIT(pool.init(eng), 1, "init 失败: ");   // M6 段 C：层由 init 绑定引擎
         Matrix xm(cs.C * cs.H * cs.W, cs.B);
         for (std::size_t i = 0; i < xm.size(); ++i)
             xm.span()[i] = dist(rng);
@@ -245,7 +245,7 @@ int main(int argc, char* argv[])
         const std::size_t C = 1, H = 2, W = 2, P = 2, S = 2, B = 1;
         std::printf("── 平局用例：C=1 H=2 W=2 pool=2 stride=2（窗口 [1,1;1,0]）──\n");
         MaxPool2D pool(C, H, W, P, S);
-        (void)pool.init(eng);   // M6 段 C：层由 init 绑定引擎
+        EX_EXIT(pool.init(eng), 1, "init 失败: ");   // M6 段 C：层由 init 绑定引擎
         Matrix xm(C * H * W, B);
         xm.span()[0] = 1;
         xm.span()[1] = 1;

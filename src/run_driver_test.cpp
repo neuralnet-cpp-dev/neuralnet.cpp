@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <exstl/error_macros.hpp>
+#include "test_common.hpp"
 import nn.model;
 import nn.train;
 import nn.engine;
@@ -30,16 +31,7 @@ import nn.expr;
 import nn.layer;
 using nn::create_cpu_engine;
 
-static int g_fail = 0;
-#define CHECK(cond, msg)                                                    \
-    do                                                                      \
-    {                                                                       \
-        if (!(cond))                                                        \
-        {                                                                   \
-            std::cout << "    [FAIL] " << (msg) << "  (" << #cond << ")\n"; \
-            ++g_fail;                                                       \
-        }                                                                   \
-    } while (0)
+static int g_fail = 0;   // CHECK_EX 计数器（test_common.hpp 约定）
 
 namespace
 {
@@ -167,7 +159,7 @@ void test_epoch_loop()
 {
     std::cout << "\n── [1] epoch×step 循环：步数 / global_step 递增 ──\n";
     auto fx = Fixture::make();
-    CHECK(fx.session != nullptr, "建 Session");
+    CHECK_EX(fx.session != nullptr, "建 Session");
     if (!fx.session) return;
 
     auto src = make_source(/*n=*/10, /*bs=*/4, /*seed=*/1);   // 3 步/epoch
@@ -176,26 +168,26 @@ void test_epoch_loop()
     auto rec = Recorder{};
 
     auto drv = nn::RunDriver::create(*fx.session, src, std::make_unique<nn::TextTrainState>(), cfg);
-    CHECK(drv.has_value(), "RunDriver::create");
+    CHECK_EX(drv.has_value(), "RunDriver::create");
     if (!drv) return;
     drv->set_hooks(rec.make_hooks());
 
     auto rep = drv->fit();
-    CHECK(rep.has_value(), "fit 成功");
+    CHECK_EX(rep.has_value(), "fit 成功");
     if (!rep) return;
-    CHECK(rep->steps_executed == 6, "2 epoch × 3 步 = 6 步");
-    CHECK(rec.reqs.size() == 6, "do_update 被调 6 次");
-    CHECK(rep->samples_executed == 6 * 4, "样本数 = 步数 × 4");
+    CHECK_EX(rep->steps_executed == 6, "2 epoch × 3 步 = 6 步");
+    CHECK_EX(rec.reqs.size() == 6, "do_update 被调 6 次");
+    CHECK_EX(rep->samples_executed == 6 * 4, "样本数 = 步数 × 4");
     // global_step 连续递增 0..5
     bool seq_ok = true;
     for (std::size_t i = 0; i < rec.reqs.size(); ++i)
         if (rec.reqs[i].global_step != i) seq_ok = false;
-    CHECK(seq_ok, "global_step 连续 0..5");
+    CHECK_EX(seq_ok, "global_step 连续 0..5");
     // epoch/step 网格
-    CHECK(rec.reqs[0].epoch == 0 && rec.reqs[0].step == 0, "首步 (0,0)");
-    CHECK(rec.reqs[3].epoch == 1 && rec.reqs[3].step == 0, "第 4 步 (1,0)");
-    CHECK(rep->final_epoch == 2 && rep->final_step_in_epoch == 0, "正常跑完 = (epochs,0)");
-    CHECK(rep->abort_code == 0, "无中止");
+    CHECK_EX(rec.reqs[0].epoch == 0 && rec.reqs[0].step == 0, "首步 (0,0)");
+    CHECK_EX(rec.reqs[3].epoch == 1 && rec.reqs[3].step == 0, "第 4 步 (1,0)");
+    CHECK_EX(rep->final_epoch == 2 && rep->final_step_in_epoch == 0, "正常跑完 = (epochs,0)");
+    CHECK_EX(rep->abort_code == 0, "无中止");
 }
 
 // ── [2] lr 接线 ────────────────────────────────────────────────────────
@@ -220,12 +212,12 @@ void test_lr_wiring()
         {
             drv->set_hooks(rec.make_hooks());
             (void)drv->fit();
-            CHECK(rec.reqs.size() == 12, "4 epoch × 3 步");
+            CHECK_EX(rec.reqs.size() == 12, "4 epoch × 3 步");
             // 同一 epoch 内 lr 恒定；epoch 间递减（warmup=0）
             const bool same_within =
                 rec.reqs[0].lr == rec.reqs[1].lr && rec.reqs[1].lr == rec.reqs[2].lr;
-            CHECK(same_within, "epoch 0 内 lr 恒定");
-            CHECK(rec.reqs[0].lr > rec.reqs[3].lr && rec.reqs[3].lr > rec.reqs[9].lr,
+            CHECK_EX(same_within, "epoch 0 内 lr 恒定");
+            CHECK_EX(rec.reqs[0].lr > rec.reqs[3].lr && rec.reqs[3].lr > rec.reqs[9].lr,
                   "cosine 跨 epoch 递减");
         }
     }
@@ -244,9 +236,9 @@ void test_lr_wiring()
         {
             drv->set_hooks(rec.make_hooks());
             (void)drv->fit();
-            CHECK(rec.reqs.size() == 6, "step_cosine 6 步");
+            CHECK_EX(rec.reqs.size() == 6, "step_cosine 6 步");
             // step 级：同一 epoch 内 lr 不再恒定（cosine 随步下降）
-            CHECK(rec.reqs[0].lr > rec.reqs[1].lr, "step_cosine 逐步下降");
+            CHECK_EX(rec.reqs[0].lr > rec.reqs[1].lr, "step_cosine 逐步下降");
         }
     }
 }
@@ -270,13 +262,13 @@ void test_checkpoint_cadence()
         {
             drv->set_hooks(rec.make_hooks());
             (void)drv->fit();
-            CHECK(rec.ckpt_calls == 2, "2 epoch → 2 次 epoch 边界断点");
-            CHECK(!rec.ckpt_counters.empty() && rec.ckpt_counters.back().epoch == 2,
+            CHECK_EX(rec.ckpt_calls == 2, "2 epoch → 2 次 epoch 边界断点");
+            CHECK_EX(!rec.ckpt_counters.empty() && rec.ckpt_counters.back().epoch == 2,
                   "末次断点计数器 epoch = 2（下一步位置）");
-            CHECK(rec.ckpt_counters.back().global_step == 6,
+            CHECK_EX(rec.ckpt_counters.back().global_step == 6,
                   "断点 global_step = 绝对步号 2×3+0 = 6（跨续训累计）");
-            CHECK(rec.epoch_end_calls == 2, "on_epoch_end 每 epoch 一次");
-            CHECK(rec.eval_calls == 2, "evaluate 每 epoch 一次");
+            CHECK_EX(rec.epoch_end_calls == 2, "on_epoch_end 每 epoch 一次");
+            CHECK_EX(rec.eval_calls == 2, "evaluate 每 epoch 一次");
         }
     }
 
@@ -292,7 +284,7 @@ void test_checkpoint_cadence()
         {
             drv->set_hooks(rec.make_hooks());
             (void)drv->fit();
-            CHECK(rec.ckpt_calls >= 6, "save_interval=1 → 每步断点");
+            CHECK_EX(rec.ckpt_calls >= 6, "save_interval=1 → 每步断点");
         }
     }
 
@@ -308,8 +300,8 @@ void test_checkpoint_cadence()
         {
             drv->set_hooks(rec.make_hooks());
             auto rep = drv->fit();
-            CHECK(rep && rep->ckpt_failures == 2, "断点失败计 2 次且训练继续");
-            CHECK(rep && rep->steps_executed == 6, "断点失败不中止训练");
+            CHECK_EX(rep && rep->ckpt_failures == 2, "断点失败计 2 次且训练继续");
+            CHECK_EX(rep && rep->steps_executed == 6, "断点失败不中止训练");
         }
     }
 }
@@ -327,16 +319,16 @@ void test_max_steps()
     cfg.max_steps = 4;
     auto rec = Recorder{};
     auto drv = nn::RunDriver::create(*fx.session, src, std::make_unique<nn::TextTrainState>(), cfg);
-    CHECK(drv.has_value(), "epochs>max_steps 时 create 仍合法");
+    CHECK_EX(drv.has_value(), "epochs>max_steps 时 create 仍合法");
     if (!drv) return;
     drv->set_hooks(rec.make_hooks());
     auto rep = drv->fit();
-    CHECK(rep.has_value(), "fit");
+    CHECK_EX(rep.has_value(), "fit");
     if (!rep) return;
-    CHECK(rep->steps_executed == 4, "只执行 4 步");
-    CHECK(rec.reqs.size() == 4, "do_update 4 次");
-    CHECK(rec.reqs.back().is_final_step, "最后一步 is_final_step=true");
-    CHECK(!rec.reqs[0].is_final_step, "首步 is_final_step=false");
+    CHECK_EX(rep->steps_executed == 4, "只执行 4 步");
+    CHECK_EX(rec.reqs.size() == 4, "do_update 4 次");
+    CHECK_EX(rec.reqs.back().is_final_step, "最后一步 is_final_step=true");
+    CHECK_EX(!rec.reqs[0].is_final_step, "首步 is_final_step=false");
 }
 
 // ── [5] --stop-after-epoch ─────────────────────────────────────────────
@@ -355,10 +347,10 @@ void test_stop_after_epoch()
     if (!drv) return;
     drv->set_hooks(rec.make_hooks());
     auto rep = drv->fit();
-    CHECK(rep.has_value(), "fit");
+    CHECK_EX(rep.has_value(), "fit");
     if (!rep) return;
-    CHECK(rep->steps_executed == 6, "2 epoch × 3 步 = 6 步");
-    CHECK(rep->final_epoch == 2, "停在 epoch 2");
+    CHECK_EX(rep->steps_executed == 6, "2 epoch × 3 步 = 6 步");
+    CHECK_EX(rep->final_epoch == 2, "停在 epoch 2");
 }
 
 // ── [6] 探针中止 ───────────────────────────────────────────────────────
@@ -377,10 +369,10 @@ void test_abort()
     if (!drv) return;
     drv->set_hooks(rec.make_hooks());
     auto rep = drv->fit();
-    CHECK(rep.has_value(), "fit 返回报告（非错误）");
+    CHECK_EX(rep.has_value(), "fit 返回报告（非错误）");
     if (!rep) return;
-    CHECK(rep->abort_code == 9, "abort_code = 9");
-    CHECK(rep->steps_executed == 5, "中止后不再推进（4 成功 + 1 中止）");
+    CHECK_EX(rep->abort_code == 9, "abort_code = 9");
+    CHECK_EX(rep->steps_executed == 5, "中止后不再推进（4 成功 + 1 中止）");
 }
 
 // ── [7] 步进驱动（无固定 epoch）────────────────────────────────────────
@@ -396,19 +388,19 @@ void test_step_driven()
     cfg.max_steps = 7;
     auto rec = Recorder{};
     auto drv = nn::RunDriver::create(*fx.session, src, std::make_unique<nn::TextTrainState>(), cfg);
-    CHECK(drv.has_value(), "epochs=0 + max_steps → create 合法");
+    CHECK_EX(drv.has_value(), "epochs=0 + max_steps → create 合法");
     if (!drv) return;
     drv->set_hooks(rec.make_hooks());
     auto rep = drv->fit();
-    CHECK(rep.has_value(), "fit");
+    CHECK_EX(rep.has_value(), "fit");
     if (!rep) return;
-    CHECK(rep->steps_executed == 7, "跑满 7 步");
-    CHECK(rec.reqs.size() == 7, "do_update 7 次");
+    CHECK_EX(rep->steps_executed == 7, "跑满 7 步");
+    CHECK_EX(rec.reqs.size() == 7, "do_update 7 次");
     bool spe0 = true;
     for (auto& r : rec.reqs)
         if (r.steps_per_epoch != 0) spe0 = false;
-    CHECK(spe0, "步进驱动 steps_per_epoch=0");
-    CHECK(rec.reqs.back().is_final_step, "末步 is_final_step=true");
+    CHECK_EX(spe0, "步进驱动 steps_per_epoch=0");
+    CHECK_EX(rec.reqs.back().is_final_step, "末步 is_final_step=true");
 }
 
 // ── [8] 参数与必选钩子校验 ─────────────────────────────────────────────
@@ -419,11 +411,11 @@ void test_validation()
     if (!fx.session) return;
     auto src = make_source(10, 4, 7);
 
-    CHECK(!nn::RunDriver::create(*fx.session, src, nullptr, {}).has_value(), "state 为空 → 报错");
+    CHECK_EX(!nn::RunDriver::create(*fx.session, src, nullptr, {}).has_value(), "state 为空 → 报错");
     {
         nn::RunDriverConfig bad;
         bad.epochs = -1;
-        CHECK(!nn::RunDriver::create(*fx.session, src, std::make_unique<nn::TextTrainState>(), bad)
+        CHECK_EX(!nn::RunDriver::create(*fx.session, src, std::make_unique<nn::TextTrainState>(), bad)
                    .has_value(),
               "epochs=-1 → 报错");
     }
@@ -434,19 +426,19 @@ void test_validation()
         zero.max_steps = 0;
         auto z =
             nn::RunDriver::create(*fx.session, src, std::make_unique<nn::TextTrainState>(), zero);
-        CHECK(z.has_value(), "epochs=0 + max_steps=0 → 0 步运行合法");
+        CHECK_EX(z.has_value(), "epochs=0 + max_steps=0 → 0 步运行合法");
         if (z)
         {
             z->set_hooks(rec_empty_hooks());
             auto zr = z->fit();
-            CHECK(zr && zr->steps_executed == 0, "0 步运行 → steps_executed=0");
+            CHECK_EX(zr && zr->steps_executed == 0, "0 步运行 → steps_executed=0");
         }
     }
     {
         nn::RunDriverConfig bad;
         bad.epochs = 2;
         bad.stop_after_epoch = 5;
-        CHECK(!nn::RunDriver::create(*fx.session, src, std::make_unique<nn::TextTrainState>(), bad)
+        CHECK_EX(!nn::RunDriver::create(*fx.session, src, std::make_unique<nn::TextTrainState>(), bad)
                    .has_value(),
               "stop_after_epoch > epochs → 报错");
     }
@@ -456,7 +448,7 @@ void test_validation()
         cfg.epochs = 1;
         auto drv =
             nn::RunDriver::create(*fx.session, src, std::make_unique<nn::TextTrainState>(), cfg);
-        if (drv) CHECK(!drv->fit().has_value(), "缺 do_update → fit 报错");
+        if (drv) CHECK_EX(!drv->fit().has_value(), "缺 do_update → fit 报错");
     }
 }
 
@@ -479,13 +471,13 @@ void test_resume_start()
     if (!drv) return;
     drv->set_hooks(rec.make_hooks());
     auto rep = drv->fit();
-    CHECK(rep.has_value(), "fit");
+    CHECK_EX(rep.has_value(), "fit");
     if (!rep) return;
     // epoch 1 从 step 1 起（2 步）+ epoch 2（3 步）= 5 步
-    CHECK(rep->steps_executed == 5, "续训从 (1,1) 起 = 5 步");
-    CHECK(!rec.reqs.empty() && rec.reqs[0].epoch == 1 && rec.reqs[0].step == 1,
+    CHECK_EX(rep->steps_executed == 5, "续训从 (1,1) 起 = 5 步");
+    CHECK_EX(!rec.reqs.empty() && rec.reqs[0].epoch == 1 && rec.reqs[0].step == 1,
           "首步 = (epoch 1, step 1)");
-    CHECK(rec.reqs[0].global_step == 4,
+    CHECK_EX(rec.reqs[0].global_step == 4,
           "续训首步 global_step = 绝对步号 1×3+1 = 4（非进程本地 0）");
 }
 

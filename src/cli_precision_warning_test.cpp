@@ -175,7 +175,7 @@ void test_helper_matrix()
 }
 
 // ── [3] 真实 CLI 子进程：警告出现在 stderr、退出码不变 ───────────────────
-// 返回 false = 二进制缺失（调用方据此计 skip）。
+// 二进制缺失的判断已上移 main（本函数只负责跑与断言）。
 void test_cli_stderr(const std::string& exe, const std::string& label,
                      const std::string& dataset_arg)
 {

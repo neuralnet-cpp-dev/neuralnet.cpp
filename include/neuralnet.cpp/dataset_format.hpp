@@ -2,7 +2,7 @@
 
 // ══════════════════════════════════════════════════════════════════════════
 //  dataset_format.hpp — .nnvocab / .nndataset 文件格式公共件
-//  （设计见 docs/todo/19-unified-dataset.md §4）
+//  （设计见 docs/internal/19-unified-dataset.md §4）
 //
 //  文件标签（两类文件通用）：
 //    [label] := [magic 4B][file_version u32]
@@ -108,6 +108,12 @@ struct FileLabel
 {
     std::uint64_t count = 0;
     if (!detail::take_u64(value, count)) EX_FAIL("decode_vocab_blob: 缺少词表计数");
+    // 计数来自字节流，未校验即 reserve 会在坏文件上巨量分配（-fno-exceptions 下
+    // bad_alloc → terminate）。每个条目至少占 8 字节长度头，故 count 不可能超过
+    // 剩余字节数 / 8——超了就是损坏/篡改，按此上限先拒绝。
+    if (count > value.size() / sizeof(std::uint64_t))
+        EX_FAIL("decode_vocab_blob: 词表计数超出数据长度（count=" + std::to_string(count) +
+                ", 剩余 " + std::to_string(value.size()) + " 字节）；文件已损坏或被篡改");
     std::vector<std::string> vocab;
     vocab.reserve(static_cast<std::size_t>(count));
     for (std::uint64_t i = 0; i < count; ++i)

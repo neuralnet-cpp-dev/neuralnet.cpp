@@ -1,8 +1,8 @@
-// ── rl_gpu_smoke_test — RL 表达式在 Vulkan AOT 注册表的端到端冒烟 ────────
+// ── rl_gpu_smoke_test — RL 表达式在 GPU（运行期 JIT）上的端到端冒烟 ──────
 //
 // 覆盖 GAE、categorical distribution、PPO policy/value clip 与 GRPO preset。
 // 无 Vulkan/设备时返回 77（ctest SKIP）。数值正确性由 CPU 门禁负责；本用例
-// 专门抓 AOT 结构漏登记与 GPU 设备域错误。
+// 专门抓 JIT 现编路径（首次执行生成 .nnk 缓存）与 GPU 设备域错误。
 // ─────────────────────────────────────────────────────────────────────────
 
 #include <exstl/error_macros.hpp>
@@ -34,18 +34,6 @@ int g_fail = 0;
 
 namespace
 {
-
-nn::Tensor matrix_tensor(nn::ComputeEngine& engine, std::size_t rows, std::size_t cols,
-                         std::initializer_list<float> values)
-{
-    nn::Matrix m(rows, cols);
-    EX_ASSERT_ALWAYS(values.size() == m.size(), "matrix_tensor size");
-    auto span = m.span();
-    std::size_t i = 0;
-    for (float v : values)
-        span[i++] = v;
-    return upload(engine, m);
-}
 
 bool finite(nn::ComputeEngine& engine, const nn::Tensor& tensor)
 {

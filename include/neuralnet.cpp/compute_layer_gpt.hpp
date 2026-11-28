@@ -8,9 +8,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <random>
@@ -120,10 +117,12 @@ public:
 
     [[nodiscard]] exstl::Result<Tensor> forward_recompute(const Tensor& saved_input) override
     {
-        // 临时关闭本块及其子层的 checkpoint 模式，使 forward 重建缓存
+        // 临时关闭本块及其子层的 checkpoint 模式使 forward 重建缓存，随后恢复
+        // 进入前的前值（失败路径同样恢复——本块的标志位不该被这次重算改写）。
+        const bool prev_ckpt = checkpoint_mode_;
         set_checkpoint_mode(false);
         auto r = forward(saved_input);
-        set_checkpoint_mode(true);
+        set_checkpoint_mode(prev_ckpt);
         return r;
     }
 
@@ -259,7 +258,7 @@ private:
     // true：head 复用 token_emb_（logits = W_embᵀ·x），lm_head_ 不建参数、
     //       不进 parameters()；head 侧 dW 累加进 grad_token_emb_（与嵌入侧
     //       的 scatter_add_rows 同一张缓冲，优化器每步只清一次）。
-    // false（默认）：ls_head_ 是独立 Linear —— 既有路径逐位不变。
+    // false（默认）：lm_head_ 是独立 Linear —— 既有路径逐位不变。
     bool tie_embeddings_ = false;
     Tensor head_input_cache_;   // tied 时 head 侧求 dW 所需的输入（ln_f 输出）
 

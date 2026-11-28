@@ -7,10 +7,12 @@
 //  设计：
 //    - 文本读取函数返回 Result<T>，失败时返回 Error 错误信息
 //    - 使用 std::istreambuf_iterator 读取，避免 tellg 失败风险
-//    - 二进制 I/O 的字节级转换（std::as_bytes + 唯一一处 reinterpret_cast）
-//      收敛在本头的 write_pod / read_pod / write_pod_span / read_pod_span
-//      四个函数内，库内其它位置不出现 reinterpret_cast 字节 cast
-//      （设计取向：二进制 I/O 是合法边界，收敛到本头而非消灭）
+//    - 二进制 I/O 的 char↔对象字节边界收敛在本头的 write_pod / read_pod /
+//      write_pod_span / read_pod_span 四个函数内：**L2 计算路径（Layer/Loss/
+//      Optimizer/Model 头）不出现任何字节级 reinterpret_cast**，字节 cast 只
+//      存在于 I/O 与摘要两类边界，且各自收敛（本头 = 文件读写边界；
+//      core_sha256.hpp = 摘要压缩入口边界）
+//      （设计取向：二进制 I/O 是合法边界，收敛到边界而非消灭）
 // ═══════════════════════════════════════════════════════════════════════════
 
 #include <concepts>
@@ -79,10 +81,11 @@ sha256_file_prefix(const std::string& path, std::uint64_t limit_bytes = ~std::ui
     return sha256_hex(*d);
 }
 
-// ── 二进制 POD 读写（全库 reinterpret_cast 字节边界的唯一收敛点）───────
+// ── 二进制 POD 读写（文件 I/O 侧的字节边界收敛点）──────────────────────
 // std::basic_istream/ostream 的 char 接口与 C++ 对象字节表示之间的转换
-// 走 std::as_bytes / std::as_writable_bytes + 本段内唯一的
-// reinterpret_cast；其它模块一律调用这四个函数。
+// 走 std::as_bytes / std::as_writable_bytes + 本段内的 reinterpret_cast。
+// 凡写盘/读盘的字节转换都调用这四个函数；摘要侧的另一处边界在
+// core_sha256.hpp 的压缩入口。
 // 返回值：流的 good 状态（false = 读/写失败，调用方决定错误语义）。
 
 // 写单个平凡可拷贝对象（定长 POD / 整数 / float 等）
@@ -108,7 +111,9 @@ inline bool read_pod(std::istream& is, T& v)
 }
 
 // 写连续字节序列（std::span 视图，如 matrix 数据、packed 结构体数组）
+// 元素类型同样要求平凡可拷贝：写非平凡类型的对象表示是无定义的用途。
 template <typename T, std::size_t Ext = std::dynamic_extent>
+    requires std::is_trivially_copyable_v<T>
 inline bool write_pod_span(std::ostream& os, const std::span<T, Ext>& s)
 {
     auto bytes = std::as_bytes(s);
@@ -119,6 +124,7 @@ inline bool write_pod_span(std::ostream& os, const std::span<T, Ext>& s)
 
 // 读连续字节序列
 template <typename T, std::size_t Ext = std::dynamic_extent>
+    requires std::is_trivially_copyable_v<T>
 inline bool read_pod_span(std::istream& is, const std::span<T, Ext>& s)
 {
     auto bytes = std::as_writable_bytes(s);

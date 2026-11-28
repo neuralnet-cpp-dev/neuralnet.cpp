@@ -48,12 +48,14 @@ namespace
 
 
 // 用当前参数前向，返回 L = Σ y*go
+// forward / to_matrix 失败意味着被测层或引擎已经坏了：后面每一步差分都建在
+// 这个结果上，静默解引用会变成 UB —— 明确终止（EX_UNWRAP 打印错误与位置）。
 Scalar eval_loss(ComputeEngine& engine, Layer& norm, const Tensor& x, const Tensor& go)
 {
-    auto y = norm.forward(x);
-    auto y_m = engine.to_matrix(*y);
-    auto go_m = engine.to_matrix(go);
-    return dot(*y_m, *go_m);
+    const Tensor y = EX_UNWRAP(norm.forward(x));
+    const Matrix y_m = EX_UNWRAP(engine.to_matrix(y));
+    const Matrix go_m = EX_UNWRAP(engine.to_matrix(go));
+    return dot(y_m, go_m);
 }
 
 

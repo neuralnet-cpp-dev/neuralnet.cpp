@@ -32,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "compute_engine.hpp"
@@ -146,17 +147,14 @@ public:
         }
 
         ComputeEngine& engine = model.engine();
-        auto opt =
-            create_optimizer(cfg.optimizer, engine, model.parameters(), model.param_gradients(),
-                             cfg.lr, cfg.weight_decay, cfg.precision, cfg.beta1, cfg.beta2);
-        if (!opt)
-            EX_FAIL("TrainingSession::create: 未知优化器 '" + cfg.optimizer +
-                    "'"
-                    "（可用: sgd / sgd_momentum / adam / adamw / adamwquant / muon）");
+        // 未知名在工厂侧已是错误（消息带 kOptimizerTable 的名单，RV-04）
+        EX_TRY(opt, create_optimizer(cfg.optimizer, engine, model.parameters(),
+                                     model.param_gradients(), cfg.lr, cfg.weight_decay,
+                                     cfg.precision, cfg.beta1, cfg.beta2));
 
         TrainingSessionState state;
         state.current_lr = cfg.lr;
-        return TrainingSession(std::move(model), std::move(opt), std::move(cfg), std::move(state));
+        return TrainingSession(std::move(model), std::move(*opt), std::move(cfg), std::move(state));
     }
 
     TrainingSession(TrainingSession&&) noexcept = default;
@@ -176,305 +174,32 @@ public:
     [[nodiscard]] std::uint64_t step_count() const noexcept { return state_.optimizer_step; }
 
     // 核心单步入口。`step_fn` 只在本次调用期间使用，不进入 Session 状态。
+    // 单 Tensor 与具名多输出两个入口共用 run_micro_step_ 骨架：累积/归一化/
+    // 裁剪/update 的语义只有一份实现，入口之间只差梯度容器与 backward 入口。
     template <class Batch, class StepFn>
     [[nodiscard]] exstl::Result<TrainingStepReport>
     train_step(const Batch& batch, TrainingStepOptions options, StepFn&& step_fn)
     {
-        if (state_.accumulation_dirty)
-            EX_FAIL("TrainingSession::train_step: 上一次失败留下了不完整梯度；"
-                    "请先 reset_accumulation()");
-        if (options.normalization_units == 0)
-            EX_FAIL("TrainingSession::train_step: normalization_units 必须 > 0");
-
-        const bool starts_update = state_.microsteps_in_update == 0;
-        if (starts_update)
-        {
-            if (options.lr) set_lr(*options.lr);
-            state_.update_lr = state_.current_lr;
-            state_.update_normalization_units = options.normalization_units;
-        }
-        else
-        {
-            if (options.lr && *options.lr != state_.update_lr)
-                EX_FAIL("TrainingSession::train_step: 同一 update 的 lr 发生变化");
-            if (options.normalization_units != state_.update_normalization_units)
-                EX_FAIL("TrainingSession::train_step: 同一 update 的 "
-                        "normalization_units 发生变化（" +
-                        std::to_string(state_.update_normalization_units) + " vs " +
-                        std::to_string(options.normalization_units) + "）");
-        }
-
-        // update 起点不再清零：finish_update_ 成功路径已 zero_grad，构造期
-        // InitSpec::zero 与 reset_accumulation() 也保证干净；失败路径靠
-        // accumulation_dirty 拦截到 reset。begin_and_zero_ 每步多打一轮
-        // ~N 次 fill（forward 内 140 次/步的来源之一），成功路径恒冗余。
-
-        RecordingGuard rec{engine()};
-        auto out_r = step_fn(model_, engine(), batch);
-        if (!out_r)
-        {
-            state_.accumulation_dirty = true;
-            EX_FAIL(out_r.error());
-        }
-        TrainingStepOutput out = std::move(*out_r);
-        if (!out.grad.valid())
-        {
-            state_.accumulation_dirty = true;
-            EX_FAIL("TrainingSession::train_step: Step 回调返回了空梯度");
-        }
-
-        if (out.gradient_units > 0 && options.normalization_units != out.gradient_units)
-        {
-            if (out.gradient_units > options.normalization_units)
-            {
-                state_.accumulation_dirty = true;
-                EX_FAIL("TrainingSession::train_step: gradient_units 超出 "
-                        "normalization_units（" +
-                        std::to_string(out.gradient_units) + " > " +
-                        std::to_string(options.normalization_units) + "）");
-            }
-            const Scalar scale = static_cast<Scalar>(out.gradient_units) /
-                                 static_cast<Scalar>(options.normalization_units);
-            auto sr = engine().scale_inplace(out.grad, scale);
-            if (!sr)
-            {
-                state_.accumulation_dirty = true;
-                EX_FAIL(sr.error());
-            }
-        }
-
-        auto bwd = model_.backward(out.grad);
-        if (!bwd)
-        {
-            state_.accumulation_dirty = true;
-            EX_FAIL(bwd.error());
-        }
-
-        if (out.loss_sum.valid())
-        {
-            if (!state_.pending_loss_sum.valid())
-            {
-                state_.pending_loss_sum = std::move(out.loss_sum);
-            }
-            else
-            {
-                auto ar = engine().accumulate(state_.pending_loss_sum, out.loss_sum);
-                if (!ar)
-                {
-                    state_.accumulation_dirty = true;
-                    EX_FAIL(ar.error());
-                }
-            }
-            state_.pending_loss_units += out.loss_units;
-        }
-
-        auto end_r = rec.finish();
-        if (!end_r)
-        {
-            state_.accumulation_dirty = true;
-            EX_FAIL(end_r.error());
-        }
-        ++state_.microsteps_in_update;
-
-        const bool update_ready = state_.microsteps_in_update >= cfg_.grad_accum_steps;
-        if (!update_ready && !options.force_update)
-        {
-            TrainingStepReport report;
-            report.optimizer_step = state_.optimizer_step;
-            report.microsteps_accumulated = state_.microsteps_in_update;
-            return report;
-        }
-
-        if (options.before_update)
-        {
-            auto stop_r = options.before_update();
-            if (!stop_r)
-            {
-                state_.accumulation_dirty = true;
-                EX_FAIL(stop_r.error());
-            }
-            if (*stop_r)
-            {
-                auto rr = reset_accumulation();
-                EX_TRY_CHECK(rr);
-                TrainingStepReport report;
-                report.aborted = true;
-                report.optimizer_step = state_.optimizer_step;
-                return report;
-            }
-        }
-
-        auto update_r = finish_update_(options);
-        EX_TRY_CHECK(update_r);
-
-        TrainingStepReport report;
-        report.parameters_updated = true;
-        report.optimizer_step = state_.optimizer_step;
-        report.microsteps_accumulated = state_.microsteps_in_update;
-        report.loss_sum = std::move(state_.pending_loss_sum);
-        report.loss_units = state_.pending_loss_units;
-        clear_accumulation_state_();
-        return report;
+        return run_micro_step_<TrainingStepOutput>("train_step", batch, std::move(options),
+                                                   std::forward<StepFn>(step_fn));
     }
 
-    // 具名多输出版本：更新/累积/归一化/裁剪语义与 train_step 完全一致，唯一差别
-    // 是 step_fn 返回 GradientBundle 并走 Model::backward_named。
+    // 具名多输出版本：`step_fn` 返回 GradientBundle，走 Model::backward_named。
     template <class Batch, class StepFn>
     [[nodiscard]] exstl::Result<TrainingStepReport>
     train_named_step(const Batch& batch, TrainingStepOptions options, StepFn&& step_fn)
     {
-        if (state_.accumulation_dirty)
-            EX_FAIL("TrainingSession::train_named_step: 上一次失败留下了不完整"
-                    "梯度；请先 reset_accumulation()");
-        if (options.normalization_units == 0)
-            EX_FAIL("TrainingSession::train_named_step: normalization_units "
-                    "必须 > 0");
-
-        const bool starts_update = state_.microsteps_in_update == 0;
-        if (starts_update)
-        {
-            if (options.lr) set_lr(*options.lr);
-            state_.update_lr = state_.current_lr;
-            state_.update_normalization_units = options.normalization_units;
-        }
-        else
-        {
-            if (options.lr && *options.lr != state_.update_lr)
-                EX_FAIL("TrainingSession::train_named_step: 同一 update 的 lr "
-                        "发生变化");
-            if (options.normalization_units != state_.update_normalization_units)
-                EX_FAIL("TrainingSession::train_named_step: 同一 update 的 "
-                        "normalization_units 发生变化（" +
-                        std::to_string(state_.update_normalization_units) + " vs " +
-                        std::to_string(options.normalization_units) + "）");
-        }
-
-        // 同 train_step：update 起点不重复 zero_grad（见上方注释）。
-
-        RecordingGuard rec{engine()};
-        auto out_r = step_fn(model_, engine(), batch);
-        if (!out_r)
-        {
-            state_.accumulation_dirty = true;
-            EX_FAIL(out_r.error());
-        }
-        NamedTrainingStepOutput out = std::move(*out_r);
-        if (out.gradients.size() == 0)
-        {
-            state_.accumulation_dirty = true;
-            EX_FAIL("TrainingSession::train_named_step: Step 回调返回了空梯度包");
-        }
-
-        if (out.gradient_units > 0 && options.normalization_units != out.gradient_units)
-        {
-            if (out.gradient_units > options.normalization_units)
-            {
-                state_.accumulation_dirty = true;
-                EX_FAIL("TrainingSession::train_named_step: gradient_units "
-                        "超出 normalization_units（" +
-                        std::to_string(out.gradient_units) + " > " +
-                        std::to_string(options.normalization_units) + "）");
-            }
-            const Scalar scale = static_cast<Scalar>(out.gradient_units) /
-                                 static_cast<Scalar>(options.normalization_units);
-            for (std::size_t i = 0; i < out.gradients.schema().size(); ++i)
-            {
-                const FieldHandle handle{out.gradients.schema().fingerprint(), i};
-                auto grad_r = out.gradients.require(handle);
-                EX_TRY_CHECK(grad_r);
-                if (*grad_r == nullptr) continue;
-                auto sr = engine().scale_inplace(**grad_r, scale);
-                if (!sr)
-                {
-                    state_.accumulation_dirty = true;
-                    EX_FAIL(sr.error());
-                }
-            }
-        }
-
-        auto bwd = model_.backward_named(out.gradients);
-        if (!bwd)
-        {
-            state_.accumulation_dirty = true;
-            EX_FAIL(bwd.error());
-        }
-
-        if (out.loss_sum.valid())
-        {
-            if (!state_.pending_loss_sum.valid())
-            {
-                state_.pending_loss_sum = std::move(out.loss_sum);
-            }
-            else
-            {
-                auto ar = engine().accumulate(state_.pending_loss_sum, out.loss_sum);
-                if (!ar)
-                {
-                    state_.accumulation_dirty = true;
-                    EX_FAIL(ar.error());
-                }
-            }
-            state_.pending_loss_units += out.loss_units;
-        }
-
-        auto end_r = rec.finish();
-        if (!end_r)
-        {
-            state_.accumulation_dirty = true;
-            EX_FAIL(end_r.error());
-        }
-        ++state_.microsteps_in_update;
-
-        const bool update_ready = state_.microsteps_in_update >= cfg_.grad_accum_steps;
-        if (!update_ready && !options.force_update)
-        {
-            TrainingStepReport report;
-            report.optimizer_step = state_.optimizer_step;
-            report.microsteps_accumulated = state_.microsteps_in_update;
-            return report;
-        }
-
-        if (options.before_update)
-        {
-            auto stop_r = options.before_update();
-            if (!stop_r)
-            {
-                state_.accumulation_dirty = true;
-                EX_FAIL(stop_r.error());
-            }
-            if (*stop_r)
-            {
-                auto rr = reset_accumulation();
-                EX_TRY_CHECK(rr);
-                TrainingStepReport report;
-                report.aborted = true;
-                report.optimizer_step = state_.optimizer_step;
-                return report;
-            }
-        }
-
-        auto update_r = finish_update_(options);
-        EX_TRY_CHECK(update_r);
-
-        TrainingStepReport report;
-        report.parameters_updated = true;
-        report.optimizer_step = state_.optimizer_step;
-        report.microsteps_accumulated = state_.microsteps_in_update;
-        report.loss_sum = std::move(state_.pending_loss_sum);
-        report.loss_units = state_.pending_loss_units;
-        clear_accumulation_state_();
-        return report;
+        return run_micro_step_<NamedTrainingStepOutput>(
+            "train_named_step", batch, std::move(options), std::forward<StepFn>(step_fn));
     }
 
     // 失败后显式丢弃不完整 update。正常情况下 train_step 在 update 边界自动清零。
     [[nodiscard]] exstl::Result<void> reset_accumulation()
     {
         clear_accumulation_state_();
-        auto b = engine().begin_batch();
-        if (!b) return b;
+        EX_TRY_CHECK(engine().begin_batch());
         RecordingGuard rec{engine()};
-        auto z = model_.zero_grad();
-        if (!z) return z;
+        EX_TRY_CHECK(model_.zero_grad());
         auto end_r = rec.finish();
         if (end_r) state_.accumulation_dirty = false;
         return end_r;
@@ -596,45 +321,220 @@ private:
         ComputeEngine* engine_;
     };
 
+    // ── 单步骨架：两个公开入口的唯一实现 ──────────────────────────────────
+    // 顺序即契约：脏标记校验 → lr/normalization 一致性 → 录制窗口 + step_fn →
+    // 按 global 单位归一化缩放 → backward → loss 累积 → update 边界 →
+    // before_update / finish_update_。梯度形态相关部分（空梯度判据、缩放目标、
+    // backward 入口、文案）经下方 GradOutput 重载分流，骨架本身逐位不变。
+    template <class GradOutput, class Batch, class StepFn>
+    [[nodiscard]] exstl::Result<TrainingStepReport>
+    run_micro_step_(const char* entry, const Batch& batch, TrainingStepOptions options,
+                    StepFn&& step_fn)
+    {
+        if (state_.accumulation_dirty)
+            EX_FAIL(entry_error_(entry, "上一次失败留下了不完整梯度；请先 reset_accumulation()"));
+        if (options.normalization_units == 0)
+            EX_FAIL(entry_error_(entry, "normalization_units 必须 > 0"));
+
+        const bool starts_update = state_.microsteps_in_update == 0;
+        if (starts_update)
+        {
+            if (options.lr) set_lr(*options.lr);
+            state_.update_lr = state_.current_lr;
+            state_.update_normalization_units = options.normalization_units;
+        }
+        else
+        {
+            if (options.lr && *options.lr != state_.update_lr)
+                EX_FAIL(entry_error_(entry, "同一 update 的 lr 发生变化"));
+            if (options.normalization_units != state_.update_normalization_units)
+                EX_FAIL(entry_error_(
+                    entry, "同一 update 的 normalization_units 发生变化（" +
+                               std::to_string(state_.update_normalization_units) + " vs " +
+                               std::to_string(options.normalization_units) + "）"));
+        }
+
+        // update 起点不再清零：finish_update_ 成功路径已 zero_grad，构造期
+        // InitSpec::zero 与 reset_accumulation() 也保证干净；失败路径靠
+        // accumulation_dirty 拦截到 reset。begin_and_zero_ 每步多打一轮
+        // ~N 次 fill（forward 内 140 次/步的来源之一），成功路径恒冗余。
+
+        RecordingGuard rec{engine()};
+        auto out_r = step_fn(model_, engine(), batch);
+        if (!out_r)
+        {
+            state_.accumulation_dirty = true;
+            EX_FAIL(out_r.error());
+        }
+        GradOutput out = std::move(*out_r);
+        if (!has_gradients_(out))
+        {
+            state_.accumulation_dirty = true;
+            EX_FAIL(entry_error_(entry, empty_grad_detail_(out)));
+        }
+
+        if (out.gradient_units > 0 && options.normalization_units != out.gradient_units)
+        {
+            if (out.gradient_units > options.normalization_units)
+            {
+                state_.accumulation_dirty = true;
+                EX_FAIL(entry_error_(entry, "gradient_units 超出 normalization_units（" +
+                                                std::to_string(out.gradient_units) + " > " +
+                                                std::to_string(options.normalization_units) +
+                                                "）"));
+            }
+            const Scalar scale = static_cast<Scalar>(out.gradient_units) /
+                                 static_cast<Scalar>(options.normalization_units);
+            if (auto sr = scale_gradients_(out, scale); !sr)
+            {
+                state_.accumulation_dirty = true;
+                EX_FAIL(sr.error());
+            }
+        }
+
+        if (auto bwd = backward_(out); !bwd)
+        {
+            state_.accumulation_dirty = true;
+            EX_FAIL(bwd.error());
+        }
+
+        if (out.loss_sum.valid())
+        {
+            if (!state_.pending_loss_sum.valid())
+            {
+                state_.pending_loss_sum = std::move(out.loss_sum);
+            }
+            else if (auto ar = engine().accumulate(state_.pending_loss_sum, out.loss_sum); !ar)
+            {
+                state_.accumulation_dirty = true;
+                EX_FAIL(ar.error());
+            }
+            state_.pending_loss_units += out.loss_units;
+        }
+
+        if (auto end_r = rec.finish(); !end_r)
+        {
+            state_.accumulation_dirty = true;
+            EX_FAIL(end_r.error());
+        }
+        ++state_.microsteps_in_update;
+
+        const bool update_ready = state_.microsteps_in_update >= cfg_.grad_accum_steps;
+        if (!update_ready && !options.force_update)
+        {
+            TrainingStepReport report;
+            report.optimizer_step = state_.optimizer_step;
+            report.microsteps_accumulated = state_.microsteps_in_update;
+            return report;
+        }
+
+        if (options.before_update)
+        {
+            auto stop_r = options.before_update();
+            if (!stop_r)
+            {
+                state_.accumulation_dirty = true;
+                EX_FAIL(stop_r.error());
+            }
+            if (*stop_r)
+            {
+                EX_TRY_CHECK(reset_accumulation());
+                TrainingStepReport report;
+                report.aborted = true;
+                report.optimizer_step = state_.optimizer_step;
+                return report;
+            }
+        }
+
+        EX_TRY_CHECK(finish_update_(options));
+
+        TrainingStepReport report;
+        report.parameters_updated = true;
+        report.optimizer_step = state_.optimizer_step;
+        report.microsteps_accumulated = state_.microsteps_in_update;
+        report.loss_sum = std::move(state_.pending_loss_sum);
+        report.loss_units = state_.pending_loss_units;
+        clear_accumulation_state_();
+        return report;
+    }
+
+    // 错误文案带入口名（骨架共用，文案仍区分调用方）。
+    [[nodiscard]] static std::string entry_error_(const char* entry, std::string_view detail)
+    { return std::string("TrainingSession::") + entry + ": " + std::string(detail); }
+
+    // ── 梯度形态分流（骨架的唯一差异化面）────────────────────────────────
+    [[nodiscard]] static bool has_gradients_(const TrainingStepOutput& out) noexcept
+    { return out.grad.valid(); }
+    [[nodiscard]] static bool has_gradients_(const NamedTrainingStepOutput& out) noexcept
+    { return out.gradients.size() != 0; }
+
+    [[nodiscard]] static std::string_view empty_grad_detail_(const TrainingStepOutput&) noexcept
+    { return "Step 回调返回了空梯度"; }
+    [[nodiscard]] static std::string_view
+    empty_grad_detail_(const NamedTrainingStepOutput&) noexcept
+    { return "Step 回调返回了空梯度包"; }
+
+    [[nodiscard]] exstl::Result<void> scale_gradients_(TrainingStepOutput& out, Scalar scale)
+    { return engine().scale_inplace(out.grad, scale); }
+
+    [[nodiscard]] exstl::Result<void> scale_gradients_(NamedTrainingStepOutput& out, Scalar scale)
+    {
+        for (std::size_t i = 0; i < out.gradients.schema().size(); ++i)
+        {
+            const FieldHandle handle{out.gradients.schema().fingerprint(), i};
+            EX_TRY(grad_r, out.gradients.require(handle));
+            if (*grad_r == nullptr) continue;
+            EX_TRY_CHECK(engine().scale_inplace(**grad_r, scale));
+        }
+        return {};
+    }
+
+    [[nodiscard]] exstl::Result<void> backward_(const TrainingStepOutput& out)
+    {
+        EX_TRY_CHECK(model_.backward(out.grad));   // 输入梯度不参与更新，丢弃
+        return {};
+    }
+    [[nodiscard]] exstl::Result<void> backward_(const NamedTrainingStepOutput& out)
+    {
+        EX_TRY_CHECK(model_.backward_named(out.gradients));
+        return {};
+    }
+
     [[nodiscard]] exstl::Result<void> finish_update_(const TrainingStepOptions& options)
     {
-        auto b = engine().begin_batch();
-        if (!b) return b;
+        EX_TRY_CHECK(engine().begin_batch());
         RecordingGuard rec{engine()};
 
         const Scalar max_norm = options.clip_grad_norm;
-        if (max_norm > 0)
-        {
-            auto c = opt_->clip_grad_norm(max_norm);
-            if (!c) return c;
-        }
-        auto s = opt_->step();
-        if (!s)
+        if (max_norm > 0) EX_TRY_CHECK(opt_->clip_grad_norm(max_norm));
+
+        if (auto s = opt_->step(); !s)
         {
             state_.accumulation_dirty = true;
-            return s;
+            EX_FAIL(s.error());
         }
         ++state_.optimizer_step;
         state_.current_lr = state_.update_lr;
 
         if (options.after_update)
         {
-            auto h = options.after_update();
-            if (!h)
+            if (auto h = options.after_update(); !h)
             {
                 state_.accumulation_dirty = true;
-                return h;
+                EX_FAIL(h.error());
             }
         }
-        auto z = model_.zero_grad();
-        if (!z)
+        if (auto z = model_.zero_grad(); !z)
         {
             state_.accumulation_dirty = true;
-            return z;
+            EX_FAIL(z.error());
         }
-        auto end_r = rec.finish();
-        if (!end_r) state_.accumulation_dirty = true;
-        return end_r;
+        if (auto end_r = rec.finish(); !end_r)
+        {
+            state_.accumulation_dirty = true;
+            EX_FAIL(end_r.error());
+        }
+        return {};
     }
 
     void clear_accumulation_state_() noexcept

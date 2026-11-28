@@ -13,7 +13,6 @@
 #include <exstl/error_macros.hpp>
 
 #include <cmath>
-#include <cstdlib>
 #include <iostream>
 #include <random>
 #include <string>
@@ -57,7 +56,11 @@ int main(int argc, char* argv[])
         if (a == "--gpu") use_gpu = true;
         else if (a == "--f16") use_f16 = true;
         else if (a == "--steps" && i + 1 < argc)
-            steps = static_cast<std::size_t>(std::atoi(argv[++i]));
+        {
+            auto v = exstl::parse_number<std::size_t>(argv[++i]);
+            EX_EXIT(v, 1, "无效 --steps\n");
+            steps = *v;
+        }
         else if (a == "--help")
         {
             std::cout << "用法: cnn_smoke_test [--gpu] [--f16] [--steps N]\n";
@@ -225,9 +228,10 @@ int main(int argc, char* argv[])
     auto x = eng.from_matrix(xm);
     EX_EXIT(x, 1, "from_matrix 失败\n");
 
-    auto optimizer = nn::create_optimizer("sgd", eng, model.parameters(), model.param_gradients(),
-                                          nn::Scalar{0.1});
-    EX_EXIT(optimizer, 1, "optimizer 创建失败\n");
+    auto optimizer_r = nn::create_optimizer("sgd", eng, model.parameters(), model.param_gradients(),
+                                            nn::Scalar{0.1});
+    EX_EXIT(optimizer_r, 1, "optimizer 创建失败\n");
+    std::unique_ptr<nn::Optimizer>& optimizer = *optimizer_r;
 
     nn::CrossEntropyLoss ce;
     if (use_f16) ce.set_precision_profile(nn::profile_f16());

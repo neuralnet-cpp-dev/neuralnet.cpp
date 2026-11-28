@@ -4,6 +4,8 @@
 //
 // 依赖：Model + ComputeEngine + ModelSpec
 //   （model_container.hpp / compute_engine.hpp / model_spec.hpp）
+//   + domain_gpt.hpp（复用其默认超参常量）。L4 域工厂之间的复用方向固定为
+//     rla → gpt（单向，gpt 不反向依赖 rla）。
 //
 // RAPT（ReLU-activated Attention Pretrained Transformer）：用 ReLU 线性注意力
 // （RLA）替代 softmax 自注意力。RLA 用 ReLU 门控做动态稀疏检索，分子/分母都靠

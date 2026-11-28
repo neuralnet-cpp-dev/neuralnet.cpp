@@ -51,12 +51,13 @@ namespace
 
 
 // 用当前参数前向，返回 L = Σ y*go
+// 失败即终止：有限差分循环里每步都走这里，未检查的 Result 解引用 = UB。
 Scalar eval_loss(ComputeEngine& engine, FeedForward& ff, const Tensor& x, const Tensor& go)
 {
-    auto y = ff.forward(x);
-    auto y_m = engine.to_matrix(*y);
-    auto go_m = engine.to_matrix(go);
-    return dot(*y_m, *go_m);
+    const Tensor& y = EX_UNWRAP(ff.forward(x), "FeedForward forward");
+    const Matrix y_m = EX_UNWRAP(engine.to_matrix(y), "to_matrix(FF 输出)");
+    const Matrix go_m = EX_UNWRAP(engine.to_matrix(go), "to_matrix(go)");
+    return dot(y_m, go_m);
 }
 
 

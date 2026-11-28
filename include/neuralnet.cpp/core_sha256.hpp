@@ -91,6 +91,12 @@ inline void sha256_compress(Sha256State& st, const std::uint8_t* p)
     st.h[7] += hh;
 }
 
+// 摘要侧的字节边界（本头唯一的 char→uint8 视图转换）：压缩函数按字节读入，
+// 而调用方持有的是 char 缓冲。收敛成一个具名函数，使"字节 cast 只出现在 I/O
+// 与摘要两类边界"这一口径可被 grep 校验。
+[[nodiscard]] inline const std::uint8_t* sha256_byte_view(const char* p) noexcept
+{ return reinterpret_cast<const std::uint8_t*>(p); }
+
 inline void sha256_update(Sha256State& st, std::string_view data)
 {
     st.total += data.size();
@@ -111,7 +117,7 @@ inline void sha256_update(Sha256State& st, std::string_view data)
     }
     while (pos + 64 <= data.size())
     {
-        sha256_compress(st, reinterpret_cast<const std::uint8_t*>(data.data() + pos));
+        sha256_compress(st, sha256_byte_view(data.data() + pos));
         pos += 64;
     }
     for (; pos < data.size(); ++pos)

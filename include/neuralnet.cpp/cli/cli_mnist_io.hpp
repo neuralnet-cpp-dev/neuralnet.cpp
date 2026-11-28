@@ -64,12 +64,16 @@ load_mnist_csv(const std::string& path, std::size_t max_samples = 0)
     // from_chars 需要裸指针，data()+size() 是唯一边界
     const char* end = buffer.data() + buffer.size();
 
-    // 探测第一行以确定特征维度
+    // 探测第一行以确定特征维度（首列是标签，不计入维度；标签本身照样校验，
+    // 否则首行格式损坏时会以错误的 feat_dim 继续解析到后面才失败）
     int first_label = 0;
     std::size_t feat_dim = 0;
     {
         const char* p = ptr;
         auto [p1, ec1] = std::from_chars(p, end, first_label);
+        if (ec1 != std::errc{} || first_label < 0 ||
+            first_label >= static_cast<int>(nn::MNIST_NUM_CLASSES))
+            EX_FAIL("Failed to parse label of the first row: " + path);
         p = p1;
         std::size_t cnt = 0;
         while (p < end && *p != '\n' && *p != '\r')
@@ -79,6 +83,9 @@ load_mnist_csv(const std::string& path, std::size_t max_samples = 0)
                 ++cnt;
                 nn::Scalar tmp;
                 auto [p2, ec2] = std::from_chars(p + 1, end, tmp);
+                // 一个字符都没消费 = 该字段不是数值：计数会偏大，直接报错
+                if (ec2 != std::errc{} && p2 == p + 1)
+                    EX_FAIL("Failed to parse feature of the first row: " + path);
                 p = p2;
             }
             else ++p;

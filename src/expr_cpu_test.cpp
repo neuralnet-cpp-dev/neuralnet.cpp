@@ -60,7 +60,7 @@
 // ── expr_fold_test（fold 分块状态归约；独立函数，无宏重命名）───────────────
 #include "expr_fold_test.cpp"
 
-// ── expr_fused_key_test（"结构 = 表达式类型"：AOT 自登记的 key 契约）────────
+// ── expr_fused_key_test（"结构 = 表达式类型"：结构 key 与实例 key 一致）────
 #define main test_fused_key
 #define g_fail g_fail_fused_key
 #include "expr_fused_key_test.cpp"
@@ -71,7 +71,7 @@ int main()
 {
     int failures = 0;
 
-    std::puts("=== expr_dsl (compile-time fusion + AOT) ===");
+    std::puts("=== expr_dsl (compile-time fusion + structural key) ===");
     failures += test_expr_dsl();
 
     std::puts("=== expr_reduce (reduction semantics) ===");

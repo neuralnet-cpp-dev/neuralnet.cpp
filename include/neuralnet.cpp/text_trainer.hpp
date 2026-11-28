@@ -23,7 +23,8 @@
 //
 // 可观测行为锚（与 P1-1 拆分后的 `cli/text_train_loop.hpp` 逐字一致）：
 //   * 进度/epoch 汇总/测试 loss 的文案与顺序；
-//   * 同一 seed 语义（每 epoch shuffle；seed 由 random_device 给出，与旧行为一致）；
+//   * 同一 seed 语义：每 epoch shuffle；种子默认由 random_device 给出，
+//     `TextTrainConfig::shuffle_seed` 非 0 时固定（可复现）；
 //   * 断点触发点与 TrainState 计数器语义（make_train_state 的 epoch 归一化）。
 // ─────────────────────────────────────────────────────────────────────────
 
@@ -351,7 +352,8 @@ private:
         const TrainingConfig& sc = session.config();
         if (sc.optimizer != cfg.optimizer_name)
             EX_FAIL("TextTrainer::create: 优化器不一致（Session=" + sc.optimizer +
-                    ", 配方=" + cfg.optimizer_name + "）");
+                    ", 配方=" + cfg.optimizer_name + "）；起步请用 "
+                    "nn::make_text_train_config(session) 从 Session 派生配方");
         if (sc.lr != cfg.lr)
             EX_FAIL("TextTrainer::create: lr 不一致（Session=" + std::to_string(sc.lr) +
                     ", 配方=" + std::to_string(cfg.lr) + "）");
@@ -414,6 +416,74 @@ private:
                                      current_lr, session_.optimizer().state_step());
     }
 
+    // 显存阶段标记（探针；未装钩子时为空操作）
+    void mem_mark(const char* tag) const
+    {
+        if (hooks_.on_phase) hooks_.on_phase(tag);
+    }
+
+    // 每 epoch shuffle 的种子：配方显式给出即可复现，否则每进程从 random_device 取。
+    [[nodiscard]] std::uint64_t shuffle_seed_() const
+    {
+        if (cfg_.shuffle_seed != 0) return cfg_.shuffle_seed;
+        return static_cast<std::uint64_t>(std::random_device{}());
+    }
+
+    // ── 一次 fit 的可变运行态：取批 / micro 切分 / loss 回读 / epoch 汇总 ────
+    // "不变"侧（循环、lr 接线、断点节奏、报告聚合）在 RunDriver；本结构承载文本域
+    // 自己的任务语义：global batch 的 micro 切分、sparse-CE 单步、非阻塞 loss
+    // 回读、epoch 汇总与测试评估。RunHooks 三个钩子直接转调本结构的方法。
+    struct FitState
+    {
+        FitState(TextTrainer& owner, IndexedBatchSource& source, std::ostream& out,
+                 std::ostream& err);
+
+        TextTrainer& owner;
+        IndexedBatchSource& source;
+        std::ostream& out;
+        std::ostream& err;
+        ComputeEngine& engine;
+        Model& model;
+        std::size_t vocab_size;
+        std::size_t loss_slots;
+        std::deque<PendingLoss> pending_loss;
+        std::size_t loss_slot_next = 0;
+        Scalar total_weighted = 0;   // Σ(loss × 有效 token)
+        std::size_t total_valid = 0;
+        std::size_t cur_epoch = static_cast<std::size_t>(-1);
+        std::chrono::steady_clock::time_point epoch_t0;
+        Scalar cur_epoch_lr = 0;
+        bool saw_final_step = false;
+        TextSampleBatch batch;   // 可复用的装配缓冲（训练 micro + 评估共用）
+
+        // 单 micro 的结果（public：run_micro 的出参类型，供 out-of-line 定义声明用）
+        struct MicroResult
+        {
+            bool aborted = false;   // 探针要求中止本次 update
+            bool updated = false;   // 本 micro 完成了参数更新（该 update 结束）
+        };
+
+        // ── RunHooks 三个钩子的落地 ──────────────────────────────────────
+        [[nodiscard]] exstl::Result<UpdateOutcome> do_update(const UpdateRequest& req);
+        [[nodiscard]] exstl::Result<void> on_epoch_end(std::size_t epoch);
+        [[nodiscard]] exstl::Result<void> on_checkpoint(const TrainCounters& counters);
+        [[nodiscard]] exstl::Result<void> drain_loss();
+        // 单个 micro-batch：装配 → 上传 → train_step（sparse-CE）→ 记账。
+        // micro_index/micro_count 决定 force_update 与剖析相位。
+        [[nodiscard]] exstl::Result<MicroResult>
+        run_micro(const UpdateRequest& req, std::span<const std::size_t> micro_indices,
+                  std::size_t micro_index, std::size_t micro_count, std::size_t normalization_units,
+                  prof::Phase& phase);
+
+    private:
+        void reset_epoch(std::size_t epoch);
+        // 提交一次非阻塞 loss 回读（设备侧槽位；host 不等 GPU）。
+        [[nodiscard]] exstl::Result<void> record_loss(const TrainingStepReport& report,
+                                                      std::size_t step);
+        [[nodiscard]] exstl::Result<void> harvest_loss();
+        [[nodiscard]] exstl::Result<void> evaluate_test();
+    };
+
     TrainingSession session_;
     TextSampleSet train_;
     std::optional<TextSampleSet> test_;
@@ -428,26 +498,336 @@ private:
 };
 
 // ══════════════════════════════════════════════════════════════════════════
+//  TextTrainer::FitState —— 文本域的任务语义（取批 / 切分 / 单步 / 汇总 / 评估）
+// ══════════════════════════════════════════════════════════════════════════
+inline TextTrainer::FitState::FitState(TextTrainer& trainer, IndexedBatchSource& src,
+                                       std::ostream& out_stream, std::ostream& err_stream)
+    : owner(trainer), source(src), out(out_stream), err(err_stream),
+      engine(trainer.session_.engine()), model(trainer.session_.model()),
+      vocab_size(trainer.tokenizer_->vocab_size()),
+      loss_slots(std::max<std::size_t>(trainer.session_.engine().scalar_readback_slots(), 1)),
+      cur_epoch_lr(trainer.cfg_.lr)
+{
+}
+
+// epoch 切换 ⇒ 重置本 epoch 的回读/统计状态（旧 fit 的 epoch 局部量）
+inline void TextTrainer::FitState::reset_epoch(std::size_t epoch)
+{
+    pending_loss.clear();
+    loss_slot_next = 0;
+    total_weighted = 0;
+    total_valid = 0;
+    cur_epoch = epoch;
+    epoch_t0 = std::chrono::steady_clock::now();
+}
+
+inline exstl::Result<void> TextTrainer::FitState::harvest_loss()
+{
+    while (!pending_loss.empty())
+    {
+        Scalar sum = Scalar{0};
+        EX_TRY(pr, engine.poll_scalar_readback(pending_loss.front().slot, sum));
+        if (!*pr) break;   // 未就绪：留待下次（不阻塞）
+        PendingLoss pl = std::move(pending_loss.front());
+        pending_loss.pop_front();
+        const Scalar loss = -sum * pl.inv_num_valid;
+        total_weighted += loss * static_cast<Scalar>(pl.valid);
+        total_valid += pl.valid;
+        if ((pl.step + 1) % owner.cfg_.log_interval == 0 || pl.step + 1 == owner.steps_per_epoch_)
+        {
+            out << "\r  Epoch " << cur_epoch + 1 << "/" << owner.cfg_.epochs << "  step "
+                << pl.step + 1 << "/" << owner.steps_per_epoch_ << "  loss: " << std::fixed
+                << std::setprecision(4) << loss << "   " << std::flush;
+        }
+    }
+    return {};
+}
+
+inline exstl::Result<void> TextTrainer::FitState::drain_loss()
+{
+    while (!pending_loss.empty())
+    {
+        EX_TRY_CHECK(harvest_loss());
+        if (pending_loss.empty()) break;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    return {};
+}
+
+// 提交一次 loss 回读：cast 到 F32 → 占用设备槽位 → 入队（回读就绪前张量不释放）。
+inline exstl::Result<void> TextTrainer::FitState::record_loss(const TrainingStepReport& report,
+                                                              std::size_t step)
+{
+    EX_TRY_MSG(hv0, "harvest_loss failed", harvest_loss());
+    if (pending_loss.size() >= loss_slots) { EX_TRY_MSG(hv1, "drain_loss failed", drain_loss()); }
+    if (!report.loss_sum.valid() || report.loss_units == 0)
+        EX_FAIL("TextTrainer::fit: update 完成但 loss_sum/loss_units 缺失");
+    EX_TRY_MSG(loss_sum_f32_r, "loss 回读 cast 失败", engine.cast(report.loss_sum, Precision::F32));
+
+    PendingLoss pl;
+    pl.slot = loss_slot_next;
+    pl.step = step;
+    pl.valid = report.loss_units;
+    pl.inv_num_valid = Scalar{1} / static_cast<Scalar>(report.loss_units);
+    pl.keepalive = std::move(*loss_sum_f32_r);
+    EX_TRY_MSG(sr, "submit_scalar_readback failed",
+               engine.submit_scalar_readback(pl.slot, pl.keepalive));
+    loss_slot_next = (loss_slot_next + 1) % loss_slots;
+    pending_loss.push_back(std::move(pl));
+    return {};
+}
+
+// 一个 micro-batch：装配 → Matrix→Tensor（录制前）→ sparse-CE train_step → 记账。
+// 只有完成参数更新的那个 micro 才提交 loss 回读（其余 micro 仍在累积梯度）。
+inline exstl::Result<TextTrainer::FitState::MicroResult> TextTrainer::FitState::run_micro(
+    const UpdateRequest& req, std::span<const std::size_t> micro_indices, std::size_t micro_index,
+    std::size_t micro_count, std::size_t normalization_units, prof::Phase& phase)
+{
+    EX_TRY_MSG(batch_r, "装配训练 micro-batch 失败", owner.train_.make_batch(micro_indices, batch));
+    model.set_doc_ids(batch.doc_ids);
+    if (owner.hooks_.on_batch_ready) owner.hooks_.on_batch_ready(owner.session_, batch, req.step);
+
+    // Matrix → Tensor 必须在 Session 开始录制之前完成。
+    EX_TRY_MSG(x_tensor_r, "\nfrom_matrix(x_tokens) failed", engine.from_matrix(batch.input));
+    owner.mem_mark("micro/ready");
+
+    TrainingStepOptions options;
+    options.lr = req.lr;
+    options.clip_grad_norm = owner.cfg_.max_norm;
+    options.normalization_units = normalization_units;
+    options.force_update = (micro_index + 1 == micro_count) || req.is_final_step;
+    if (owner.hooks_.on_probe_check)
+    {
+        options.before_update = [this, &req]() -> exstl::Result<bool>
+        { return owner.hooks_.on_probe_check(owner.session_, req.step); };
+    }
+    if (owner.hooks_.on_update)
+    {
+        options.after_update = [this, &req]() -> exstl::Result<void>
+        {
+            owner.hooks_.on_update(owner.session_, req.epoch, req.step, req.lr);
+            return {};
+        };
+    }
+
+    phase.start(micro_index == 0 ? "forward" : "micro");
+    const std::size_t vocab = vocab_size;
+    EX_TRY_MSG(step_r, "TrainingSession::train_step 失败",
+               owner.session_.train_step(
+                   batch, std::move(options),
+                   [&](Model& step_model, ComputeEngine& step_engine,
+                       const TextSampleBatch& micro_batch) -> exstl::Result<TrainingStepOutput>
+                   {
+                       auto logits_r = step_model.forward(*x_tensor_r);
+                       EX_TRY_CHECK(logits_r);
+                       Tensor logits = std::move(*logits_r);
+                       if (logits.rows() != vocab)
+                           EX_FAIL("TextTrainer::fit: 模型 logits 行数（" +
+                                   std::to_string(logits.rows()) + "）≠ 数据集词表大小（" +
+                                   std::to_string(vocab) + "）；模型与数据集词表不匹配");
+
+                       auto mask_span = std::span<const Scalar>(micro_batch.flat_mask);
+                       std::size_t loss_units = 0;
+                       EX_TRY_MSG(loss_sum_r, "损失前向（稀疏 CE）失败",
+                                  owner.ce_loss_.forward_sparse_sum(step_engine, logits,
+                                                                    micro_batch.flat_targets,
+                                                                    mask_span, vocab, loss_units,
+                                                                    /*grad_reuse=*/&logits));
+                       EX_TRY(grad_r, owner.ce_loss_.backward());
+                       TrainingStepOutput out;
+                       out.grad = std::move(*grad_r);
+                       out.gradient_units = loss_units;
+                       out.loss_sum = std::move(*loss_sum_r);
+                       out.loss_units = loss_units;
+                       return out;
+                   }));
+    owner.mem_mark("micro/backward");
+    EX_TRY_MSG(rel_r, "\n显存回收失败", engine.release_idle_pool_blocks());
+
+    MicroResult res;
+    if (step_r->aborted)
+    {
+        res.aborted = true;
+        return res;
+    }
+    if (!step_r->parameters_updated) return res;
+    EX_TRY_CHECK(record_loss(*step_r, req.step));
+    res.updated = true;
+    return res;
+}
+
+inline exstl::Result<UpdateOutcome> TextTrainer::FitState::do_update(const UpdateRequest& req)
+{
+    if (req.epoch != cur_epoch) reset_epoch(req.epoch);
+    cur_epoch_lr = req.lr;
+
+    // ── 取一个理论 global batch（末批可能不满）──────────────────────────────
+    EX_TRY_MSG(at_r, "取 global batch 元数据失败", source.next(req.step));
+    const std::size_t global_bs = at_r->samples;
+    const std::size_t normalization_units = at_r->units;
+    if (normalization_units == 0)
+        EX_FAIL("TextTrainer::fit: 当前 global batch 没有任何有效 loss token");
+    const std::size_t offset = req.step * owner.cfg_.batch_size;
+    const auto global_indices =
+        std::span<const std::size_t>(source.order().data() + offset, global_bs);
+
+    UpdateOutcome outcome;
+    outcome.samples = global_bs;
+    const std::size_t micro_count =
+        (global_bs + owner.micro_batch_size_ - 1) / owner.micro_batch_size_;
+
+    NN_PROF_SCOPE("step");
+    prof::Phase phase;
+    phase.start("data");
+
+    bool updated = false;
+    for (std::size_t micro = 0; micro < micro_count; ++micro)
+    {
+        const std::size_t micro_offset = micro * owner.micro_batch_size_;
+        const std::size_t this_micro_bs =
+            std::min(owner.micro_batch_size_, global_bs - micro_offset);
+        EX_TRY(mr, run_micro(req, global_indices.subspan(micro_offset, this_micro_bs), micro,
+                             micro_count, normalization_units, phase));
+        if (mr->aborted)
+        {
+            outcome.aborted = true;
+            outcome.parameters_updated = false;
+            return outcome;
+        }
+        if (!mr->updated) continue;
+        updated = true;
+        break;
+    }
+    if (!updated) EX_FAIL("TextTrainer::fit: global batch 结束时未完成参数更新");
+
+    EX_TRY_MSG(hv, "harvest_loss failed", harvest_loss());
+    if (req.is_final_step) saw_final_step = true;
+    outcome.parameters_updated = true;
+    return outcome;
+}
+
+// ── epoch 收尾：drain + 汇总打印 + 测试评估（文案/顺序与旧 fit 一致）────────
+inline exstl::Result<void> TextTrainer::FitState::on_epoch_end(std::size_t epoch)
+{
+    // 读完最后几步尚未取回的 loss
+    EX_TRY_MSG(ep_drain, "loss drain failed", drain_loss());
+
+    const auto ep_end = std::chrono::steady_clock::now();
+    const Scalar ep_sec = std::chrono::duration<Scalar>(ep_end - epoch_t0).count();
+    const Scalar avg_loss =
+        (total_valid > 0) ? total_weighted / static_cast<Scalar>(total_valid) : Scalar{0};
+
+    out << "\r  Epoch " << epoch + 1 << "/" << owner.cfg_.epochs << "  lr=" << std::scientific
+        << std::setprecision(4) << cur_epoch_lr << "  avg_loss=" << std::fixed
+        << std::setprecision(4) << avg_loss << "  time=" << std::setprecision(1) << ep_sec << "s";
+
+    // 测试集评估（可选；与训练一致的滑动窗口 + doc 感知掩码）
+    if (owner.test_) EX_TRY_CHECK(evaluate_test());
+
+    out << std::endl;
+    return {};
+}
+
+// 测试评估。语义：评估失败**不中止训练**（打印到 err 后放弃本轮剩余 test batch，
+// 训练继续并照常保存模型）——因此本函数只在装配/前向彻底失败时提前返回成功。
+inline exstl::Result<void> TextTrainer::FitState::evaluate_test()
+{
+    const TextSampleSet& test = *owner.test_;
+    Scalar test_total_weighted = 0.0;
+    std::size_t test_total_valid = 0;
+    const std::size_t test_bs = std::min(owner.micro_batch_size_, test.sample_count());
+    const std::size_t test_steps = (test.sample_count() + test_bs - 1) / test_bs;
+
+    for (std::size_t tstep = 0; tstep < test_steps; ++tstep)
+    {
+        const std::size_t toffset = tstep * test_bs;
+        const std::size_t this_bs = std::min(test_bs, test.sample_count() - toffset);
+        // 测试集按样本顺序逐批评估（不沿用训练顺序）
+        std::vector<std::size_t> test_indices(this_bs);
+        for (std::size_t i = 0; i < this_bs; ++i)
+            test_indices[i] = toffset + i;
+        if (const auto br = test.make_batch(std::span<const std::size_t>(test_indices), batch); !br)
+        {
+            err << "  测试装配 batch 失败: " << br.error().message << '\n';
+            break;
+        }
+        model.set_doc_ids(batch.doc_ids);
+
+        auto tx_r = engine.from_matrix(batch.input);
+        if (!tx_r)
+        {
+            err << "  测试 from_matrix 失败: " << tx_r.error().message << '\n';
+            break;
+        }
+        auto tb_r = engine.begin_batch();
+        if (!tb_r)
+        {
+            err << "  测试 begin_batch 失败: " << tb_r.error().message << '\n';
+            break;
+        }
+        auto tf_r = model.forward(*tx_r);
+        if (!tf_r)
+        {
+            err << "  测试前向传播出错: " << tf_r.error().message << '\n';
+            (void)engine.end_batch();
+            break;
+        }
+        auto tlogits = std::move(*tf_r);
+        auto tmask = std::span<const Scalar>(batch.flat_mask);
+        auto tl_r =
+            owner.ce_loss_.forward_sparse(engine, tlogits, batch.flat_targets, tmask, vocab_size);
+        if (!tl_r)
+        {
+            err << "  测试评估出错: " << tl_r.error().message << '\n';
+            (void)engine.end_batch();
+            break;
+        }
+        auto te_r = engine.end_batch();
+        if (!te_r)
+        {
+            err << "  测试 end_batch 失败: " << te_r.error().message << '\n';
+            break;
+        }
+
+        const Scalar batch_loss = *tl_r;
+        test_total_weighted += batch_loss * static_cast<Scalar>(batch.valid_tokens);
+        test_total_valid += batch.valid_tokens;
+    }
+
+    const Scalar test_avg_loss = (test_total_valid > 0)
+                                     ? test_total_weighted / static_cast<Scalar>(test_total_valid)
+                                     : Scalar{0};
+    out << "  test_loss=" << std::fixed << std::setprecision(4) << test_avg_loss;
+    return {};
+}
+
+// ── 断点：状态装配（"何时/是什么"由骨架决定；路径与格式由调用方落地）────────
+inline exstl::Result<void> TextTrainer::FitState::on_checkpoint(const TrainCounters& c)
+{
+    // 权威装配走 make_train_state（配方 + 数据集身份 + 优化器 t 全量重建）
+    owner.train_state_ =
+        owner.make_train_state(c.epoch, c.step_in_epoch, static_cast<Scalar>(c.lr));
+    if (owner.hooks_.on_checkpoint)
+    {
+        const TextCheckpointRequest req{owner.session_, owner.train_state_};
+        if (const auto r = owner.hooks_.on_checkpoint(req); !r) return r;
+    }
+    return {};
+}
+
+// ══════════════════════════════════════════════════════════════════════════
 //  fit —— epoch × step 训练循环
 // ══════════════════════════════════════════════════════════════════════════
 inline exstl::Result<TextTrainReport> TextTrainer::fit()
 {
     // ── 分层（RFC 32 阶段 C dogfood）────────────────────────────────────
-    // 本函数 = 文本域的"可变"侧：数据装配（IndexedBatchSource）、micro 切分 +
-    // sparse-CE 单步（do_update）、非阻塞 loss 回读、epoch 汇总与测试评估
-    // （on_epoch_end）、断点状态装配（on_checkpoint）。
+    // 本函数只做接线：建数据源 → 建 FitState（文本域的"可变"侧）→ 把它的方法装进
+    // RunHooks → 交给 RunDriver 跑循环 → 收尾。取批/micro 切分/sparse-CE 单步/
+    // loss 回读/epoch 汇总/测试评估/断点装配都在 TextTrainer::FitState 的方法里。
     // "不变"侧（epoch×step 循环、lr 双级接线、断点节奏、--max-steps/
     // --stop-after-epoch、续训 rewind、报告聚合）全部由 nn::RunDriver 保证。
     std::ostream& out = (hooks_.out != nullptr) ? *hooks_.out : std::cout;
     std::ostream& err = (hooks_.err != nullptr) ? *hooks_.err : std::cerr;
-    ComputeEngine& engine = session_.engine();
-    Model& model = session_.model();
-    const std::size_t vocab_size = tokenizer_->vocab_size();
-    const std::size_t steps_per_epoch = steps_per_epoch_;
-    const auto mem_mark = [&](const char* tag)
-    {
-        if (hooks_.on_phase) hooks_.on_phase(tag);
-    };
 
     // ── 测试子集概况（启动打印，文案/顺序不变）─────────────────────────
     if (test_)
@@ -471,62 +851,17 @@ inline exstl::Result<TextTrainReport> TextTrainer::fit()
     // ── 数据源：样本表 + 每 epoch shuffle（单流语义，见 IndexedBatchSource）──
     // 装配回调只产出归一化单位（有效 token）；真正的 batch 装配在 do_update
     // 里按 micro 子跨度做（global batch 的 micro 切分是文本域语义）。
-    const std::uint64_t seed = static_cast<std::uint64_t>(std::random_device{}());
-    EX_TRY(source_r,
-           IndexedBatchSource::create(
-               train_.sample_count(), cfg_.batch_size, seed,
-               [this](std::span<const std::size_t> ix) -> exstl::Result<std::pair<std::any, std::size_t>>
-               {
-                   EX_TRY_MSG(u, "统计 global batch 有效 token 数失败",
-                              train_.valid_target_count(ix));
-                   return std::make_pair(std::any{}, static_cast<std::size_t>(*u));
-               }));
-    IndexedBatchSource& source = *source_r;
+    EX_TRY(source_r, IndexedBatchSource::create(
+                         train_.sample_count(), cfg_.batch_size, shuffle_seed_(),
+                         [this](std::span<const std::size_t> ix)
+                             -> exstl::Result<std::pair<std::any, std::size_t>>
+                         {
+                             EX_TRY_MSG(u, "统计 global batch 有效 token 数失败",
+                                        train_.valid_target_count(ix));
+                             return std::make_pair(std::any{}, static_cast<std::size_t>(*u));
+                         }));
 
-    // ── 非阻塞 loss 回读状态（设备侧异步槽位；host 不等 GPU）─────────────
-    // 旧 fit 是 epoch 局部量；现由 do_update/on_epoch_end 跨步持有，epoch 切换
-    // 时重置（与旧"每 epoch 新建"等价）。
-    std::deque<PendingLoss> pending_loss;
-    const std::size_t loss_slots = std::max<std::size_t>(engine.scalar_readback_slots(), 1);
-    std::size_t loss_slot_next = 0;
-    Scalar total_weighted = 0;   // Σ(loss × 有效 token)
-    std::size_t total_valid = 0;
-    std::size_t cur_epoch = static_cast<std::size_t>(-1);
-    std::chrono::steady_clock::time_point epoch_t0;
-    Scalar cur_epoch_lr = cfg_.lr;
-    bool saw_final_step = false;
-
-    auto harvest_loss = [&]() -> exstl::Result<void>
-    {
-        while (!pending_loss.empty())
-        {
-            Scalar sum = Scalar{0};
-            EX_TRY(pr, engine.poll_scalar_readback(pending_loss.front().slot, sum));
-            if (!*pr) break;   // 未就绪：留待下次（不阻塞）
-            PendingLoss pl = std::move(pending_loss.front());
-            pending_loss.pop_front();
-            const Scalar loss = -sum * pl.inv_num_valid;
-            total_weighted += loss * static_cast<Scalar>(pl.valid);
-            total_valid += pl.valid;
-            if ((pl.step + 1) % cfg_.log_interval == 0 || pl.step + 1 == steps_per_epoch)
-            {
-                out << "\r  Epoch " << cur_epoch + 1 << "/" << cfg_.epochs << "  step "
-                    << pl.step + 1 << "/" << steps_per_epoch << "  loss: " << std::fixed
-                    << std::setprecision(4) << loss << "   " << std::flush;
-            }
-        }
-        return {};
-    };
-    auto drain_loss = [&]() -> exstl::Result<void>
-    {
-        while (!pending_loss.empty())
-        {
-            EX_TRY_CHECK(harvest_loss());
-            if (pending_loss.empty()) break;
-            std::this_thread::sleep_for(std::chrono::microseconds(200));
-        }
-        return {};
-    };
+    FitState fstate{*this, *source_r, out, err};
 
     // ── RunDriver 配置（"不变"侧全部交骨架）──────────────────────────────
     RunDriverConfig rcfg;
@@ -546,266 +881,20 @@ inline exstl::Result<TextTrainReport> TextTrainer::fit()
     rcfg.enable_eval = true;   // 评估钩子不注入：文本评估在 on_epoch_end 内，
                                // 保持"汇总在前、test_loss 在后"的旧打印顺序
 
-    TextSampleBatch batch;   // 可复用的装配缓冲（训练 micro + 评估共用）
-
     EX_TRY(driver_r,
-           RunDriver::create(session_, source, std::make_unique<TextTrainState>(train_state_),
+           RunDriver::create(session_, *source_r, std::make_unique<TextTrainState>(train_state_),
                              std::move(rcfg)));
     RunDriver& driver = *driver_r;
 
-    RunHooks hooks;
+    RunHooks run_hooks;
+    run_hooks.do_update = [&fstate](TrainingSession&, const UpdateRequest& req)
+    { return fstate.do_update(req); };
+    run_hooks.on_epoch_end = [&fstate](const RunReport&, std::size_t epoch)
+    { return fstate.on_epoch_end(epoch); };
+    run_hooks.on_checkpoint = [&fstate](TrainingSession&, const TrainState& st)
+    { return fstate.on_checkpoint(st.counters); };
+    driver.set_hooks(std::move(run_hooks));
 
-    // ── 必选：一步 update = 取 global batch + micro 切分 + train_step ─────
-    hooks.do_update = [&](TrainingSession&, const UpdateRequest& req) -> exstl::Result<UpdateOutcome>
-    {
-        // epoch 切换 ⇒ 重置本 epoch 的回读/统计状态（旧 fit 的 epoch 局部量）
-        if (req.epoch != cur_epoch)
-        {
-            pending_loss.clear();
-            loss_slot_next = 0;
-            total_weighted = 0;
-            total_valid = 0;
-            cur_epoch = req.epoch;
-            epoch_t0 = std::chrono::steady_clock::now();
-        }
-        cur_epoch_lr = req.lr;
-
-        // ── 取一个理论 global batch（末批可能不满）──────────────────────
-        EX_TRY_MSG(at_r, "取 global batch 元数据失败", source.next(req.step));
-        const std::size_t global_bs = at_r->samples;
-        const std::size_t normalization_units = at_r->units;
-        if (normalization_units == 0)
-            EX_FAIL("TextTrainer::fit: 当前 global batch 没有任何有效 loss token");
-        const std::size_t offset = req.step * cfg_.batch_size;
-        const auto global_indices =
-            std::span<const std::size_t>(source.order().data() + offset, global_bs);
-
-        UpdateOutcome outcome;
-        outcome.samples = global_bs;
-        const std::size_t micro_count = (global_bs + micro_batch_size_ - 1) / micro_batch_size_;
-
-        NN_PROF_SCOPE("step");
-        nn::prof::Phase prof;
-        prof.start("data");
-
-        bool updated_this_step = false;
-        for (std::size_t micro = 0; micro < micro_count; ++micro)
-        {
-            const std::size_t micro_offset = micro * micro_batch_size_;
-            const std::size_t this_micro_bs = std::min(micro_batch_size_, global_bs - micro_offset);
-            const auto micro_indices = global_indices.subspan(micro_offset, this_micro_bs);
-            EX_TRY_MSG(batch_r, "装配训练 micro-batch 失败",
-                       train_.make_batch(micro_indices, batch));
-            model.set_doc_ids(batch.doc_ids);
-            if (hooks_.on_batch_ready) hooks_.on_batch_ready(session_, batch, req.step);
-
-            // Matrix → Tensor 必须在 Session 开始录制之前完成。
-            EX_TRY_MSG(x_tensor_r, "\nfrom_matrix(x_tokens) failed",
-                       engine.from_matrix(batch.input));
-            mem_mark("micro/ready");
-
-            TrainingStepOptions options;
-            options.lr = req.lr;
-            options.clip_grad_norm = cfg_.max_norm;
-            options.normalization_units = normalization_units;
-            options.force_update = (micro + 1 == micro_count) || req.is_final_step;
-            if (hooks_.on_probe_check)
-            {
-                options.before_update = [&]() -> exstl::Result<bool>
-                { return hooks_.on_probe_check(session_, req.step); };
-            }
-            if (hooks_.on_update)
-            {
-                options.after_update = [&]() -> exstl::Result<void>
-                {
-                    hooks_.on_update(session_, req.epoch, req.step, req.lr);
-                    return {};
-                };
-            }
-
-            prof.start(micro == 0 ? "forward" : "micro");
-            EX_TRY_MSG(
-                step_r, "TrainingSession::train_step 失败",
-                session_.train_step(
-                    batch, std::move(options),
-                    [&](Model& step_model, ComputeEngine& step_engine,
-                        const TextSampleBatch& micro_batch) -> exstl::Result<TrainingStepOutput>
-                    {
-                        auto logits_r = step_model.forward(*x_tensor_r);
-                        EX_TRY_CHECK(logits_r);
-                        Tensor logits = std::move(*logits_r);
-                        if (logits.rows() != vocab_size)
-                            EX_FAIL("TextTrainer::fit: 模型 logits 行数（" +
-                                    std::to_string(logits.rows()) + "）≠ 数据集词表大小（" +
-                                    std::to_string(vocab_size) + "）；模型与数据集词表不匹配");
-
-                        auto mask_span = std::span<const Scalar>(micro_batch.flat_mask);
-                        std::size_t loss_units = 0;
-                        EX_TRY_MSG(loss_sum_r, "损失前向（稀疏 CE）失败",
-                                   ce_loss_.forward_sparse_sum(step_engine, logits,
-                                                               micro_batch.flat_targets, mask_span,
-                                                               vocab_size, loss_units,
-                                                               /*grad_reuse=*/&logits));
-                        EX_TRY(grad_r, ce_loss_.backward());
-                        TrainingStepOutput out;
-                        out.grad = std::move(*grad_r);
-                        out.gradient_units = loss_units;
-                        out.loss_sum = std::move(*loss_sum_r);
-                        out.loss_units = loss_units;
-                        return out;
-                    }));
-            mem_mark("micro/backward");
-            EX_TRY_MSG(rel_r, "\n显存回收失败", engine.release_idle_pool_blocks());
-
-            if (step_r->aborted)
-            {
-                outcome.aborted = true;
-                outcome.parameters_updated = false;
-                return outcome;
-            }
-
-            if (!step_r->parameters_updated) continue;
-
-            EX_TRY_MSG(hv0, "harvest_loss failed", harvest_loss());
-            if (pending_loss.size() >= loss_slots)
-            {
-                EX_TRY_MSG(hv1, "drain_loss failed", drain_loss());
-            }
-            if (!step_r->loss_sum.valid() || step_r->loss_units == 0)
-                EX_FAIL("TextTrainer::fit: update 完成但 loss_sum/loss_units 缺失");
-            EX_TRY_MSG(loss_sum_f32_r, "loss 回读 cast 失败",
-                       engine.cast(step_r->loss_sum, Precision::F32));
-
-            PendingLoss pl;
-            pl.slot = loss_slot_next;
-            pl.step = req.step;
-            pl.valid = step_r->loss_units;
-            pl.inv_num_valid = Scalar{1} / static_cast<Scalar>(step_r->loss_units);
-            pl.keepalive = std::move(*loss_sum_f32_r);
-            EX_TRY_MSG(sr, "submit_scalar_readback failed",
-                       engine.submit_scalar_readback(pl.slot, pl.keepalive));
-            loss_slot_next = (loss_slot_next + 1) % loss_slots;
-            pending_loss.push_back(std::move(pl));
-            updated_this_step = true;
-            break;
-        }
-        if (!updated_this_step) EX_FAIL("TextTrainer::fit: global batch 结束时未完成参数更新");
-
-        EX_TRY_MSG(hv, "harvest_loss failed", harvest_loss());
-        if (req.is_final_step) saw_final_step = true;
-        outcome.parameters_updated = true;
-        return outcome;
-    };
-
-    // ── epoch 收尾：drain + 汇总打印 + 测试评估（文案/顺序与旧 fit 一致）──
-    hooks.on_epoch_end = [&](const RunReport&, std::size_t epoch) -> exstl::Result<void>
-    {
-        // ── epoch 收尾：读完最后几步尚未取回的 loss ───────────────────────
-        EX_TRY_MSG(ep_drain, "loss drain failed", drain_loss());
-
-        auto ep_end = std::chrono::steady_clock::now();
-        const Scalar ep_sec = std::chrono::duration<Scalar>(ep_end - epoch_t0).count();
-        const Scalar avg_loss =
-            (total_valid > 0) ? total_weighted / static_cast<Scalar>(total_valid) : Scalar{0};
-
-        out << "\r  Epoch " << epoch + 1 << "/" << cfg_.epochs << "  lr=" << std::scientific
-            << std::setprecision(4) << cur_epoch_lr << "  avg_loss=" << std::fixed
-            << std::setprecision(4) << avg_loss << "  time=" << std::setprecision(1) << ep_sec
-            << "s";
-
-        // ── 测试集评估（可选；与训练一致的滑动窗口 + doc 感知掩码）────────
-        // 语义与旧 CLI 一致：测试评估失败**不中止训练**（打印到 err 后放弃本轮
-        // 剩余 test batch，训练继续并照常保存模型）。
-        if (test_)
-        {
-            Scalar test_total_weighted = 0.0;
-            std::size_t test_total_valid = 0;
-            const std::size_t test_bs = std::min(micro_batch_size_, test_->sample_count());
-            const std::size_t test_steps = (test_->sample_count() + test_bs - 1) / test_bs;
-
-            for (std::size_t tstep = 0; tstep < test_steps; ++tstep)
-            {
-                const std::size_t toffset = tstep * test_bs;
-                const std::size_t this_bs = std::min(test_bs, test_->sample_count() - toffset);
-                // 测试集按样本顺序逐批评估（不沿用训练顺序）
-                std::vector<std::size_t> test_indices(this_bs);
-                for (std::size_t i = 0; i < this_bs; ++i)
-                    test_indices[i] = toffset + i;
-                if (const auto br =
-                        test_->make_batch(std::span<const std::size_t>(test_indices), batch);
-                    !br)
-                {
-                    err << "  测试装配 batch 失败: " << br.error().message << '\n';
-                    break;
-                }
-                model.set_doc_ids(batch.doc_ids);
-
-                auto tx_r = engine.from_matrix(batch.input);
-                if (!tx_r)
-                {
-                    err << "  测试 from_matrix 失败: " << tx_r.error().message << '\n';
-                    break;
-                }
-                auto tb_r = engine.begin_batch();
-                if (!tb_r)
-                {
-                    err << "  测试 begin_batch 失败: " << tb_r.error().message << '\n';
-                    break;
-                }
-                auto tf_r = model.forward(*tx_r);
-                if (!tf_r)
-                {
-                    err << "  测试前向传播出错: " << tf_r.error().message << '\n';
-                    (void)engine.end_batch();
-                    break;
-                }
-                auto tlogits = std::move(*tf_r);
-                auto tmask = std::span<const Scalar>(batch.flat_mask);
-                auto tl_r =
-                    ce_loss_.forward_sparse(engine, tlogits, batch.flat_targets, tmask, vocab_size);
-                if (!tl_r)
-                {
-                    err << "  测试评估出错: " << tl_r.error().message << '\n';
-                    (void)engine.end_batch();
-                    break;
-                }
-                auto te_r = engine.end_batch();
-                if (!te_r)
-                {
-                    err << "  测试 end_batch 失败: " << te_r.error().message << '\n';
-                    break;
-                }
-
-                const Scalar batch_loss = *tl_r;
-                test_total_weighted += batch_loss * static_cast<Scalar>(batch.valid_tokens);
-                test_total_valid += batch.valid_tokens;
-            }
-
-            const Scalar test_avg_loss =
-                (test_total_valid > 0) ? test_total_weighted / static_cast<Scalar>(test_total_valid)
-                                       : Scalar{0};
-            out << "  test_loss=" << std::fixed << std::setprecision(4) << test_avg_loss;
-        }
-
-        out << std::endl;
-        return {};
-    };
-
-    // ── 断点：状态装配（"何时/是什么"由骨架决定；路径与格式由调用方落地）──
-    hooks.on_checkpoint = [&](TrainingSession&, const TrainState& st) -> exstl::Result<void>
-    {
-        const TrainCounters& c = st.counters;
-        // 权威装配走 make_train_state（配方 + 数据集身份 + 优化器 t 全量重建）
-        train_state_ = make_train_state(c.epoch, c.step_in_epoch, static_cast<Scalar>(c.lr));
-        if (hooks_.on_checkpoint)
-        {
-            const TextCheckpointRequest req{session_, train_state_};
-            if (const auto r = hooks_.on_checkpoint(req); !r) return r;
-        }
-        return {};
-    };
-
-    driver.set_hooks(std::move(hooks));
     EX_TRY_MSG(rep_r, "RunDriver::fit 失败", driver.fit());
     const RunReport& rep = *rep_r;
 
@@ -813,8 +902,8 @@ inline exstl::Result<TextTrainReport> TextTrainer::fit()
     // 早退一致；正常路径 epoch 末已 drain，这里为空操作）────────────────────
     if (rep.abort_code == 0)
     {
-        EX_TRY_MSG(ep_drain, "loss drain failed", drain_loss());
-        if (saw_final_step)
+        EX_TRY_MSG(ep_drain, "loss drain failed", fstate.drain_loss());
+        if (fstate.saw_final_step)
             out << "\n已达 --max-steps=" << cfg_.max_steps << "（本进程执行 " << rep.steps_executed
                 << " 步），提前结束训练\n";
     }

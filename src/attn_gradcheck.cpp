@@ -12,7 +12,6 @@
 
 #include <array>
 #include <cmath>
-#include <cstdlib>
 #include <iostream>
 #include <random>
 #include <string>
@@ -49,15 +48,10 @@ namespace
 Scalar eval_loss(ComputeEngine& engine, CausalSelfAttention& attn, const Tensor& x,
                  const Tensor& go)
 {
-    auto y = attn.forward(x);
-    if (!y)
-    {
-        std::cerr << "  [eval] forward failed: " << y.error().message << "\n";
-        std::abort();
-    }
-    auto y_m = engine.to_matrix(*y);
-    auto go_m = engine.to_matrix(go);
-    return dot(*y_m, *go_m);
+    const Tensor y = EX_UNWRAP(attn.forward(x), "eval_loss: attn.forward");
+    const Matrix y_m = EX_UNWRAP(engine.to_matrix(y), "eval_loss: to_matrix(y)");
+    const Matrix go_m = EX_UNWRAP(engine.to_matrix(go), "eval_loss: to_matrix(go)");
+    return dot(y_m, go_m);
 }
 
 
@@ -118,10 +112,24 @@ int main(int argc, char* argv[])
     for (int i = 1; i < argc; ++i)
     {
         std::string a = argv[i];
-        if (a == "--tol" && i + 1 < argc) tol = static_cast<Scalar>(std::atof(argv[++i]));
+        if (a == "--tol" && i + 1 < argc)
+        {
+            auto v = exstl::parse_number<Scalar>(argv[++i]);
+            EX_EXIT(v, 1, "无效 --tol\n");
+            tol = *v;
+        }
         else if (a == "--batch" && i + 1 < argc)
-            batch = static_cast<std::size_t>(std::atoi(argv[++i]));
-        else if (a == "--seq" && i + 1 < argc) seq = static_cast<std::size_t>(std::atoi(argv[++i]));
+        {
+            auto v = exstl::parse_number<std::size_t>(argv[++i]);
+            EX_EXIT(v, 1, "无效 --batch\n");
+            batch = *v;
+        }
+        else if (a == "--seq" && i + 1 < argc)
+        {
+            auto v = exstl::parse_number<std::size_t>(argv[++i]);
+            EX_EXIT(v, 1, "无效 --seq\n");
+            seq = *v;
+        }
         else if (a == "--pos-enc" && i + 1 < argc) pos_enc_name = argv[++i];
         else if (a == "--doc") use_doc = true;
         else if (a == "--gpu") use_gpu = true;
@@ -205,18 +213,18 @@ int main(int argc, char* argv[])
                                                           "wv.w", "wv.b", "wo.w", "wo.b"};
     for (std::size_t p = 0; p < params.size(); ++p)
     {
-        auto pm = eng.to_matrix(params[p].get());
-        auto gm = eng.to_matrix(grads[p].get());
+        const Matrix pm = EX_UNWRAP(eng.to_matrix(params[p].get()), "to_matrix(param)");
+        const Matrix gm = EX_UNWRAP(eng.to_matrix(grads[p].get()), "to_matrix(grad)");
         std::string name = (p < 8) ? std::string(tags[p]) : ("param[" + std::to_string(p) + "]");
         all_pass &=
-            check_grad_tensor(eng, attn, *x, *go, params[p].get(), *pm, *gm, name, eps, tol);
+            check_grad_tensor(eng, attn, *x, *go, params[p].get(), pm, gm, name, eps, tol);
     }
 
     // 输入梯度
     {
-        auto gxm = eng.to_matrix(*gx);
-        auto xt = eng.clone(*x);
-        all_pass &= check_grad_tensor(eng, attn, *xt, *go, *xt, x_m, *gxm, "grad_x", eps, tol);
+        const Matrix gxm = EX_UNWRAP(eng.to_matrix(*gx), "to_matrix(grad_x)");
+        auto xt = EX_UNWRAP(eng.clone(*x), "clone(x)");
+        all_pass &= check_grad_tensor(eng, attn, xt, *go, xt, x_m, gxm, "grad_x", eps, tol);
     }
 
     std::cout << "----------------------------------------\n";

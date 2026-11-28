@@ -1,7 +1,7 @@
 // ═══════════════════════════════════════════════════════════════════════════
 //  jit_demo — 演示 Phase 2 运行期 JIT（docs/internal/33）
 //
-//  构造一个**不在内嵌 AOT 注册表**的自定义表达式 exp(x*y)+0.5，在 GPU 上：
+//  构造一个自定义表达式 exp(x*y)+0.5，在 GPU 上：
 //    · 首次执行 → JIT 现编（懒 dlopen libnn-kernelgen.so → nnk_generate_spirv →
 //      后端懒建 pipeline → 执行），计时含一次性编译延迟；
 //    · 第二次 → .nnk 缓存命中（纯执行），计时应远小于首次；
@@ -70,8 +70,8 @@ int main()
     for (auto& v : x.span()) v = dist(rng);
     for (auto& v : y.span()) v = dist(rng);
 
-    // 表达式：x*y + 3（两个输入 + 常量；fused_gpu_test 已验证**不在内嵌注册表**、
-    // 必然触发 JIT 现编）。若命中内嵌 AOT，则缓存不会新增 kernel（demo 会标明）。
+    // 表达式：x*y + 3（两个输入 + 常量）。每个结构首次执行必走 JIT 现编并
+    // 落盘 `.nnk`，第二次命中缓存。
     // Tensor 一律经引擎创建（铁律 #11）
     const auto xc_r = cpu->from_matrix(x), yc_r = cpu->from_matrix(y);
     const auto xg_r = gpu->from_matrix(x), yg_r = gpu->from_matrix(y);
@@ -106,7 +106,7 @@ int main()
         maxerr2 = std::max(maxerr2, std::fabs(cref_m.span()[i] - gm2->span()[i]));
     }
 
-    std::printf("表达式 x*y+3（不在内嵌注册表）\n");
+    std::printf("表达式 x*y+3\n");
     std::printf("  首次 GPU 执行（JIT 现编 + 执行）: %7.3f ms\n", ms(t0, t1));
     std::printf("  第二次执行（.nnk 缓存命中）   : %7.3f ms\n", ms(t2, t3));
     std::printf("  JIT vs 命中倍率               : %.1fx\n",
@@ -126,7 +126,7 @@ int main()
             {
                 auto keys = rec->string_keys_with_prefix("kernel.");
                 for (const auto& k : keys) std::printf("  - %s\n", k.c_str());
-                if (keys.empty()) std::printf("  （空——该结构走了 AOT 命中，未落盘）\n");
+                if (keys.empty()) std::printf("  （空——缓存文件生成异常）\n");
             }
         }
         else std::printf("  （缓存文件未生成）\n");

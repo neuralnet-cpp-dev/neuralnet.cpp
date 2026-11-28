@@ -72,15 +72,7 @@ int g_failures = 0;
     return m;
 }
 
-bool matrices_equal(const nn::Matrix& a, const nn::Matrix& b)
-{
-    if (a.rows() != b.rows() || a.cols() != b.cols()) return false;
-    const auto sa = a.span();
-    const auto sb = b.span();
-    for (std::size_t i = 0; i < sa.size(); ++i)
-        if (sa[i] != sb[i]) return false;
-    return true;
-}
+// matrices_exactly_equal → test_common 的 matrices_exactly_equal（值相等）。
 
 // ── [1] quantize_i8：round/clamp 逐位 + 打包布局 ──────────────────────────
 void test_quantize(nn::ComputeEngine& e)
@@ -233,7 +225,7 @@ bool test_matmul_q_i8_shape(nn::ComputeEngine& e, std::size_t OUT, std::size_t K
             ref.span()[m * N + n] = tm.span()[m] * sm.span()[n] * static_cast<float>(acc);
         }
     }
-    CHECK(matrices_equal(ym, ref), "逐位一致（k 升序 int32 + (τ·s)·acc 缩放序）");
+    CHECK(matrices_exactly_equal(ym, ref), "逐位一致（k 升序 int32 + (τ·s)·acc 缩放序）");
     return true;
 }
 
@@ -321,7 +313,7 @@ bool test_bitlinear_backward(nn::ComputeEngine& e, const char* dev)
     auto gx1 = layer.backward(dt);
     CHECK(gx1.has_value(), "backward(int8) 成功");
     if (!gx1.has_value()) return false;
-    CHECK(matrices_equal(download(e, *gx0), download(e, *gx1)),
+    CHECK(matrices_exactly_equal(download(e, *gx0), download(e, *gx1)),
           "dX 逐位一致（两条路径同 matmul_q_t，act_quant 不泄漏进 dX）");
 
     // dW 宿主参考（int8 路径的 STE：用反量化激活）：s_n = absmax_n/127；
@@ -401,10 +393,11 @@ bool test_training(nn::ComputeEngine& e, const char* dev)
         }
     CHECK(n_quant >= 2, "至少两个 BitLinear 层开 int8-act");
 
-    auto opt = nn::create_optimizer("adam", e, model.parameters(), model.param_gradients(),
-                                    /*lr=*/0.05f, /*wd=*/0.0f, t1);
-    CHECK(opt != nullptr, "优化器创建成功");
-    if (!opt) return false;
+    auto opt_r = nn::create_optimizer("adam", e, model.parameters(), model.param_gradients(),
+                                      /*lr=*/0.05f, /*wd=*/0.0f, t1);
+    CHECK(opt_r.has_value(), "优化器创建成功");
+    if (!opt_r) return false;
+    std::unique_ptr<nn::Optimizer>& opt = *opt_r;
 
     nn::MSELoss mse;
     mse.set_precision_profile(t1);

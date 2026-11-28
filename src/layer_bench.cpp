@@ -376,7 +376,14 @@ void setup_add(ComputeEngine& e, const BenchConfig& c, OpCtx& ctx)
     ctx.b = make_input(e, c.m, c.n);
 }
 void run_add(ComputeEngine& e, const BenchConfig&, OpCtx& ctx)
-{ (void)e.add_inplace(ctx.a, ctx.b); }
+{
+    auto r = e.add_inplace(ctx.a, ctx.b);
+    if (!r)
+    {
+        std::printf("add_inplace error: %s\n", r.error().message.c_str());
+        std::abort();
+    }
+}
 double bytes_add(const BenchConfig& c)
 { return 3.0 * c.m * c.n * sizeof(Scalar); }
 
@@ -386,9 +393,25 @@ double bytes_binary(const BenchConfig& c)
 { return 2.0 * c.m * c.n * sizeof(Scalar); }
 
 void run_row_reduce(ComputeEngine& e, const BenchConfig&, OpCtx& ctx)
-{ ctx.c = *e.row_reduce_sum(ctx.a); }
+{
+    auto r = e.row_reduce_sum(ctx.a);
+    if (!r)
+    {
+        std::printf("row_reduce_sum error: %s\n", r.error().message.c_str());
+        std::abort();
+    }
+    ctx.c = std::move(*r);
+}
 void run_col_reduce(ComputeEngine& e, const BenchConfig&, OpCtx& ctx)
-{ ctx.c = *e.col_reduce_sum(ctx.a); }
+{
+    auto r = e.col_reduce_sum(ctx.a);
+    if (!r)
+    {
+        std::printf("col_reduce_sum error: %s\n", r.error().message.c_str());
+        std::abort();
+    }
+    ctx.c = std::move(*r);
+}
 // 归约实际搬运 = 读全矩阵 (m*n) + 写输出（row_reduce 输出 (m,1) → m 个；
 // col_reduce 输出 (1,n) → n 个）。**不能记 2*m*n**——输出只有向量级，按全量
 // 记会把 GB/s 虚高 ~2×（5244² 下虚报 440 GB/s，超过 448 理论峰值，物理不可能）。
@@ -398,12 +421,27 @@ double bytes_col_reduce(const BenchConfig& c)
 { return (c.m * c.n + c.n) * sizeof(Scalar); }
 
 void run_transpose(ComputeEngine& e, const BenchConfig&, OpCtx& ctx)
-{ ctx.c = *e.transpose(ctx.a); }
+{
+    auto r = e.transpose(ctx.a);
+    if (!r)
+    {
+        std::printf("transpose error: %s\n", r.error().message.c_str());
+        std::abort();
+    }
+    ctx.c = std::move(*r);
+}
 double bytes_transpose(const BenchConfig& c)
 { return 2.0 * c.m * c.n * sizeof(Scalar); }
 
 void run_scale(ComputeEngine& e, const BenchConfig&, OpCtx& ctx)
-{ (void)e.scale_inplace(ctx.a, Scalar{0.5f}); }
+{
+    auto r = e.scale_inplace(ctx.a, Scalar{0.5f});
+    if (!r)
+    {
+        std::printf("scale_inplace error: %s\n", r.error().message.c_str());
+        std::abort();
+    }
+}
 
 // ── RLA / RAPT 扫描原语（P4-2b）：状态扫描的顺序依赖是靠 barrier 串起来的，
 //    kernel 天生是**延迟敏感**而非吞吐敏感型 —— 所以口径记 ms（附 GFLOPS 仅作
@@ -776,8 +814,22 @@ void bench_layer(ComputeEngine& engine, const BenchConfig& cfg, const LayerSpec&
     // warmup
     for (int i = 0; i < cfg.warmup; ++i)
     {
-        (void)model.forward(x);
-        if (!cfg.forward_only) (void)model.backward(grad);
+        auto wf = model.forward(x);
+        if (!wf)
+        {
+            std::printf("  %-14s : forward failed: %s\n", spec.name, wf.error().message.c_str());
+            return;
+        }
+        if (!cfg.forward_only)
+        {
+            auto wb = model.backward(grad);
+            if (!wb)
+            {
+                std::printf("  %-14s : backward failed: %s\n", spec.name,
+                            wb.error().message.c_str());
+                return;
+            }
+        }
     }
 
     // 计时
@@ -788,15 +840,38 @@ void bench_layer(ComputeEngine& engine, const BenchConfig& cfg, const LayerSpec&
         auto o = model.forward(x);
         double dt = ms_since(t0);
         if (o) best_fwd = std::min(best_fwd, dt);
+        else
+        {
+            std::printf("  %-14s : forward failed: %s\n", spec.name, o.error().message.c_str());
+            return;
+        }
 
         if (!cfg.forward_only)
         {
-            (void)model.zero_grad();
+            auto zg = model.zero_grad();
+            if (!zg)
+            {
+                std::printf("  %-14s : zero_grad failed: %s\n", spec.name,
+                            zg.error().message.c_str());
+                return;
+            }
             t0 = std::chrono::steady_clock::now();
-            (void)model.forward(x);
-            (void)model.backward(grad);
+            auto o2 = model.forward(x);
+            if (!o2)
+            {
+                std::printf("  %-14s : forward failed: %s\n", spec.name,
+                            o2.error().message.c_str());
+                return;
+            }
+            auto b2 = model.backward(grad);
             dt = ms_since(t0);
-            best_train = std::min(best_train, dt);
+            if (b2) best_train = std::min(best_train, dt);
+            else
+            {
+                std::printf("  %-14s : backward failed: %s\n", spec.name,
+                            b2.error().message.c_str());
+                return;
+            }
         }
     }
 

@@ -28,13 +28,11 @@
 #include <exstl/errors.hpp>   // Result / EX_FAIL / EX_TRY
 
 #include "domain_tokenizer_base.hpp"
-#include "domain_tokenizer_bpe.hpp"   // make_tokenizer 工厂需引用 BPETokenizer
 
 namespace nn
 {
 // kvrec 实体（扁平 submodule）——裸名解析
 using kvrec::KeyValueRecord;
-
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  CharBPETokenizer — 字符级 BPE（支持 UTF-8/中文）
@@ -57,7 +55,7 @@ using kvrec::KeyValueRecord;
 //          CJK 标点也作为分隔符，避免跨句合并。
 // ═══════════════════════════════════════════════════════════════════════════
 
-class CharBPETokenizer : public Tokenizer
+class CharBPETokenizer : public BpeTokenizerBase
 {
 public:
     // 特殊 token ID（固定布局）
@@ -126,56 +124,20 @@ public:
                               std::unordered_map<std::string, std::size_t>& local,
                               const std::function<void(std::size_t)>& progress)
             {
-                std::size_t i = b;
+                const std::string_view seg(text.data() + b, e - b);
+                std::size_t i = 0;
                 std::size_t last_mb = static_cast<std::size_t>(-1);
-                while (i < e)
+                while (i < seg.size())
                 {
-                    // 捕获前导空白（附加到下一个非空字符前，GPT-2 风格）
-                    std::string prefix;
-                    while (i < e && is_space_byte(text[i]))
-                    {
-                        prefix += text[i++];
-                    }
-                    if (i >= e) break;
-
-                    // 读取一个"词"：连续同类字符
-                    std::string word = std::move(prefix);
-                    auto [cp, len] = decode_utf8(text, i);
-
-                    if (is_cjk(cp))
-                    {
-                        // CJK 字符：连续读取，遇到非 CJK 或 CJK 标点停止
-                        do
-                        {
-                            word.append(text, i, len);
-                            i += len;
-                            if (i >= e) break;
-                            std::tie(cp, len) = decode_utf8(text, i);
-                        } while (is_cjk(cp) && !is_cjk_punct(cp));
-                    }
-                    else if (is_alnum(cp))
-                    {
-                        do
-                        {
-                            word.append(text, i, len);
-                            i += len;
-                            if (i >= e) break;
-                            std::tie(cp, len) = decode_utf8(text, i);
-                        } while (is_alnum(cp));
-                    }
-                    else
-                    {
-                        // 其他字符（标点等）：单个字符
-                        word.append(text, i, len);
-                        i += len;
-                    }
+                    auto [word, next] = next_word_(seg, i);
+                    i = next;
                     if (!word.empty()) ++local[std::move(word)];
 
                     const auto mb = i / (1u << 20);
                     if (mb != last_mb)
                     {
                         last_mb = mb;
-                        progress(i);
+                        progress(b + i);   // 进度报告的是原文绝对偏移
                     }
                 }
             };
@@ -315,53 +277,61 @@ public:
         std::size_t i = 0;
         while (i < text.size())
         {
-            // 捕获前导空白（附加到下一个非空字符前，GPT-2 风格）
-            std::string prefix;
-            while (i < text.size() && is_space_byte(text[i]))
-            {
-                prefix += text[i++];
-            }
-            if (i >= text.size()) break;
-
-            // 读取一个"词"：连续同类字符
-            std::string word = prefix;
-            auto [cp, len] = decode_utf8(text, i);
-
-            if (is_cjk(cp))
-            {
-                // CJK 字符：连续读取，遇到非 CJK 或 CJK 标点停止
-                do
-                {
-                    word.append(text, i, len);
-                    i += len;
-                    if (i >= text.size()) break;
-                    std::tie(cp, len) = decode_utf8(text, i);
-                } while (is_cjk(cp) && !is_cjk_punct(cp));
-            }
-            else if (is_alnum(cp))
-            {
-                do
-                {
-                    word.append(text, i, len);
-                    i += len;
-                    if (i >= text.size()) break;
-                    std::tie(cp, len) = decode_utf8(text, i);
-                } while (is_alnum(cp));
-            }
-            else
-            {
-                // 其他字符（标点等）：单个字符
-                word.append(text, i, len);
-                i += len;
-            }
+            auto [word, next] = next_word_(text, i);
+            i = next;
             if (!word.empty()) chunks.push_back(std::move(word));
         }
         return chunks;
     }
 
+    // ── 取下一个"词"（预分词与训练 worker 的唯一分词口径）──
+    // 前导空白并入词首（GPT-2 风格）；CJK 连读（遇非 CJK / CJK 标点停）、
+    // alnum 连读、其余单字符。返回 {词, 词后位置}；只剩尾随空白时返回
+    // {空串, text.size()}，调用方据此结束。
+    [[nodiscard]] static std::pair<std::string, std::size_t> next_word_(std::string_view text,
+                                                                       std::size_t pos)
+    {
+        std::string prefix;
+        while (pos < text.size() && is_space_byte(text[pos]))
+            prefix += text[pos++];
+        if (pos >= text.size()) return {std::string{}, text.size()};
+
+        std::string word = std::move(prefix);
+        auto [cp, len] = decode_utf8(text, pos);
+
+        if (is_cjk(cp))
+        {
+            // CJK 字符：连续读取，遇到非 CJK 或 CJK 标点停止
+            do
+            {
+                word.append(text, pos, len);
+                pos += len;
+                if (pos >= text.size()) break;
+                std::tie(cp, len) = decode_utf8(text, pos);
+            } while (is_cjk(cp) && !is_cjk_punct(cp));
+        }
+        else if (is_alnum(cp))
+        {
+            do
+            {
+                word.append(text, pos, len);
+                pos += len;
+                if (pos >= text.size()) break;
+                std::tie(cp, len) = decode_utf8(text, pos);
+            } while (is_alnum(cp));
+        }
+        else
+        {
+            // 其他字符（标点等）：单个字符
+            word.append(text, pos, len);
+            pos += len;
+        }
+        return {std::move(word), pos};
+    }
+
     // ── UTF-8 解码：返回 (码点, 字节长度) ──
-    [[nodiscard]] static std::pair<uint32_t, std::size_t> decode_utf8(const std::string& s,
-                                                                      std::size_t pos)
+    [[nodiscard]] static std::pair<uint32_t, std::size_t> decode_utf8(std::string_view s,
+                                                                       std::size_t pos)
     {
         if (pos >= s.size()) return {0, 1};
         unsigned char b0 = static_cast<unsigned char>(s[pos]);
@@ -493,9 +463,11 @@ public:
         std::string result;
         for (auto id : ids)
         {
-            // BYTE_BASE(4) 及以上均为有效 token（含 ASCII 兜底 + 字符 + 合并）
-            // 特殊 token (0-3) 解码为空
-            if (id < vocab_.size() && id >= BYTE_BASE) result += vocab_[id];
+            // ID 0~3 = 特殊 token（<pad>/<unk>/<bos>/<eos>），解码为空
+            if (id < BYTE_BASE) continue;
+            // 未知 ID 与 BPETokenizer::decode 同口径：回退 U+FFFD（不静默吞掉，
+            // 调用方才能从输出发现词表/权重不匹配）
+            result += id < vocab_.size() ? vocab_[id] : std::string{REPLACEMENT_CHAR};
         }
         return result;
     }
@@ -555,8 +527,11 @@ public:
                     std::size_t a = 0, b = 0, n = 0;
                     auto s1 = content.substr(lb + 1, rb - lb - 1);
                     std::istringstream iss(s1);
-                    char sep;
-                    iss >> a >> sep >> b >> sep >> n;
+                    char sep = 0;
+                    // 解析失败即拒（旧 JSON 只是只读迁移路径）：静默得到 (0,0,0)
+                    // 会把畸形词表变成看似成功的错误合并规则。
+                    if (!(iss >> a >> sep >> b >> sep >> n))
+                        EX_FAIL("旧 JSON 词表的 merges 条目解析失败（[" + s1 + "]）；词表已损坏");
                     merges_.push_back({a, b, n});
                     mpos = rb + 1;
                 }
@@ -574,117 +549,5 @@ private:
     std::unordered_map<std::string, std::size_t> char_to_id_;
 };
 
-
-// ═══════════════════════════════════════════════════════════════════════════
-//  Tokenizer 工厂：根据 "type" 字段创建对应分词器实例
-// ═══════════════════════════════════════════════════════════════════════════
-//  自动识别 BBPE / CharBPE 两种分词器。
-//  两套 type 词法并存：词表 kvrec 用 "bpe" | "char_bpe"（§4.2）；
-//  旧 JSON 用 "bpe_tokenizer" | "char_bpe_tokenizer"（模型 v5 内嵌词表）。
-//  训练/推理入口统一使用此工厂，无需手动判断类型。
-
-[[nodiscard]] inline std::string peek_tokenizer_type(const std::string& json_content)
-{
-    // 查找 "type" 字段值
-    auto p = json_content.find("\"type\"");
-    if (p == std::string::npos) return {};
-    auto c = json_content.find(':', p);
-    if (c == std::string::npos) return {};
-    ++c;
-    while (c < json_content.size() && json_content[c] == ' ')
-        ++c;
-    if (c >= json_content.size() || json_content[c] != '"') return {};
-    ++c;
-    std::string val;
-    while (c < json_content.size() && json_content[c] != '"')
-        val += json_content[c++];
-    return val;
-}
-
-[[nodiscard]] inline std::unique_ptr<Tokenizer> make_tokenizer(const std::string& type_str)
-{
-    if (type_str == "bpe_tokenizer" || type_str == "bpe") return std::make_unique<BPETokenizer>();
-    if (type_str == "char_bpe_tokenizer" || type_str == "char_bpe")
-        return std::make_unique<CharBPETokenizer>();
-    return nullptr;
-}
-
-// 从旧 JSON 内容创建已加载的 tokenizer（失败返回 nullptr）。
-// ⚠ JSON 词表**不直读**（裁决 #7）：仅模型 v5 内嵌词表与
-//   `dataset_convert vocab` 迁移旧词表时调用本函数。
-[[nodiscard]] inline std::unique_ptr<Tokenizer>
-load_tokenizer_from_string(const std::string& json_content)
-{
-    auto type_str = peek_tokenizer_type(json_content);
-    if (type_str.empty()) return nullptr;  // 无法识别类型
-    auto tok = make_tokenizer(type_str);
-    if (!tok) return nullptr;
-    auto r = tok->load_from_string(json_content);
-    if (!r) return nullptr;
-    return tok;
-}
-
-// 从词表 kvrec（无文件标签）创建已加载的 tokenizer
-[[nodiscard]] inline exstl::Result<std::unique_ptr<Tokenizer>>
-load_tokenizer_from_kvrec(const KeyValueRecord& rec)
-{
-    std::string type_str;
-    if (!rec.get("type", type_str)) EX_FAIL("词表 kvrec 缺少 type 字段");
-    auto tok = make_tokenizer(type_str);
-    if (!tok) EX_FAIL("未知分词器类型: " + type_str);
-    EX_TRY_CHECK(tok->load_from_kvrec(rec));
-    return tok;
-}
-
-// 从词表文件镜像字节创建已加载的 tokenizer：
-// .nnvocab 字节（[label "NNVC"][词表 kvrec v2]）或旧 JSON 字符串，按内容嗅探。
-// 模型内嵌词表（v5 JSON / v6 kvrec）经此加载。
-[[nodiscard]] inline exstl::Result<std::unique_ptr<Tokenizer>>
-load_tokenizer_from_bytes(const std::string& content)
-{
-    if (content.size() >= 4 && content.compare(0, 4, NNVOCAB_MAGIC, 4) == 0)
-    {
-        EX_TRY(rec, parse_nnvocab(content));
-        return load_tokenizer_from_kvrec(*rec);
-    }
-    if (!content.empty() && content[0] == '{')
-    {
-        auto tok = load_tokenizer_from_string(content);
-        if (!tok) EX_FAIL("无法识别分词器类型（旧 JSON 词表）");
-        return tok;
-    }
-    EX_FAIL("无法识别的词表数据（既不是 .nnvocab 也不是 JSON 词表）");
-}
-
-// 模型内嵌词表按**模型版本**分派（模型格式的一部分，零破坏）：
-// v5 及以下 = 内嵌 JSON 字符串；v6 起 = .nnvocab 文件镜像字节（kvrec v2）。
-//（版本常量在 model_serialization.hpp 的 MODEL_VERSION；此处按字面 6 分派，
-//  避免分词器域反向依赖模型序列化头。）
-[[nodiscard]] inline exstl::Result<std::unique_ptr<Tokenizer>>
-load_tokenizer_from_model_blob(const std::string& content, std::uint32_t model_version)
-{
-    if (content.empty()) EX_FAIL("模型未嵌入词表数据");
-    if (model_version >= 6)
-    {
-        EX_TRY(rec, parse_nnvocab(content));
-        return load_tokenizer_from_kvrec(*rec);
-    }
-    auto tok = load_tokenizer_from_string(content);
-    if (!tok) EX_FAIL("无法识别分词器类型（模型内嵌 JSON 词表）");
-    return tok;
-}
-
-// 从 .nnvocab 词表文件创建已加载的 tokenizer。
-// 旧 JSON 词表不直读：报错并提示 `dataset_convert vocab`（裁决 #7）。
-[[nodiscard]] inline exstl::Result<std::unique_ptr<Tokenizer>>
-load_tokenizer_from_file(const std::string& path)
-{
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) EX_FAIL("Cannot read: " + path);
-    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    EX_TRY(rec, parse_nnvocab(content));
-    return load_tokenizer_from_kvrec(*rec);
-}
-
-
 } // namespace nn
+

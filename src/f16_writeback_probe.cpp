@@ -2,7 +2,7 @@
 // 症状：MSVC 编译的 binary 上，GPU + param=f16 训练 loss 恒 = ln(V)（权重
 //       冻结）；clang 同源码正常。CPU 引擎 f16 两边都正常。
 // 定位：f16_precision_test 的 GPU 轨迹对拍 MSVC 打印 3.4776 → 3.4776（冻结）
-//       而 clang 是 3.1822；AOT 产物逐字节相同 → 差异在 MSVC 编译的 host 侧。
+//       而 clang 是 3.1822；两侧产物逐字节相同 → 差异在 MSVC 编译的 host 侧。
 // 本探针把「参数更新」缩到单表达式：
 //   K3 模式 = dsl::compute_into(engine, leaf(p) + leaf(delta), p)
 //   p 为 f16 存储（基类边界 cast 入口，原 PrecisionEngine 已下沉），逐步打印写入前后值。
@@ -192,10 +192,11 @@ void probe_optimizer_steps(nn::ComputeEngine& eng, const char* label, bool gpu)
         }
     }
 
-    auto opt = nn::create_optimizer("adam", eng, model.parameters(), model.param_gradients(),
-                                    /*lr=*/3e-3f, /*wd=*/0.0, cfg.precision);
-    check(opt != nullptr, "create_optimizer(adam)");
-    if (!opt) return;
+    auto opt_r = nn::create_optimizer("adam", eng, model.parameters(), model.param_gradients(),
+                                      /*lr=*/3e-3f, /*wd=*/0.0, cfg.precision);
+    check(opt_r.has_value(), "create_optimizer(adam)");
+    if (!opt_r) return;
+    std::unique_ptr<nn::Optimizer>& opt = *opt_r;
 
     // 参数快照（f16 下载往返后比较）
     auto snapshot = [&]() -> std::vector<Scalar>
@@ -437,9 +438,10 @@ void probe_decay_writeback(nn::ComputeEngine& eng, const char* label)
         std::vector<nn::TensorRef> grads{std::ref(*g_r)};
         const nn::PrecisionProfile prof{Precision::F16, Precision::F32, Precision::F32,
                                         Precision::F32};
-        auto opt = nn::create_optimizer("adamw", eng, params, grads, LR, WD, prof);
-        check(opt != nullptr, "AdamW decay：create_optimizer(adamw, wd=0.1)");
-        if (!opt) return;
+        auto opt_r = nn::create_optimizer("adamw", eng, params, grads, LR, WD, prof);
+        check(opt_r.has_value(), "AdamW decay：create_optimizer(adamw, wd=0.1)");
+        if (!opt_r) return;
+        std::unique_ptr<nn::Optimizer>& opt = *opt_r;
 
         const auto before = snapshot(*p_r);
         check(before.size() == 6 && before[0] != -1e30f, "AdamW decay：快照可下载");

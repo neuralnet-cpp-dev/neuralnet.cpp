@@ -21,7 +21,6 @@
 #include <exstl/error_macros.hpp>
 
 #include <cmath>
-#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -69,31 +68,15 @@ Matrix run_forward(ComputeEngine& eng, GPTModel& model, const std::vector<std::s
             x_m.set_value_unchecked(t, b, static_cast<Scalar>(tk[t]));
     }
 
-    auto x = eng.from_matrix(x_m);
-    if (!x)
-    {
-        std::cerr << "  from_matrix 失败\n";
-        std::abort();
-    }
+    const Tensor x = EX_UNWRAP(eng.from_matrix(x_m), "run_forward: from_matrix");
 
     // set_doc_ids 收 batch-major (b*seq+t) 全量；两样本皆空 = 关闭
     std::vector<std::size_t> ids(doc0);
     ids.insert(ids.end(), doc1.begin(), doc1.end());
     model.set_doc_ids(ids);
-    auto y = model.forward(*x);
-    if (!y)
-    {
-        std::cerr << "  forward 失败: " << y.error().message << "\n";
-        std::abort();
-    }
+    const Tensor y = EX_UNWRAP(model.forward(x), "run_forward: model.forward");
 
-    auto m = eng.to_matrix(*y);
-    if (!m)
-    {
-        std::cerr << "  to_matrix 失败\n";
-        std::abort();
-    }
-    return *m;
+    return EX_UNWRAP(eng.to_matrix(y), "run_forward: to_matrix");
 }
 
 // 比较两矩阵的指定列区间，返回最大绝对差

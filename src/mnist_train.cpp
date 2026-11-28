@@ -519,8 +519,10 @@ TrainConfig parse_args(int argc, char* argv[])
 }
 
 // ==================== 构建模型规格 ====================
-// 从 CLI 配置构建 CNN 配置（未指定的项用 LeNet-5 默认补齐）
-nn::CnnConfig build_cnn_config(const TrainConfig& cfg)
+// 从 CLI 配置构建 CNN 配置（未指定的项用 LeNet-5 默认补齐）。
+// 校验失败经 Result 上抛、由 main 转退出码——构建函数不终止进程，
+// 校验才可被单测覆盖（argv 解析层的 std::exit 属另一形态，见 parse_args）。
+exstl::Result<nn::CnnConfig> build_cnn_config(const TrainConfig& cfg)
 {
     nn::CnnConfig c;
     c.in_channels = cfg.cnn_in_channels;
@@ -538,8 +540,7 @@ nn::CnnConfig build_cnn_config(const TrainConfig& cfg)
     else if (kernels.empty()) { kernels.assign(channels.size(), 5); }
     else if (channels.size() != kernels.size())
     {
-        std::cerr << "--cnn-channels 与 --cnn-kernels 长度必须一致\n";
-        std::exit(1);
+        EX_FAIL("--cnn-channels 与 --cnn-kernels 长度必须一致\n");
     }
     for (std::size_t i = 0; i < channels.size(); ++i)
         c.convs.push_back({channels[i], kernels[i]});
@@ -548,7 +549,7 @@ nn::CnnConfig build_cnn_config(const TrainConfig& cfg)
     return c;
 }
 
-nn::ModelSpec build_spec(const TrainConfig& cfg)
+exstl::Result<nn::ModelSpec> build_spec(const TrainConfig& cfg)
 {
     if (cfg.arch == ArchType::Transformer)
     {
@@ -556,9 +557,8 @@ nn::ModelSpec build_spec(const TrainConfig& cfg)
         const nn::NormPlace place = cfg.norm_place.value_or(nn::NormPlace::Final);
         if (place != nn::NormPlace::None && place != nn::NormPlace::Final)
         {
-            std::cerr << "--norm-place 的 conv/head/both 仅适用于 --arch cnn；"
-                      << "Transformer 只接受 none/final\n";
-            std::exit(1);
+            EX_FAIL("--norm-place 的 conv/head/both 仅适用于 --arch cnn；"
+                    "Transformer 只接受 none/final\n");
         }
         return nn::make_mnist_transformer_spec(
             cfg.patch_size, cfg.d_model, cfg.num_heads, cfg.d_ff, cfg.num_layers,
@@ -570,11 +570,11 @@ nn::ModelSpec build_spec(const TrainConfig& cfg)
         const nn::NormPlace place = cfg.norm_place.value_or(nn::NormPlace::Conv);
         if (place == nn::NormPlace::Final)
         {
-            std::cerr << "--norm-place final 仅适用于 --arch transformer；"
-                      << "CNN 接受 none/conv/head/both\n";
-            std::exit(1);
+            EX_FAIL("--norm-place final 仅适用于 --arch transformer；"
+                    "CNN 接受 none/conv/head/both\n");
         }
-        nn::CnnConfig c = build_cnn_config(cfg);
+        EX_TRY(cnn_cfg, build_cnn_config(cfg));
+        nn::CnnConfig c = std::move(*cnn_cfg);
         c.norm_type = cfg.norm_type.value_or(nn::NormType::BatchNorm);
         c.norm_place = place;
         std::vector<nn::CnnConvSpec> convs = c.convs;
@@ -583,9 +583,8 @@ nn::ModelSpec build_spec(const TrainConfig& cfg)
     }
     if (cfg.norm_place && *cfg.norm_place != nn::NormPlace::None)
     {
-        std::cerr << "MLP 的归一化挂载位置由结构固定（Linear→Norm→激活），"
-                  << "请去掉 --norm-place（或改为 none/auto）\n";
-        std::exit(1);
+        EX_FAIL("MLP 的归一化挂载位置由结构固定（Linear→Norm→激活），"
+                "请去掉 --norm-place（或改为 none/auto）\n");
     }
     // MLP（结构内置 Linear→Norm→激活；auto = layernorm）
     nn::ModelSpec spec;
@@ -599,89 +598,82 @@ nn::ModelSpec build_spec(const TrainConfig& cfg)
     return spec;
 }
 
-// ==================== 主函数 ====================
-int main(int argc, char* argv[])
+// ==================== resume 规格恢复 ====================
+// --resume 时从文件读取规格覆盖 CLI 参数。返回 0 = 继续，非 0 = 退出码
+//（诊断已打印到 stderr）。文件可解析但读取失败 = 仅告警、沿用 CLI 参数。
+static int apply_resume_spec(TrainConfig& cfg, nn::ModelSpec& spec)
 {
-    TrainConfig cfg = parse_args(argc, argv);
+    if (!cfg.load_existing) return 0;
 
-    // ── 危险精度组合启动期告警（仅警告，不拒绝；docs/internal/24 §2.3 F1）────
-    // optimizer=f16（含四字段全 f16）只打印一次到 stderr：不改变退出码、不阻断
-    // 训练、不静默降级；`--f16` 与合法组合返回空串（静默）。
-    if (const std::string warn = nn::cli::dangerous_precision_warning(cfg.precision); !warn.empty())
-        std::cerr << warn;
-
-    // ── 构建规格 ─────────────────────────────────────────────
-    nn::ModelSpec spec = build_spec(cfg);
-
-    // ── 如果 --resume，从文件读取规格覆盖 CLI 参数 ──────────
-    if (cfg.load_existing)
+    // 角色校验（v7，docs/internal/23 §2.1）：推理模型文件不含训练参数 →
+    // 明确拒绝；v5/v6 老 .bin 无 role 字段 → 按训练文件处理（零破坏）。
     {
-        // 角色校验（v7，docs/internal/23 §2.1）：推理模型文件不含训练参数 →
-        // 明确拒绝；v5/v6 老 .bin 无 role 字段 → 按训练文件处理（零破坏）。
+        uint32_t resume_version = 0;
+        auto role_r = nn::peek_model_role(cfg.resume_path, &resume_version);
+        if (role_r && resume_version >= 7 && *role_r != nn::ModelRole::Checkpoint)
         {
-            uint32_t resume_version = 0;
-            auto role_r = nn::peek_model_role(cfg.resume_path, &resume_version);
-            if (role_r && resume_version >= 7 && *role_r != nn::ModelRole::Checkpoint)
-            {
-                std::cerr << "错误: --resume 需要训练断点文件（.nnckpt，Checkpoint 角色），但 "
-                          << cfg.resume_path << " 是 " << nn::model_role_name(*role_r)
-                          << "；它不含训练参数。\n";
-                return 1;
-            }
+            std::cerr << "错误: --resume 需要训练断点文件（.nnckpt，Checkpoint 角色），但 "
+                      << cfg.resume_path << " 是 " << nn::model_role_name(*role_r)
+                      << "；它不含训练参数。\n";
+            return 1;
         }
-        auto spec_result = nn::peek_model_spec(cfg.resume_path);
-        if (spec_result)
+    }
+    auto spec_result = nn::peek_model_spec(cfg.resume_path);
+    if (spec_result)
+    {
+        if (spec_result->is_mlp())
         {
-            if (spec_result->is_mlp())
-            {
-                std::cout << "从模型文件读取 MLP 规格\n";
-                spec = std::move(*spec_result);
-                cfg.arch = ArchType::MLP;
-                cfg.norm_type = spec.as<nn::MlpSpec>()->norm_type;
-            }
-            else if (spec_result->is_transformer())
-            {
-                std::cout << "从模型文件读取 Transformer 规格\n";
-                spec = std::move(*spec_result);
-                cfg.arch = ArchType::Transformer;
-                const auto* t = spec.as<nn::TransformerSpec>();
-                cfg.norm_type = t->norm_type;
-                cfg.norm_place = t->norm_place;
-                cfg.patch_size = t->patch_size != 0 ? t->patch_size : nn::MNIST_PATCH_SIZE;
-                cfg.d_model = t->d_model;
-                cfg.num_heads = t->num_heads;
-                cfg.d_ff = t->d_ff;
-                cfg.num_layers = t->num_layers;
-            }
-            else if (spec_result->is_cnn())
-            {
-                std::cout << "从模型文件读取 CNN 规格\n";
-                spec = std::move(*spec_result);
-                cfg.arch = ArchType::CNN;
-                const auto* c = spec.as<nn::CnnSpec>();
-                cfg.norm_type = c->norm_type;
-                cfg.norm_place = c->norm_place;
-                cfg.cnn_in_channels = c->cnn_in_channels;
-                cfg.cnn_in_size = c->cnn_in_size;
-                cfg.cnn_pool = c->cnn_pool;
-                cfg.cnn_channels = c->cnn_channels;
-                cfg.cnn_kernels = c->cnn_kernels;
-                cfg.cnn_fc_dims = c->layer_dims;
-            }
-            else
-            {
-                std::cerr << "模型文件类型不支持 (type=" << spec_result->type_name() << ")\n";
-                return 1;
-            }
+            std::cout << "从模型文件读取 MLP 规格\n";
+            spec = std::move(*spec_result);
+            cfg.arch = ArchType::MLP;
+            cfg.norm_type = spec.as<nn::MlpSpec>()->norm_type;
+        }
+        else if (spec_result->is_transformer())
+        {
+            std::cout << "从模型文件读取 Transformer 规格\n";
+            spec = std::move(*spec_result);
+            cfg.arch = ArchType::Transformer;
+            const auto* t = spec.as<nn::TransformerSpec>();
+            cfg.norm_type = t->norm_type;
+            cfg.norm_place = t->norm_place;
+            cfg.patch_size = t->patch_size != 0 ? t->patch_size : nn::MNIST_PATCH_SIZE;
+            cfg.d_model = t->d_model;
+            cfg.num_heads = t->num_heads;
+            cfg.d_ff = t->d_ff;
+            cfg.num_layers = t->num_layers;
+        }
+        else if (spec_result->is_cnn())
+        {
+            std::cout << "从模型文件读取 CNN 规格\n";
+            spec = std::move(*spec_result);
+            cfg.arch = ArchType::CNN;
+            const auto* c = spec.as<nn::CnnSpec>();
+            cfg.norm_type = c->norm_type;
+            cfg.norm_place = c->norm_place;
+            cfg.cnn_in_channels = c->cnn_in_channels;
+            cfg.cnn_in_size = c->cnn_in_size;
+            cfg.cnn_pool = c->cnn_pool;
+            cfg.cnn_channels = c->cnn_channels;
+            cfg.cnn_kernels = c->cnn_kernels;
+            cfg.cnn_fc_dims = c->layer_dims;
         }
         else
         {
-            std::cerr << "读取模型规格失败: " << spec_result.error().message
-                      << "，使用命令行参数。\n";
+            std::cerr << "模型文件类型不支持 (type=" << spec_result->type_name() << ")\n";
+            return 1;
         }
     }
+    else
+    {
+        std::cerr << "读取模型规格失败: " << spec_result.error().message
+                  << "，使用命令行参数。\n";
+    }
+    return 0;
+}
 
-    // ── 打印配置 ─────────────────────────────────────────────
+// ==================== 配置打印 ====================
+static void print_train_config(const TrainConfig& cfg, const nn::ModelSpec& spec)
+{
     std::cout << "========================================\n";
     std::cout << "  MNIST 手写数字训练\n";
     std::cout << "========================================\n";
@@ -693,7 +685,9 @@ int main(int argc, char* argv[])
 
     if (cfg.arch == ArchType::CNN)
     {
-        nn::CnnConfig c = build_cnn_config(cfg);
+        // 此处的长度一致性已由 build_spec 在启动早期校验过（失败即退出），
+        // EX_UNWRAP 只兜底不可能态。
+        nn::CnnConfig c = EX_UNWRAP(build_cnn_config(cfg));
         std::cout << "  卷积: ";
         for (std::size_t i = 0; i < c.convs.size(); ++i)
         {
@@ -760,19 +754,13 @@ int main(int argc, char* argv[])
     std::cout << "  模型: " << (cfg.load_existing ? cfg.resume_path : "(从头训练)") << " -> "
               << cfg.save_path << "\n";
     std::cout << "========================================\n\n";
+}
 
-    // ── 创建计算引擎 ─────────────────────────────────────────
-    // 引擎必须先于 model 构造并晚于 model 析构（model 持有 engine 的非拥有指针）
-    nn::cli::EngineConfig eng_cfg;
-    eng_cfg.use_gpu = cfg.gpu_enabled;
-    eng_cfg.gpu_device = cfg.gpu_device;
-    auto engine_res = nn::cli::create_engine(eng_cfg, std::cout);
-    EX_EXIT(engine_res, 1, "引擎创建失败: ");
-    auto raw_engine = std::move(*engine_res);
-
-    // ── 多精度：边界 cast 已下沉基类（NVI，原 PrecisionEngine；同 text_train）──
-    // 三值（param=t1_58）与"f16 存储"是两件事：前者 latent 恒 f32、只有量化缓冲
-    // 是 f16，后者才是"所有算子输出按 P 舍入"的边界 cast 路径 → 提示分开打。
+// ── 多精度提示：边界 cast 已下沉基类（NVI，原 PrecisionEngine；同 text_train）──
+// 三值（param=t1_58）与"f16 存储"是两件事：前者 latent 恒 f32、只有量化缓冲
+// 是 f16，后者才是"所有算子输出按 P 舍入"的边界 cast 路径 → 提示分开打。
+static void print_precision_notes(const TrainConfig& cfg, const nn::ModelSpec& spec)
+{
     if (cfg.precision.param == nn::Precision::T1_58 && !spec.is_cnn())
     {
         std::cout << "[精度] 三值权重已启用（T1_58 / BitLinear：量化 forward + STE backward，"
@@ -786,9 +774,21 @@ int main(int argc, char* argv[])
                      "  [注意] 边界 cast 的 transient 放大：峰值可能高于 f32，"
                      "见 docs/development/05-mixed-precision.md §12.5\n";
     }
-    nn::ComputeEngine* engine = raw_engine.get();
+}
 
-    // ── 加载数据 ─────────────────────────────────────────────
+// ==================== 数据集装载 ====================
+struct MnistData
+{
+    nn::Matrix train_x;
+    nn::Matrix train_y;
+    nn::Matrix test_x;
+    nn::Matrix test_y;
+};
+
+// 装载失败属用户可见错误（文件缺失/格式坏）→ EX_EXIT 保退出码退出；
+// 与 parse_args 同属 CLI 边界，不走上抛。
+static MnistData load_training_data(const TrainConfig& cfg)
+{
     std::cout << "加载数据: " << cfg.dataset_path << " ..." << std::endl;
     const std::size_t train_max =
         (cfg.max_train_samples > 0) ? static_cast<std::size_t>(cfg.max_train_samples) : 0;
@@ -801,7 +801,18 @@ int main(int argc, char* argv[])
     auto [test_x, test_y] = std::move(*csv_test_result);
     std::cout << "训练集: " << train_x.cols() << " 样本, 测试集: " << test_x.cols() << " 样本\n"
               << std::endl;
+    return MnistData{std::move(train_x), std::move(train_y), std::move(test_x),
+                     std::move(test_y)};
+}
 
+// ==================== 模型构建 + 会话创建 ====================
+// 顺序 = build → resume → create：Session 同时拥有 Model + Optimizer
+//（成员声明顺序保证 optimizer 先析构），结构性消除"优化器必须早于参数所有者
+// 销毁"的调用约定；resume 需要 model 存在，故必须在 create 之前载入。
+static nn::TrainingSession build_training_session(nn::ComputeEngine& engine,
+                                                  const TrainConfig& cfg,
+                                                  const nn::ModelSpec& spec)
+{
     // ── 构建模型（绑定引擎） ─────────────────────────────────
     // 显式告知而不是静默失效：CNN 构建器目前**不接收**精度 profile
     //（roadmap P2「RAPT/CNN f16」），所以 CNN + 非 f32 选项实际不生效。
@@ -810,7 +821,7 @@ int main(int argc, char* argv[])
         std::cout << "[精度] 注意：CNN 架构当前不支持精度配置（含三值 T1_58），"
                      "本选项**未生效**（run at f32）\n";
     }
-    auto model_result = nn::build_mnist_model_from_spec(*engine, spec, cfg.precision);
+    auto model_result = nn::build_mnist_model_from_spec(engine, spec, cfg.precision);
     EX_EXIT(model_result, 1, "构建模型失败: ");
     auto model = std::move(*model_result);
     model.set_training(true);  // 训练模式：BatchNorm 使用 batch 统计量并更新 running 统计
@@ -836,9 +847,10 @@ int main(int argc, char* argv[])
     {
         // 训练侧载入 = 可训练意图（P1-7）：三值 Model 角色的打包载荷按文件 τ
         // 反量化成 f32 latent，否则 `backward()` 会落在只读部署态上报错。
-        // ⚠ 本路径的 role 门禁（下面）仍只收 Checkpoint 角色 —— `.nnckpt` 的三值层
-        // 写 TernaryLatent，两种意图同结果，故这里传 Trainable 是**与语义一致的前置**
-        // （mnist 侧的 role 语义接线是 P1-2 的遗留项，见 docs/history/history.md）。
+        // ⚠ 本路径的 role 门禁（apply_resume_spec）仍只收 Checkpoint 角色 ——
+        // `.nnckpt` 的三值层写 TernaryLatent，两种意图同结果，故这里传
+        // Trainable 是**与语义一致的前置**（mnist 侧的 role 语义接线是 P1-2 的
+        // 遗留项，见 docs/history/history.md）。
         auto load_result = nn::load_model(cfg.resume_path, model, nullptr, nullptr,
                                           nn::WeightLoadIntent::Trainable);
         if (load_result) { std::cout << "已加载模型: " << cfg.resume_path << "\n" << std::endl; }
@@ -849,10 +861,6 @@ int main(int argc, char* argv[])
         }
     }
 
-    // ── 训练生命周期容器（P2b，docs/internal/29）─────────────────
-    // Session 同时拥有 Model + Optimizer（成员声明顺序保证 optimizer 先析构），
-    // 结构性消除"优化器必须早于参数所有者销毁"的调用约定。model 在此前已完成
-    // resume 载入（--resume 需要 model 存在），故顺序 = build → resume → create。
     // activation_offload / checkpoint_every 保持默认（迁移前本入口从未对 model
     // 调用 set_activation_offload / set_checkpoint_every）。
     nn::TrainingConfig train_cfg;
@@ -863,9 +871,39 @@ int main(int argc, char* argv[])
     // beta1/beta2 保留 TrainingConfig 默认 0.9/0.999（= 迁移前 create_optimizer 默认值，
     // 本 CLI 无对应参数）；clip_grad_norm 保留 0（迁移前不做梯度裁剪）。
     auto session_result = nn::TrainingSession::create(std::move(model), std::move(train_cfg));
-    EX_EXIT(session_result, 1, "错误：未知优化器名称");
-    nn::TrainingSession session = std::move(*session_result);
+    EX_EXIT(session_result, 1, "创建训练会话失败: ");
+    return std::move(*session_result);
+}
 
+// ==================== 评估与训练循环 ====================
+struct EpochAccuracy
+{
+    Scalar train_acc;
+    Scalar test_acc;
+};
+
+// 单轮评估：MLP 全量，Transformer 截取前 eval_samples 个样本评估。
+// 失败不在此打印——错误带上抛、由训练循环统一转退出码（语境一致）。
+static exstl::Result<EpochAccuracy> evaluate_epoch(nn::Model& model, nn::ComputeEngine& engine,
+                                                   const TrainConfig& cfg, const MnistData& data)
+{
+    // 评估分块大小取训练 batch：CNN 的 im2col 展开是 k²·C_in 倍，
+    // 不分块时全量 60000 样本单次 forward 需 ~6.4 GB 显存 → OOM。
+    const std::size_t eval_n = (cfg.arch == ArchType::Transformer) ? cfg.eval_samples : 0;
+    auto train_acc_r = nn::cli::evaluate_mnist(model, engine, data.train_x, data.train_y, eval_n,
+                                               cfg.batch_size);
+    auto test_acc_r = nn::cli::evaluate_mnist(model, engine, data.test_x, data.test_y, eval_n,
+                                              cfg.batch_size);
+    EX_TRY_CHECK(train_acc_r);
+    EX_TRY_CHECK(test_acc_r);
+    return EpochAccuracy{*train_acc_r, *test_acc_r};
+}
+
+// 训练主循环：lr 调度 / 损失 / batch 缓冲 / JIT 预热 / epoch×batch /
+// 逐轮评估与进度打印。返回 0 = 正常跑完，非 0 = 退出码。
+static int run_training_loop(nn::TrainingSession& session, nn::ComputeEngine& engine,
+                             const TrainConfig& cfg, const MnistData& data)
+{
     Scalar optimizer_current_lr = cfg.lr;
 
     // ── 学习率调度配置（委托给 nn::cli::compute_epoch_lr） ──
@@ -879,30 +917,28 @@ int main(int argc, char* argv[])
 
     nn::CrossEntropyLoss ce_loss;
     ce_loss.set_precision_profile(cfg.precision);   // loss 链 = profile.stable（§9.1）
-    const std::size_t num_batches = train_x.cols() / cfg.batch_size;
+    const std::size_t num_batches = data.train_x.cols() / cfg.batch_size;
     if (num_batches == 0)
     {
-        std::cerr << "训练样本数 (" << train_x.cols() << ") 小于 batch_size (" << cfg.batch_size
-                  << ")，请减小 --batch-size 或增大 --max-samples\n";
+        std::cerr << "训练样本数 (" << data.train_x.cols() << ") 小于 batch_size ("
+                  << cfg.batch_size << ")，请减小 --batch-size 或增大 --max-samples\n";
         return 1;
     }
 
     // ── 预分配 batch 缓冲区 ──────────────────────────────────
-    nn::Matrix x_batch(train_x.rows(), cfg.batch_size);
-    nn::Matrix y_batch(train_y.rows(), cfg.batch_size);
+    nn::Matrix x_batch(data.train_x.rows(), cfg.batch_size);
+    nn::Matrix y_batch(data.train_y.rows(), cfg.batch_size);
 
-    std::vector<std::size_t> sample_indices(train_x.cols());
+    std::vector<std::size_t> sample_indices(data.train_x.cols());
     for (std::size_t i = 0; i < sample_indices.size(); ++i)
         sample_indices[i] = i;
     std::mt19937_64 shuffle_rng{std::random_device{}()};
 
-    auto t_start = std::chrono::steady_clock::now();
-
     // ── JIT 预热（P3/D5）：GPU 上跑一遍代表性 forward（(784, batch) 全零）──
     {
-        nn::Tensor warm_x = engine->create_tensor(train_x.rows(), cfg.batch_size,
+        nn::Tensor warm_x = engine.create_tensor(data.train_x.rows(), cfg.batch_size,
                                                   nn::Precision::F32, nn::InitSpec::zero());
-        EX_EXIT(nn::cli::jit_warmup(session.model(), *engine, warm_x, cfg.jit_warmup), 1,
+        EX_EXIT(nn::cli::jit_warmup(session.model(), engine, warm_x, cfg.jit_warmup), 1,
                 "预热失败: ");
     }
 
@@ -927,11 +963,11 @@ int main(int argc, char* argv[])
             const std::size_t start = batch * cfg.batch_size;
 
             // ── 提取 batch（按 shuffle 顺序逐列拷贝） ──
-            const std::size_t R_x = train_x.rows();
-            const std::size_t R_y = train_y.rows();
-            const std::size_t C_train = train_x.cols();
-            const auto x_src = train_x.span().data();
-            const auto y_src = train_y.span().data();
+            const std::size_t R_x = data.train_x.rows();
+            const std::size_t R_y = data.train_y.rows();
+            const std::size_t C_train = data.train_x.cols();
+            const auto x_src = data.train_x.span().data();
+            const auto y_src = data.train_y.span().data();
             auto x_dst = x_batch.span().data();
             auto y_dst = y_batch.span().data();
             for (std::size_t b = 0; b < cfg.batch_size; ++b)
@@ -944,13 +980,13 @@ int main(int argc, char* argv[])
             }
 
             // ── Matrix → Tensor（上传到引擎设备） ──
-            auto x_tensor_r = engine->from_matrix(x_batch);
+            auto x_tensor_r = engine.from_matrix(x_batch);
             EX_EXIT(x_tensor_r, 1, "\nfrom_matrix(x_batch) failed: ");
-            auto y_tensor_r = engine->from_matrix(y_batch);
+            auto y_tensor_r = engine.from_matrix(y_batch);
             EX_EXIT(y_tensor_r, 1, "\nfrom_matrix(y_batch) failed: ");
 
             // ── 批量录制：forward + loss + backward 录制到单一 command buffer ──
-            auto bb = engine->begin_batch();
+            auto bb = engine.begin_batch();
             EX_EXIT(bb, 1, "\nbegin_batch failed: ");
 
             // ── 前向 ──
@@ -958,7 +994,7 @@ int main(int argc, char* argv[])
             EX_EXIT(out_r, 1, "\nForward pass failed: ");
 
             // ── 计算损失 ──
-            auto loss_result = ce_loss.forward(*engine, *out_r, *y_tensor_r);
+            auto loss_result = ce_loss.forward(engine, *out_r, *y_tensor_r);
             EX_EXIT(loss_result, 1, "\nLoss computation failed: ");
             Scalar loss = *loss_result;
             total_loss += loss;
@@ -971,19 +1007,19 @@ int main(int argc, char* argv[])
             EX_EXIT(bwd_r, 1, "\nModel backward failed: ");
 
             // ── 提交并等待所有录制的命令 ──
-            auto eb = engine->end_batch();
+            auto eb = engine.end_batch();
             EX_EXIT(eb, 1, "\nend_batch failed: ");
 
             // ── 优化器 step + 梯度清零（整段包进单次 begin/end_batch，
             //    与 text_train 一致；否则 GPU 下逐原语同步提交，铁律 6）──
-            auto obb = engine->begin_batch();
+            auto obb = engine.begin_batch();
             EX_EXIT(obb, 1, "\nbegin_batch (optimizer) failed: ");
 
             auto step_result = session.step();
             if (!step_result)
             {
                 std::cerr << "\n优化器 step 失败: " << step_result.error().message << '\n';
-                (void)engine->end_batch();
+                (void)engine.end_batch();
                 return 1;
             }
 
@@ -991,11 +1027,11 @@ int main(int argc, char* argv[])
             if (!zero_result)
             {
                 std::cerr << "\n优化器 zero_grad 失败: " << zero_result.error().message << '\n';
-                (void)engine->end_batch();
+                (void)engine.end_batch();
                 return 1;
             }
 
-            auto oeb = engine->end_batch();
+            auto oeb = engine.end_batch();
             EX_EXIT(oeb, 1, "\nend_batch (optimizer) failed: ");
 
             // ── 进度显示 ──
@@ -1016,22 +1052,14 @@ int main(int argc, char* argv[])
         Scalar ep_sec = std::chrono::duration<Scalar>(ep_end - ep_start).count();
 
         Scalar avg_loss = total_loss / num_batches;
-        // MLP 全量评估，Transformer 截取前 eval_samples 个样本评估
-        // 评估分块大小取训练 batch：CNN 的 im2col 展开是 k²·C_in 倍，
-        // 不分块时全量 60000 样本单次 forward 需 ~6.4 GB 显存 → OOM。
-        const std::size_t eval_n = (cfg.arch == ArchType::Transformer) ? cfg.eval_samples : 0;
-        auto train_acc_r = nn::cli::evaluate_mnist(session.model(), *engine, train_x, train_y,
-                                                   eval_n, cfg.batch_size);
-        auto test_acc_r = nn::cli::evaluate_mnist(session.model(), *engine, test_x, test_y, eval_n,
-                                                  cfg.batch_size);
-        if (!train_acc_r || !test_acc_r)
+        auto eval_r = evaluate_epoch(session.model(), engine, cfg, data);
+        if (!eval_r)
         {
-            const auto& err = !train_acc_r ? train_acc_r.error() : test_acc_r.error();
-            std::cerr << "\n  评估失败: " << err.message << std::endl;
+            std::cerr << "\n  评估失败: " << eval_r.error().message << std::endl;
             return 1;
         }
-        Scalar train_acc = *train_acc_r;
-        Scalar test_acc = *test_acc_r;
+        const Scalar train_acc = eval_r->train_acc;
+        const Scalar test_acc = eval_r->test_acc;
 
         std::cout << "\r  Epoch " << epoch + 1 << "/" << cfg.epochs << "  lr=" << std::scientific
                   << std::setprecision(4) << optimizer_current_lr << "  loss=" << std::fixed
@@ -1040,17 +1068,67 @@ int main(int argc, char* argv[])
                   << "  test_acc=" << test_acc * 100.0 << "%"
                   << "  time=" << std::setprecision(1) << ep_sec << "s" << std::endl;
     }
+    return 0;
+}
 
-    auto t_end = std::chrono::steady_clock::now();
-    Scalar total_sec = std::chrono::duration<Scalar>(t_end - t_start).count();
-
-    // ── 保存模型 ─────────────────────────────────────────────
+// ==================== 保存 ====================
+static void save_trained_model(nn::TrainingSession& session, const nn::ModelSpec& spec,
+                               const TrainConfig& cfg)
+{
     // 推理模型（Model 角色）：三值层写打包形态 + τ（不含训练参数）
     auto save_result =
         nn::save_model(cfg.save_path, session.model(), spec, {}, nn::ModelRole::Model);
     EX_EXIT(save_result, 1, "保存模型失败: ");
+}
+
+// ==================== 主函数 ====================
+// 接线：解析 → 规格/resume → 打印 → 引擎 → 数据 → 会话 → 训练 → 保存。
+// 各阶段为上方具名函数；进程出口只在本函数与 EX_EXIT/EX_UNWRAP 展开点。
+int main(int argc, char* argv[])
+{
+    TrainConfig cfg = parse_args(argc, argv);
+
+    // ── 危险精度组合启动期告警（仅警告，不拒绝；docs/internal/24 §2.3 F1）────
+    // optimizer=f16（含四字段全 f16）只打印一次到 stderr：不改变退出码、不阻断
+    // 训练、不静默降级；`--f16` 与合法组合返回空串（静默）。
+    if (const std::string warn = nn::cli::dangerous_precision_warning(cfg.precision); !warn.empty())
+        std::cerr << warn;
+
+    // ── 构建规格 ─────────────────────────────────────────────
+    auto spec_result = build_spec(cfg);
+    if (!spec_result)
+    {
+        std::cerr << spec_result.error().message;
+        return 1;
+    }
+    nn::ModelSpec spec = std::move(*spec_result);
+
+    // ── 如果 --resume，从文件读取规格覆盖 CLI 参数 ──────────
+    if (const int rc = apply_resume_spec(cfg, spec); rc != 0) return rc;
+
+    print_train_config(cfg, spec);
+
+    // ── 创建计算引擎 ─────────────────────────────────────────
+    // 引擎必须先于 model 构造并晚于 model 析构（model 持有 engine 的非拥有指针）
+    nn::cli::EngineConfig eng_cfg;
+    eng_cfg.use_gpu = cfg.gpu_enabled;
+    eng_cfg.gpu_device = cfg.gpu_device;
+    auto engine_res = nn::cli::create_engine(eng_cfg, std::cout);
+    EX_EXIT(engine_res, 1, "引擎创建失败: ");
+    auto raw_engine = std::move(*engine_res);
+
+    print_precision_notes(cfg, spec);
+
+    MnistData data = load_training_data(cfg);
+    nn::TrainingSession session = build_training_session(*raw_engine, cfg, spec);
+
+    const auto t_start = std::chrono::steady_clock::now();
+    if (const int rc = run_training_loop(session, *raw_engine, cfg, data); rc != 0) return rc;
+    const auto t_end = std::chrono::steady_clock::now();
+    const Scalar total_sec = std::chrono::duration<Scalar>(t_end - t_start).count();
+
+    save_trained_model(session, spec, cfg);
     std::cout << "\n训练完成! 总耗时: " << std::fixed << std::setprecision(1) << total_sec << "s"
               << std::endl;
-
     return 0;
 }

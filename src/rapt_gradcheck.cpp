@@ -143,6 +143,58 @@ bool reseed_params(ComputeEngine& engine, std::vector<TensorRef>& params, unsign
     return true;
 }
 
+// ── 单个 gradcheck 用例：固定权重 → 随机输入/上游梯度 → 解析梯度 → 逐参数差分 ──
+// 三段用例只差 causal/batch/种子/文档边界，流程与断言口径完全一致。
+struct GradcheckCase
+{
+    const char* title;
+    bool causal;
+    std::size_t batch;
+    unsigned param_seed;
+    unsigned input_seed;
+    std::vector<std::size_t> doc_ids;   // 空 = 不做文档边界
+};
+
+bool run_attn_gradcheck(ComputeEngine& engine, const GradcheckCase& cs, Scalar eps, Scalar tol)
+{
+    std::cout << "=== ReLULinearAttention (" << cs.title << ") gradcheck ===\n";
+    const std::size_t d_model = 8, heads = 2, seq = 4;
+    ReLULinearAttention attn(d_model, heads, seq, cs.causal, nn::PosEncodingType::RoPE);
+    EX_EXIT(attn.init(engine), 1, "  init failed: ");
+    auto prm = attn.parameters();
+    EX_EXIT(reseed_params(engine, prm, cs.param_seed), 1, "  参数重设失败");
+    if (!cs.doc_ids.empty()) attn.set_doc_ids(cs.doc_ids);
+
+    std::mt19937_64 rng{cs.input_seed};
+    std::normal_distribution<Scalar> dist(0.0, 1.0);
+    Matrix x_m(d_model, cs.batch * seq);
+    for (auto& v : x_m.span())
+        v = dist(rng);
+    auto x_t = EX_UNWRAP(engine.from_matrix(x_m));
+    Matrix go_m(d_model, cs.batch * seq);
+    for (auto& v : go_m.span())
+        v = dist(rng);
+    auto go_t = EX_UNWRAP(engine.from_matrix(go_m));
+
+    // L = Σ forward(x)·go；forward/to_matrix 失败 = 层已坏，后续每一格差分都建在
+    // 这个结果上（未检查即解引用 = UB），故用 EX_UNWRAP 明确终止并打印错误。
+    const auto eval_loss = [&]() -> Scalar
+    {
+        const Tensor y = EX_UNWRAP(attn.forward(x_t));
+        const Matrix ym = EX_UNWRAP(engine.to_matrix(y));
+        return dot(ym, go_m);
+    };
+
+    auto grads = attn.param_gradients();
+    for (auto& g : grads)
+        EX_EXIT(engine.zero(g), 1, "  zero failed: ");
+    EX_EXIT(attn.forward(x_t), 1, "  fwd failed: ");
+    EX_EXIT(attn.backward(go_t), 1, "  bwd failed: ");
+
+    auto params = attn.parameters();
+    return check_all_params(engine, eval_loss, params, grads, eps, tol);
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -163,184 +215,15 @@ int main(int argc, char* argv[])
     constexpr Scalar eps = 1e-3f;
     bool all_ok = true;
 
-    // ── ReLULinearAttention（causal） ──────────────────────────────────
-    {
-        std::cout << "=== ReLULinearAttention (causal) gradcheck ===\n";
-        const std::size_t d_model = 8, heads = 2, seq = 4, batch = 2;
-        ReLULinearAttention attn(d_model, heads, seq, /*causal=*/true, nn::PosEncodingType::RoPE);
-        if (!attn.init(eng))
-        {
-            std::cerr << "  init failed\n";
-            return 1;
-        }
-        {
-            auto prm = attn.parameters();
-            if (!reseed_params(eng, prm, 101)) return 1;
-        }
-
-        std::mt19937_64 rng{7};
-        std::normal_distribution<Scalar> dist(0.0, 1.0);
-        Matrix x_m(d_model, batch * seq);
-        {
-            auto sp = x_m.span();
-            for (auto& v : sp)
-                v = dist(rng);
-        }
-        auto x_t = eng.from_matrix(x_m);
-        EX_EXIT(x_t, 1);
-        Matrix go_m(d_model, batch * seq);
-        {
-            auto sp = go_m.span();
-            for (auto& v : sp)
-                v = dist(rng);
-        }
-        auto go_t = eng.from_matrix(go_m);
-        EX_EXIT(go_t, 1);
-
-        auto eval_loss = [&]() -> Scalar
-        {
-            auto y = attn.forward(*x_t);
-            auto ym = eng.to_matrix(*y);
-            return dot(*ym, go_m);
-        };
-
-        auto grads = attn.param_gradients();
-        for (auto& g : grads)
-        {
-            if (!eng.zero(g)) return 1;
-        }
-        auto y0 = attn.forward(*x_t);
-        EX_EXIT(y0, 1, "  fwd failed\n");
-        auto gx = attn.backward(*go_t);
-        EX_EXIT(gx, 1, "  bwd failed\n");
-
-        auto params = attn.parameters();
-        all_ok &= check_all_params(eng, eval_loss, params, grads, eps, tol);
-    }
-
-    // ── ReLULinearAttention（bidirectional） ───────────────────────────
-    {
-        std::cout << "=== ReLULinearAttention (bidirectional) gradcheck ===\n";
-        const std::size_t d_model = 8, heads = 2, seq = 4, batch = 1;
-        ReLULinearAttention attn(d_model, heads, seq, /*causal=*/false, nn::PosEncodingType::RoPE);
-        if (!attn.init(eng))
-        {
-            std::cerr << "  init failed\n";
-            return 1;
-        }
-        {
-            auto prm = attn.parameters();
-            if (!reseed_params(eng, prm, 202)) return 1;
-        }
-
-        std::mt19937_64 rng{9};
-        std::normal_distribution<Scalar> dist(0.0, 1.0);
-        Matrix x_m(d_model, batch * seq);
-        {
-            auto sp = x_m.span();
-            for (auto& v : sp)
-                v = dist(rng);
-        }
-        auto x_t = eng.from_matrix(x_m);
-        EX_EXIT(x_t, 1);
-        Matrix go_m(d_model, batch * seq);
-        {
-            auto sp = go_m.span();
-            for (auto& v : sp)
-                v = dist(rng);
-        }
-        auto go_t = eng.from_matrix(go_m);
-        EX_EXIT(go_t, 1);
-
-        auto eval_loss = [&]() -> Scalar
-        {
-            auto y = attn.forward(*x_t);
-            auto ym = eng.to_matrix(*y);
-            return dot(*ym, go_m);
-        };
-
-        auto grads = attn.param_gradients();
-        for (auto& g : grads)
-        {
-            if (!eng.zero(g)) return 1;
-        }
-        auto y0 = attn.forward(*x_t);
-        EX_EXIT(y0, 1, "  fwd failed\n");
-        auto gx = attn.backward(*go_t);
-        EX_EXIT(gx, 1, "  bwd failed\n");
-
-        auto params = attn.parameters();
-        all_ok &= check_all_params(eng, eval_loss, params, grads, eps, tol);
-    }
-
-    // ── ReLULinearAttention（causal + 文档感知） ───────────────────────
-    // 验证文档边界处重置运行态的正反向正确性（跨文档不串扰）。
-    {
-        std::cout << "=== ReLULinearAttention (causal + doc-aware) gradcheck ===\n";
-        const std::size_t d_model = 8, heads = 2, seq = 4, batch = 2;
-        ReLULinearAttention attn(d_model, heads, seq, /*causal=*/true, nn::PosEncodingType::RoPE);
-        if (!attn.init(eng))
-        {
-            std::cerr << "  init failed\n";
-            return 1;
-        }
-        {
-            auto prm = attn.parameters();
-            if (!reseed_params(eng, prm, 404)) return 1;
-        }
-
-        // 文档边界（batch-major）：batch0=[0,0,1,1]，batch1=[2,2,2,3]
-        // → 边界位置：batch0 t0,t2；batch1 t0,t3
-        std::vector<std::size_t> doc_ids(batch * seq);
-        doc_ids[0] = 0;
-        doc_ids[1] = 0;
-        doc_ids[2] = 1;
-        doc_ids[3] = 1;
-        doc_ids[4] = 2;
-        doc_ids[5] = 2;
-        doc_ids[6] = 2;
-        doc_ids[7] = 3;
-        attn.set_doc_ids(doc_ids);
-
-        std::mt19937_64 rng{13};
-        std::normal_distribution<Scalar> dist(0.0, 1.0);
-        Matrix x_m(d_model, batch * seq);
-        {
-            auto sp = x_m.span();
-            for (auto& v : sp)
-                v = dist(rng);
-        }
-        auto x_t = eng.from_matrix(x_m);
-        EX_EXIT(x_t, 1);
-        Matrix go_m(d_model, batch * seq);
-        {
-            auto sp = go_m.span();
-            for (auto& v : sp)
-                v = dist(rng);
-        }
-        auto go_t = eng.from_matrix(go_m);
-        EX_EXIT(go_t, 1);
-
-        auto eval_loss = [&]() -> Scalar
-        {
-            auto y = attn.forward(*x_t);
-            auto ym = eng.to_matrix(*y);
-            return dot(*ym, go_m);
-        };
-
-        auto grads = attn.param_gradients();
-        for (auto& g : grads)
-        {
-            if (!eng.zero(g)) return 1;
-        }
-        auto y0 = attn.forward(*x_t);
-        EX_EXIT(y0, 1, "  fwd failed\n");
-        auto gx = attn.backward(*go_t);
-        EX_EXIT(gx, 1, "  bwd failed\n");
-
-        auto params = attn.parameters();
-        all_ok &= check_all_params(eng, eval_loss, params, grads, eps, tol);
-    }
+    // batch>1 覆盖（铁律 #5）由 causal / doc-aware 两段保证；bidirectional 用 batch=1。
+    all_ok &= run_attn_gradcheck(eng, GradcheckCase{"causal", true, 2, 101, 7, {}}, eps, tol);
+    all_ok &= run_attn_gradcheck(eng, GradcheckCase{"bidirectional", false, 1, 202, 9, {}}, eps,
+                                 tol);
+    // 文档边界（batch-major，列序 i = b*seq + t）：batch0=[0,0,1,1]，batch1=[2,2,2,3]
+    // → 边界位置 batch0 t0,t2；batch1 t0,t3。验证跨文档不串扰的正反向正确性。
+    all_ok &= run_attn_gradcheck(
+        eng, GradcheckCase{"causal + doc-aware", true, 2, 404, 13, {0, 0, 1, 1, 2, 2, 2, 3}}, eps,
+        tol);
 
     std::cout << (all_ok ? "\nALL RAPT GRADCHECKS PASSED\n" : "\nSOME RAPT GRADCHECKS FAILED\n");
     return all_ok ? 0 : 1;

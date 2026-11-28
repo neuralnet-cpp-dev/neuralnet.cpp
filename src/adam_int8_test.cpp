@@ -63,18 +63,8 @@ int g_failures = 0;
     return m;
 }
 
-bool matrices_equal(const nn::Matrix& a, const nn::Matrix& b)
-{
-    if (a.rows() != b.rows() || a.cols() != b.cols()) return false;
-    const auto sa = a.span();
-    const auto sb = b.span();
-    for (std::size_t i = 0; i < sa.size(); ++i)
-    {
-        // NaN 逐位视为相等（两路径同 NaN 也一致）；其余要求严格相等
-        if (sa[i] != sb[i] && !(std::isnan(sa[i]) && std::isnan(sb[i]))) return false;
-    }
-    return true;
-}
+// matrices_bit_identical（NaN 视为相等）→ test_common 的 matrices_bit_identical
+//（位型相等：同 NaN 位型判等，与"逐位一致"断言语义对齐）。
 
 // ── [1] 原语逐位对拍：quantized_adamw_step vs 宿主参考（同运算序）──────────
 bool test_primitive(nn::ComputeEngine& e, std::size_t rows, std::size_t cols, unsigned seed,
@@ -184,8 +174,8 @@ bool test_primitive(nn::ComputeEngine& e, std::size_t rows, std::size_t cols, un
     // m/v 容器是纯整数打包路径（decode→encode 逐位确定）→ 保持逐位锁。
     const bool p_ok = close_to(p_e, p_ref, 1e-6f, "参数", 0);
     CHECK(p_ok, "参数一致（≤1 ULP 舍入容差）");
-    CHECK(matrices_equal(m_e, mp_ref), "一阶矩容器逐位一致");
-    CHECK(matrices_equal(v_e, vp_ref), "二阶矩容器逐位一致");
+    CHECK(matrices_bit_identical(m_e, mp_ref), "一阶矩容器逐位一致");
+    CHECK(matrices_bit_identical(v_e, vp_ref), "二阶矩容器逐位一致");
     return true;
 }
 
@@ -198,12 +188,14 @@ void test_state_bytes(nn::ComputeEngine& eng, const char* tag)
     CHECK(m_r.has_value(), "MLP 构建成功");
     if (!m_r.has_value()) return;
     nn::Model& model = *m_r;
-    auto opt8 = nn::create_optimizer("adamwint8", eng, model.parameters(),
-                                     model.param_gradients(), 0.02f, 0.0f, prof);
-    auto optq = nn::create_optimizer("adamwquant", eng, model.parameters(),
-                                     model.param_gradients(), 0.02f, 0.0f, prof);
-    CHECK(opt8 != nullptr && optq != nullptr, "优化器创建成功");
-    if (!opt8 || !optq) return;
+    auto opt8_r = nn::create_optimizer("adamwint8", eng, model.parameters(),
+                                       model.param_gradients(), 0.02f, 0.0f, prof);
+    auto optq_r = nn::create_optimizer("adamwquant", eng, model.parameters(),
+                                       model.param_gradients(), 0.02f, 0.0f, prof);
+    CHECK(opt8_r.has_value() && optq_r.has_value(), "优化器创建成功");
+    if (!opt8_r || !optq_r) return;
+    std::unique_ptr<nn::Optimizer>& opt8 = *opt8_r;
+    std::unique_ptr<nn::Optimizer>& optq = *optq_r;
     auto* a8 = dynamic_cast<nn::AdamWInt8*>(opt8.get());
     auto* aq = dynamic_cast<nn::AdamWQuant*>(optq.get());
     CHECK(a8 != nullptr && aq != nullptr, "具体类型断言");
@@ -229,7 +221,7 @@ bool train_mlp(nn::ComputeEngine& eng, const char* opt_name, int steps, nn::Scal
     auto os = nn::create_optimizer(opt_name, eng, model.parameters(), model.param_gradients(),
                                    0.02f, 0.0f, prof);
     if (!os) return false;
-    std::unique_ptr<nn::Optimizer> opt = std::move(os);
+    std::unique_ptr<nn::Optimizer> opt = std::move(*os);
 
     const std::size_t in_dim = nn::MNIST_LAYER_DIMS.front();
     const std::size_t B = 8, C = 10;
@@ -378,7 +370,7 @@ void test_state_roundtrip(nn::ComputeEngine& eng, const char* tag)
     CHECK(r5.has_value(), "载入后 step 成功");
     if (!r5.has_value()) return;
     const nn::Matrix p4b = download(eng, p);
-    CHECK(matrices_equal(p4a, p4b), "载入状态后 step 与未中断 step 逐位一致");
+    CHECK(matrices_bit_identical(p4a, p4b), "载入状态后 step 与未中断 step 逐位一致");
 }
 
 }   // namespace

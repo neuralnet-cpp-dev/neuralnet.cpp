@@ -124,6 +124,13 @@ public:
     [[nodiscard]] exstl::Result<FieldHandle> optional_field(std::string_view name) const
     { return schema_.optional_field(name); }
 
+    // ── 取字段（两种语义，别混用）─────────────────────────────────────
+    // require：**句柄/名称必须成立**（schema 认识该字段且句柄指纹/下标有效），
+    //   失败走错误通道。成功时**仍可能返回 nullptr**：该字段是 optional 且本次
+    //   未填充（如某输出端口本步无梯度——`TrainingSession` 的梯度缩放就依赖这个
+    //   语义跳过该端口）。所以 "require 成功" ≠ "拿到非空张量"，解引用前必须判空。
+    // find：静默查询口，"schema 不认识 / 句柄失效 / 字段无值"一律返回 nullptr，
+    //   没有错误通道，供热路径与诊断用。
     [[nodiscard]] exstl::Result<Tensor*> require(const FieldHandle& handle) { return value_(handle); }
 
     [[nodiscard]] exstl::Result<const Tensor*> require(const FieldHandle& handle) const

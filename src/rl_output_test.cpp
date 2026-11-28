@@ -102,22 +102,6 @@ std::vector<nn::Matrix> snapshot(nn::ComputeEngine& engine, std::vector<nn::Tens
     return out;
 }
 
-bool matrices_equal(const std::vector<nn::Matrix>& a, const std::vector<nn::Matrix>& b)
-{
-    if (a.size() != b.size()) return false;
-    for (std::size_t i = 0; i < a.size(); ++i)
-    {
-        if (a[i].rows() != b[i].rows() || a[i].cols() != b[i].cols()) return false;
-        const auto as = a[i].span();
-        const auto bs = b[i].span();
-        for (std::size_t j = 0; j < as.size(); ++j)
-        {
-            if (std::fabs(as[j] - bs[j]) > 1e-5f * (1.0f + std::fabs(as[j]) + std::fabs(bs[j])))
-                return false;
-        }
-    }
-    return true;
-}
 
 struct ObjectiveGrads
 {
@@ -230,7 +214,7 @@ void test_named_and_packed()
 
     auto named_grads = snapshot(engine, named_model.param_gradients());
     auto packed_grads = snapshot(engine, packed_model.param_gradients());
-    CHECK(matrices_equal(named_grads, packed_grads), "named and packed parameter gradients agree");
+    CHECK(matrices_close(named_grads, packed_grads, 1e-5f), "named and packed parameter gradients agree");
     CHECK(named_grads.size() == 6, "all branch/trunk gradients materialized");
     if (named_grads.size() == 6)
     {

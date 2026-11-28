@@ -1,4 +1,4 @@
-﻿// ───────────────────────────────────────────────────────────────────────────
+// ───────────────────────────────────────────────────────────────────────────
 //  ce_fusion_test.cpp — 列式 softmax 融合表达式 + 稀疏交叉熵端到端
 //
 //  验证：
@@ -282,7 +282,13 @@ int run_case(nn::ComputeEngine& eng, const char* tag)
                 }
                 else if (!check_matrix(*dm, ref_add, nm)) ++fail;
                 // 与原地原语逐字节一致
-                (void)eng.add_inplace(prim_t, other);
+                const auto prim_r = eng.add_inplace(prim_t, other);
+                if (!prim_r)
+                {
+                    std::printf("[FAIL] %s add_inplace: %s\n", tag,
+                                prim_r.error().message.c_str());
+                    ++fail;
+                }
                 auto pm = eng.to_matrix(prim_t);
                 const bool same_as_prim = pm && max_abs_diff(*dm, *pm) == Scalar{0};
                 std::printf("[%s] %s compute_into == add_inplace（逐字节）\n",
@@ -311,7 +317,13 @@ int run_case(nn::ComputeEngine& eng, const char* tag)
                     ++fail;
                 }
                 else if (!check_matrix(*dm, ref_scale, nm)) ++fail;
-                (void)eng.scale_inplace(prim_t, s);
+                const auto prim_r = eng.scale_inplace(prim_t, s);
+                if (!prim_r)
+                {
+                    std::printf("[FAIL] %s scale_inplace: %s\n", tag,
+                                prim_r.error().message.c_str());
+                    ++fail;
+                }
                 auto pm = eng.to_matrix(prim_t);
                 const bool same_as_prim = pm && max_abs_diff(*dm, *pm) == Scalar{0};
                 std::printf("[%s] %s compute_into == scale_inplace（逐字节）\n",
@@ -331,7 +343,7 @@ int run_case(nn::ComputeEngine& eng, const char* tag)
     }
 
     // ── IR 组合：loss_sum / grad（RowGather + Row 操作数，与 compute_loss.hpp
-    //    现行链**同构**——结构一致 → 命中同一 AOT 融合 shader）──────────────
+    //    现行链**同构**——结构一致 → 运行期 JIT 命中同一 `.nnk` 缓存条目）──────────
     //   lse      = fold logsumexp(logits)（online 双状态单趟，trans(N) 转置直读）
     //   loss_sum = row_reduce_sum((rg(logits) - cb(lse)) * cb(mask))   （(1,1)）
     //   grad     = (exp(logits-cb(lse)) - select(Row==cb(labels),1,0))

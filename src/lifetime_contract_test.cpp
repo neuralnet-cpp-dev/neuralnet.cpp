@@ -194,9 +194,11 @@ void test_optimizer_before_model_order()
 
     {
         // 契约要求：优化器必须在参数所有者（Model）之前销毁
-        auto opt = nn::create_optimizer("adam", *engine, model.parameters(),
-                                        model.param_gradients(), 1e-3f);
-        CHECK(opt != nullptr, "create_optimizer");
+        auto opt_r = nn::create_optimizer("adam", *engine, model.parameters(),
+                                          model.param_gradients(), 1e-3f);
+        CHECK(opt_r.has_value(), "create_optimizer");
+        if (!opt_r) return;
+        std::unique_ptr<nn::Optimizer>& opt = *opt_r;
         auto zero = model.zero_grad();
         CHECK(zero, "zero_grad");
         auto step = opt->step();

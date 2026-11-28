@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -93,9 +94,13 @@ void print_vec_head(const std::vector<Scalar>& v, std::size_t n = 8)
 
 // ── 单引擎一致性测试 ──
 // 返回 true 表示通过（forward 与 forward_step 输出一致）
+// use_rec_window：把整段 forward 与逐步 forward_step 各自包进一次
+// begin_batch/end_batch（GPU 录制窗）。它与样本 batch 无关——forward_step 的
+// 接口就是"单序列、单 token"，故本函数恒为样本数 1；batch>1 覆盖见
+// test_batch_isolation。
 bool test_consistency(ComputeEngine& engine, const std::string& engine_name, std::size_t seq_len,
                       std::size_t num_layers, PosEncodingType pos_enc,
-                      const std::string& pos_enc_name, bool use_batch = true)
+                      const std::string& pos_enc_name, bool use_rec_window = true)
 {
     // 模型超参（小规模，加速测试）
     const std::size_t vocab_size = 100;
@@ -105,7 +110,8 @@ bool test_consistency(ComputeEngine& engine, const std::string& engine_name, std
 
     std::cout << "\n────────────────────────────────────────────────────────\n"
               << "引擎: " << engine_name << " | 位置编码: " << pos_enc_name << " | seq=" << seq_len
-              << " | layers=" << num_layers << " | batch=" << (use_batch ? "on" : "off") << "\n"
+              << " | layers=" << num_layers << " | 录制窗=" << (use_rec_window ? "on" : "off")
+              << "\n"
               << "────────────────────────────────────────────────────────\n";
 
     // ── 1. 构建模型 ──
@@ -146,7 +152,7 @@ bool test_consistency(ComputeEngine& engine, const std::string& engine_name, std
         return false;
     }
 
-    if (use_batch)
+    if (use_rec_window)
     {
         auto begin_batch_r = engine.begin_batch();
         if (!begin_batch_r)
@@ -161,7 +167,7 @@ bool test_consistency(ComputeEngine& engine, const std::string& engine_name, std
         std::cout << "\n  ❌ forward 失败: " << fwd_r.error().message << "\n";
         return false;
     }
-    if (use_batch)
+    if (use_rec_window)
     {
         auto end_batch_r = engine.end_batch();
         if (!end_batch_r)
@@ -212,7 +218,7 @@ bool test_consistency(ComputeEngine& engine, const std::string& engine_name, std
     for (std::size_t i = 0; i < seq_len; ++i)
     {
         // 增量推理：cur_len = i（cache 中已有 i 个 token，准备写入第 i 个）
-        if (use_batch)
+        if (use_rec_window)
         {
             auto br = engine.begin_batch();
             if (!br)
@@ -230,7 +236,7 @@ bool test_consistency(ComputeEngine& engine, const std::string& engine_name, std
             return false;
         }
 
-        if (use_batch)
+        if (use_rec_window)
         {
             auto er = engine.end_batch();
             if (!er)
@@ -258,8 +264,9 @@ bool test_consistency(ComputeEngine& engine, const std::string& engine_name, std
             worst_pos = i;
         }
 
-        // 容差：ffast-math 下数值误差会放大，但同一引擎内 forward 与
-        // forward_step 的数学等价性应保持在 1e-2 量级以内
+        // 容差：整段 forward 与逐 token forward_step 走的是不同的 kernel 组合
+        // （前者 k_seq=seq 的批量 GEMM，后者 k_seq=cur_len+1 的逐步 GEMM），
+        // 累加序不同 ⇒ 只能按 f32 累加误差量级比对，不能用逐位相等。
         const Scalar tolerance = 5e-2f;
         if (diff > tolerance)
         {
@@ -282,12 +289,142 @@ bool test_consistency(ComputeEngine& engine, const std::string& engine_name, std
     return all_ok;
 }
 
+// ── batch>1 跨样本隔离（铁律 #5）──
+// batch=1 时 batch-major (i = b*seq+t) 与 position-major (i = t*batch+b) 两种
+// 列序完全重合，串扰测不出来；样本数 ≥2 才可判别。判定方式：同一模型对
+// batch=3 与三条单样本序列分别整段前向，batch-major 列序下"样本 b 的输出列"
+// 必须与"该序列单独前向"的输出逐元素同量级一致；对照组（三条序列互不相同）
+// 保证上面的比对不是恒等式。
+bool test_batch_isolation(ComputeEngine& engine, const std::string& engine_name,
+                          std::size_t seq_len, std::size_t num_layers, PosEncodingType pos_enc,
+                          const std::string& pos_enc_name, bool use_rec_window = true)
+{
+    const std::size_t vocab_size = 100;
+    const std::size_t d_model = 32;
+    const std::size_t num_heads = 4;
+    const std::size_t d_ff = 64;
+    const std::size_t n_samples = 3;
+
+    std::cout << "\n────────────────────────────────────────────────────────\n"
+              << "隔离: " << engine_name << " | 位置编码: " << pos_enc_name << " | seq=" << seq_len
+              << " | 样本数=" << n_samples << "\n"
+              << "────────────────────────────────────────────────────────\n";
+
+    GPTModel model(vocab_size, d_model, seq_len, num_heads, d_ff, num_layers, pos_enc);
+    if (auto r = model.init(engine); !r)
+    {
+        std::cerr << "GPTModel init 失败: " << r.error().message << "\n";
+        return false;
+    }
+
+    std::mt19937_64 rng(20260918);
+    std::uniform_int_distribution<std::size_t> tok_dist(0, vocab_size - 1);
+    std::vector<std::vector<std::size_t>> seqs(n_samples, std::vector<std::size_t>(seq_len));
+    for (auto& s : seqs)
+        for (auto& t : s)
+            t = tok_dist(rng);
+
+    // 前向一批序列，按样本切出各自全部位置的 logits（顺序：t 外层、vocab 内层）
+    const auto run_forward = [&](const std::vector<std::vector<std::size_t>>& samples,
+                                 std::vector<std::vector<Scalar>>& out) -> bool
+    {
+        Matrix tm(seq_len, samples.size());
+        for (std::size_t b = 0; b < samples.size(); ++b)
+            for (std::size_t t = 0; t < seq_len; ++t)
+                tm.set_value_unchecked(t, b, static_cast<Scalar>(samples[b][t]));
+        auto tt = engine.from_matrix(tm);
+        if (!tt)
+        {
+            std::cout << "\n  ❌ from_matrix 失败: " << tt.error().message << "\n";
+            return false;
+        }
+        if (use_rec_window)
+        {
+            auto br = engine.begin_batch();
+            if (!br)
+            {
+                std::cout << "\n  ❌ begin_batch 失败: " << br.error().message << "\n";
+                return false;
+            }
+        }
+        auto fr = model.forward(*tt);
+        if (!fr)
+        {
+            std::cout << "\n  ❌ forward 失败: " << fr.error().message << "\n";
+            return false;
+        }
+        if (use_rec_window)
+        {
+            auto er = engine.end_batch();
+            if (!er)
+            {
+                std::cout << "\n  ❌ end_batch 失败: " << er.error().message << "\n";
+                return false;
+            }
+        }
+        auto lm = engine.to_matrix(*fr);
+        if (!lm)
+        {
+            std::cout << "\n  ❌ to_matrix 失败: " << lm.error().message << "\n";
+            return false;
+        }
+        out.assign(samples.size(), {});
+        for (std::size_t b = 0; b < samples.size(); ++b)
+        {
+            out[b].reserve(lm->rows() * seq_len);
+            for (std::size_t t = 0; t < seq_len; ++t)
+                for (std::size_t v = 0; v < lm->rows(); ++v)
+                    out[b].push_back(lm->at_unchecked(v, b * seq_len + t));
+        }
+        return true;
+    };
+
+    std::vector<std::vector<Scalar>> batched;
+    if (!run_forward(seqs, batched)) return false;
+
+    // 容差：样本数与 batch 维不同会切换 GEMM 形态（N 变小走不同 tile/gemv），
+    // f32 累加序随之变化；串扰的误差量级是 O(logit)（几倍到几十倍），两者
+    // 相差三个数量级以上，故 1e-3 既有判别力又不会误报。
+    const Scalar tol = 1e-3f;
+    bool ok = true;
+    Scalar min_cross = std::numeric_limits<Scalar>::max();
+    for (std::size_t b = 0; b < n_samples; ++b)
+    {
+        std::vector<std::vector<Scalar>> single;
+        if (!run_forward({seqs[b]}, single)) return false;
+        const Scalar d = max_abs_diff(batched[b], single[0]);
+        std::cout << "  样本" << b << " 批内 vs 单独前向: " << std::scientific
+                  << std::setprecision(3) << d;
+        if (d > tol)
+        {
+            ok = false;
+            std::cout << "  ❌ 跨样本串扰";
+        }
+        std::cout << "\n";
+    }
+    for (std::size_t i = 0; i < n_samples; ++i)
+        for (std::size_t j = i + 1; j < n_samples; ++j)
+            min_cross = std::min(min_cross, max_abs_diff(batched[i], batched[j]));
+
+    // 对照组：序列不同 ⇒ 输出必须真的不同，否则"批内 vs 单独"的比对毫无判别力
+    std::cout << "  对照（各样本输出两两最小差）: " << std::scientific << std::setprecision(3)
+              << min_cross << "\n";
+    if (min_cross <= tol)
+    {
+        ok = false;
+        std::cout << "  ❌ 不同序列输出几乎相同：隔离用例失去判别力\n";
+    }
+
+    std::cout << "  结果: " << (ok ? "✅ 通过" : "❌ 失败") << "\n";
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
 {
     bool use_gpu = false;
-    bool use_batch = true;
+    bool use_rec_window = true;
     std::size_t seq_len = 16;
     std::size_t num_layers = 2;
 
@@ -295,7 +432,7 @@ int main(int argc, char* argv[])
     {
         std::string arg = argv[i];
         if (arg == "--gpu") use_gpu = true;
-        else if (arg == "--no-batch") use_batch = false;
+        else if (arg == "--no-rec-window") use_rec_window = false;
         else if (arg == "--seq" && i + 1 < argc)
         {
             auto v = exstl::parse_number<std::size_t>(argv[++i]);
@@ -310,7 +447,8 @@ int main(int argc, char* argv[])
         }
         else if (arg == "--help")
         {
-            std::cout << "用法: " << argv[0] << " [--gpu] [--no-batch] [--seq N] [--layers N]\n";
+            std::cout << "用法: " << argv[0]
+                      << " [--gpu] [--no-rec-window] [--seq N] [--layers N]\n";
             return 0;
         }
         else
@@ -327,7 +465,8 @@ int main(int argc, char* argv[])
               << "  序列长度: " << seq_len << "\n"
               << "  层数:     " << num_layers << "\n"
               << "  引擎:     " << (use_gpu ? "GPU (Vulkan)" : "CPU") << "\n"
-              << "  batch:    " << (use_batch ? "on" : "off") << "\n"
+              << "  录制窗:   " << (use_rec_window ? "on" : "off") << "\n"
+              << "  样本 batch>1 隔离用例: 恒开\n"
               << "========================================\n";
 
     // ── 创建引擎 ──
@@ -337,23 +476,27 @@ int main(int argc, char* argv[])
     EX_EXIT(engine_res, 1, "引擎创建失败: ");
     auto engine = std::move(*engine_res);
 
+    struct PosCfg
+    {
+        PosEncodingType type;
+        const char* name;
+    };
+    const PosCfg pos_cfgs[] = {
+        {PosEncodingType::Learned, "Learned"},
+        {PosEncodingType::Sinusoidal, "Sinusoidal"},
+        {PosEncodingType::ALiBi, "ALiBi"},
+        {PosEncodingType::RoPE, "RoPE"},
+    };
+
     bool all_pass = true;
 
-    // 测试 1: Learned 位置编码（GPT 默认）
-    all_pass &= test_consistency(*engine, use_gpu ? "GPU" : "CPU", seq_len, num_layers,
-                                 PosEncodingType::Learned, "Learned", use_batch);
+    for (const auto& pc : pos_cfgs)
+        all_pass &= test_consistency(*engine, use_gpu ? "GPU" : "CPU", seq_len, num_layers, pc.type,
+                                     pc.name, use_rec_window);
 
-    // 测试 2: Sinusoidal 位置编码
-    all_pass &= test_consistency(*engine, use_gpu ? "GPU" : "CPU", seq_len, num_layers,
-                                 PosEncodingType::Sinusoidal, "Sinusoidal", use_batch);
-
-    // 测试 3: ALiBi（无位置嵌入，因果 + 线性偏置）
-    all_pass &= test_consistency(*engine, use_gpu ? "GPU" : "CPU", seq_len, num_layers,
-                                 PosEncodingType::ALiBi, "ALiBi", use_batch);
-
-    // 测试 4: RoPE（旋转位置编码，Q/K 上施加）
-    all_pass &= test_consistency(*engine, use_gpu ? "GPU" : "CPU", seq_len, num_layers,
-                                 PosEncodingType::RoPE, "RoPE", use_batch);
+    for (const auto& pc : pos_cfgs)
+        all_pass &= test_batch_isolation(*engine, use_gpu ? "GPU" : "CPU", seq_len, num_layers,
+                                         pc.type, pc.name, use_rec_window);
 
     std::cout << "\n════════════════════════════════════════\n";
     std::cout << "  总体结果: " << (all_pass ? "✅ 全部通过" : "❌ 存在失败");

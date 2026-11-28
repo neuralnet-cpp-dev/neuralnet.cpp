@@ -23,6 +23,9 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+int g_fail = 0;
+#include "test_common.hpp"
 import nn.cli;
 import nn.core;
 import nn.dataset;
@@ -38,17 +41,6 @@ import nn.tokenizer;
 import nn.train;
 using nn::cli::EngineConfig;
 using nn::cli::create_engine;
-
-int g_fail = 0;
-#define CHECK(cond, msg)                                                                  \
-    do                                                                                    \
-    {                                                                                     \
-        if (!(cond))                                                                      \
-        {                                                                                 \
-            std::cout << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " << msg << "\n"; \
-            ++g_fail;                                                                     \
-        }                                                                                 \
-    } while (0)
 
 #ifdef NN_GPU_ENGINE
 namespace

@@ -203,6 +203,17 @@ void write_file(const std::filesystem::path& p, const std::string& bytes)
     return v;
 }
 
+// ── v8 盘上布局的字节偏移（字段次序对照 model_serialization.hpp 的文件格式注释）──
+//   文件头: [magic 4B][version 4B][precision 1B][role 1B][spec_len u64][spec …]
+//           [state_len u64][state …][optimizer blobs][param entries]…
+//   参数条目: [kind 1B][precision 1B][rows u64][cols u64][aux_len u64][payload_len u64]
+// 白盒用例按偏移跳读，命名后格式一改即在此处失配（而不是静默读到错位的字节）。
+constexpr std::size_t kFixedHeaderBytes = 10;   // magic+version+precision+role
+constexpr std::size_t kLengthPrefixBytes = 8;   // spec_len / state_len / aux / payload 长度前缀
+constexpr std::size_t kParamEntryHeaderBytes = 34;
+constexpr std::size_t kParamEntryAuxLenOff = 18;       // kind+precision+rows+cols 之后
+constexpr std::size_t kParamEntryPayloadLenOff = 26;   // 再跳过辅助数据长度
+
 // ── [1] kvrec 往返（纯编解码，不落盘）──────────────────────────────────
 void test_kvrec_roundtrip()
 {
@@ -338,7 +349,9 @@ void test_checkpoint_roundtrip(const std::filesystem::path& dir)
                   "错误文案点明'没有训练状态段'");
         // 状态段长度字段为 0（字节级：紧随 spec 之后）
         const std::string bytes = read_file(model_path);
-        const std::size_t state_len_off = 10 + 8 + static_cast<std::size_t>(rd_u64(bytes, 10));
+        const std::size_t state_len_off =
+            kFixedHeaderBytes + kLengthPrefixBytes +
+            static_cast<std::size_t>(rd_u64(bytes, kFixedHeaderBytes));
         CHECK(rd_u64(bytes, state_len_off) == 0, "字节级：state_len == 0");
     }
 
@@ -360,16 +373,19 @@ void test_checkpoint_roundtrip(const std::filesystem::path& dir)
     std::cout << "\n── [8] 老格式回落（剥成 v7）──\n";
     {
         const std::string bytes = read_file(ckpt_path);
-        const std::size_t spec_len_off = 10;
+        const std::size_t spec_len_off = kFixedHeaderBytes;
         const std::size_t state_off =
-            spec_len_off + 8 + static_cast<std::size_t>(rd_u64(bytes, spec_len_off));
+            spec_len_off + kLengthPrefixBytes +
+            static_cast<std::size_t>(rd_u64(bytes, spec_len_off));
         const std::size_t kv_len = static_cast<std::size_t>(rd_u64(bytes, state_off));
-        std::size_t off = state_off + 8 + kv_len;
-        for (std::size_t i = 0; i < 2; ++i)   // 两个张量条目：头 34B + aux + payload
+        std::size_t off = state_off + kLengthPrefixBytes + kv_len;
+        for (std::size_t i = 0; i < 2; ++i)   // 两个优化器状态张量条目
         {
-            const auto aux_len = static_cast<std::size_t>(rd_u64(bytes, off + 18));
-            const auto pay_len = static_cast<std::size_t>(rd_u64(bytes, off + 26));
-            off += 34 + aux_len + pay_len;
+            const auto aux_len =
+                static_cast<std::size_t>(rd_u64(bytes, off + kParamEntryAuxLenOff));
+            const auto pay_len =
+                static_cast<std::size_t>(rd_u64(bytes, off + kParamEntryPayloadLenOff));
+            off += kParamEntryHeaderBytes + aux_len + pay_len;
         }
         std::string v7 = bytes.substr(0, state_off) +
                          bytes.substr(off, bytes.size() - off - nn::MODEL_TAIL_BYTES);

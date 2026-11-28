@@ -74,7 +74,8 @@ struct TrainRecipe
 {
     PrecisionProfile precision{};     // 四槽：param/compute/stable/optimizer
     std::string optimizer = "adam";   // kOptimizerTable 的名字
-    std::string lr_schedule = "fixed";// fixed / cosine / multistep / step_cosine
+    // 名单见 kLrSchedules（lr_scheduler.hpp）
+    std::string lr_schedule = "fixed";
     double lr = 0.0;                  // 基准 lr（= CLI --lr）
     double min_lr = 0.0;              // 余弦退火下限
     double weight_decay = 0.0;
@@ -299,6 +300,9 @@ precision_from_state_kv(const KeyValueRecord& kv, const std::string& key, Precis
 
 // 工厂：kind → 子类实例。旧文件缺 `state_kind` 键 ⇒ "text"（历史断点全部是
 // 文本训练；零破坏）。未知 kind ⇒ 硬报错（不用错误类型的字段布局读文件）。
+//
+// 单分支是**有意**的封闭集合：本构建只有 text 一个状态域，扩展 = 在本函数加分支
+// （同时在写盘侧提供对应子类的 `state_kind()`），不存在运行期注册点。
 [[nodiscard]] inline exstl::Result<std::unique_ptr<TrainState>>
 train_state_from_kv(const KeyValueRecord& kv)
 {
@@ -309,8 +313,7 @@ train_state_from_kv(const KeyValueRecord& kv)
     if (kind == "text") s = std::make_unique<TextTrainState>();
     else
         EX_FAIL("未知的训练状态 kind=\"" + kind +
-                "\"（本构建只认识 text；"
-                "自定义域请注册对应 TrainState 子类的读回路径）");
+                "\"（本构建只支持 text；新增状态域需在 train_state_from_kv 中增补分支）");
 
     std::uint64_t u = 0;
     if (kv.get("global_step", u)) s->counters.global_step = u;

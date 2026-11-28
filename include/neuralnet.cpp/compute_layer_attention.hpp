@@ -8,11 +8,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <iostream>
 #include <limits>
 #include <memory>
-#include <random>
 #include <vector>
 
 #include "compute_engine.hpp"
@@ -861,82 +858,10 @@ public:
             grad_concat_re = std::move(*gc);
         }
 
-        // 3-7. 注意力反向：R/X 路径
+        // 3-7. 注意力反向：R/X 路径（含位置编码的反角旋转）
         Tensor grad_Q_re, grad_K_re, grad_V_re;  // 均 (batch*H*d_k, seq)
-        {
-            // P = grad_A = batched_matmul(grad_concat^T, V, BH, true, false)
-            // forward: O = V × A^T → grad_A = grad_O^T × V（后续 R/X 分解的 P 输入）
-            // dsl::matmul(batch)（结构经 scan 的 CSA/MHA backward dry-run 登记）；
-            // 输出形状：transA=true → rows=BH*A.cols()；transB=false → cols=B.cols()
-            // GQA：V_cache_ 存的是 n_head_kv 个头 → B 侧按头分组比取行块
-            const std::uint32_t kvr = static_cast<std::uint32_t>(kv_ratio_);
-            auto grad_A = dsl::compute(
-                engine, dsl::matmul_kv(grad_concat_re, V_cache_, true, false, BH, 1, kvr),
-                BH * grad_concat_re.cols(), V_cache_.cols(), p_.compute);
-            EX_TRY_CHECK(grad_A);
-            nn_dbg_scan("attn.grad_A", engine, *grad_A);
-            // G = grad_concat_re^T 按 batch 转置 → (BH*seq, d_k)，
-            // 供 grad_V[j][k] = Σ_i W·G[i][k]（同 V 的布局转换）
-            EX_TRY(G_T_full, engine.transpose(grad_concat_re));
-            EX_TRY(G, engine.rearrange_3d(*G_T_full, seq, BH, d_k_, false));
-            // ── IR 路径（R/X 表达式 + batched matmul）──
-            //   从 Q/K 重算 W（W 与 m/l 均不缓存——recompute_W_ 内部
-            //   softmax 单表达式归一化）；
-            //   FLOPs ×1.5-2（QK^T 重算），训练可接受。
-            EX_TRY(W_re, recompute_W_(engine, Q_cache_, K_cache_, BH, seq));
-            nn_dbg_scan("attn.W_re", engine, *W_re);
-            //   R  = row_sum(W·P)                     → (BH*seq, 1)
-            //   X  = scale·W·(P − R)                  → (BH*seq, seq)（物化）
-            //   grad_Q = K × X^T；grad_K = Q × X；grad_V = W^T × G
-            auto R = dsl::compute_reduce(
-                engine, dsl::row_reduce_sum(dsl::leaf(*W_re) * dsl::leaf(*grad_A)), BH * seq, seq);
-            EX_TRY_CHECK(R);
-            nn_dbg_scan("attn.R", engine, *R);
-            auto X = dsl::compute(engine,
-                                  dsl::leaf(*W_re) * (dsl::leaf(*grad_A) - dsl::row_broadcast(*R)),
-                                  BH * seq, seq, p_.compute);
-            EX_TRY_CHECK(X);
-            nn_dbg_scan("attn.X", engine, *X);
-            // grad_Q = K × X^T（K_b (d_k,seq)，X_b (seq,seq) 按 X^T 使用）
-            // dsl::matmul(batch)（transA=F,transB=T → rows=K.rows(), cols=X.rows()/BH）
-            // GQA：A 侧 K 只存 n_head_kv 个头 → 按头分组比取行块；输出仍是
-            //   **全 H 头**（rows = BH·d_k），即"紧输入 → 满输出"的映射。
-            auto gq = dsl::compute(engine, dsl::matmul_kv(K_cache_, *X, false, true, BH, kvr, 1),
-                                   BH * d_k_, X->rows() / BH, p_.compute);
-            EX_TRY_CHECK(gq);
-            nn_dbg_scan("attn.gq(pre-scale)", engine, *gq);
-            // grad_Q 补乘 scale（forward 把 scale 折进了 Q）：compute_into 原地
-            // （同 forward 2.6 的写法；rparam 承载 scale 值不进 key）
-            {
-                auto gqs = dsl::compute_into(engine, dsl::leaf(*gq) * dsl::rparam(scale_), *gq);
-                EX_TRY_CHECK(gqs);
-            }
-            // grad_K = Q × X（dsl::matmul(batch)：false,false → rows=Q.rows(), cols=X.cols()）
-            auto gk = dsl::compute(engine, dsl::matmul(Q_cache_, *X, false, false, BH),
-                                   Q_cache_.rows(), X->cols(), p_.compute);
-            EX_TRY_CHECK(gk);
-            nn_dbg_scan("attn.gk", engine, *gk);
-            // grad_V = W^T × G（W_b (seq,seq) 按 W^T 使用，G_b (seq,d_k)）→ (BH*seq, d_k)
-            // dsl::matmul(batch)：transA=T,transB=F → rows=BH*W.cols(), cols=G.cols()
-            auto gv_t = dsl::compute(engine, dsl::matmul(*W_re, *G, true, false, BH),
-                                     BH * W_re->cols(), G->cols(), p_.compute);
-            EX_TRY_CHECK(gv_t);
-            // grad_V 转置回 (BH*d_k, seq)（与 forward 的 V_t→V 逆变换一致）
-            EX_TRY(gv_T, engine.transpose(*gv_t));
-            EX_TRY(gv_re, engine.rearrange_3d(*gv_T, d_k_, BH, seq, false));
-            nn_dbg_scan("attn.gv_re", engine, *gv_re);
-            grad_Q_re = std::move(*gq);
-            grad_K_re = std::move(*gk);
-            grad_V_re = std::move(*gv_re);
-        }
-
-        // 7.5 位置编码 backward：对 Q/K 梯度施加反角旋转
-        //     （RoPE 的旋转矩阵正交，逆 = 转置 = 反角：grad*cos − rot(grad)*sin；
-        //      非 RoPE 策略 = 恒等，无标志位判断）
-        {
-            EX_TRY(gq2, pos_->apply_qk(engine, grad_Q_re, seq, /*backward=*/true));
-            EX_TRY(gk2, pos_->apply_qk(engine, grad_K_re, seq, /*backward=*/true));
-        }
+        EX_TRY_CHECK(attention_backward_rx_(engine, grad_concat_re, BH, seq, grad_Q_re, grad_K_re,
+                                             grad_V_re));
 
         // 8. rearrange back: (batch*H*d_k, seq) → (H*d_k, batch*seq)
         Tensor grad_Q, grad_K, grad_V;
@@ -1076,7 +1001,8 @@ public:
         //    attn: (H, new_len) — 每头 (1, new_len)，转置后 (new_len, 1)，N=1
         //    每头: (d_k, new_len) × (new_len, 1) = (d_k, 1)
         //    堆叠: (H*d_k, 1)
-        // dsl::matmul(batch)：纯 {0,1} 结构（attention backward 已登记同 key）
+        // dsl::matmul(batch)：纯 {0,1} 结构（与 attention backward 同一结构 key，
+        // 首次执行时现编一次后走 `.nnk` 缓存命中）
         auto attn_out = dsl::compute(engine, dsl::matmul(*V_T, *attn, false, true, num_heads_),
                                      V_T->rows(), attn->rows() / num_heads_, p_.compute);
         EX_TRY_CHECK(attn_out);
@@ -1092,6 +1018,90 @@ public:
     }
 
 protected:
+    // ── 注意力 R/X 反向分解（backward 的 3-7 步）────────────────────────────
+    // 输入 grad_concat_re = dO，布局 (batch*H*d_k, seq)；输出 Q/K/V 的梯度（同布局，
+    // 已含位置编码的反角旋转）。公式（单头）：
+    //   P = dO^T × V，W 由 Q/K 重算（见 recompute_W_），R = row_sum(W ⊙ P)
+    //   X = W ⊙ (P − R)，gQ = K × X^T，gK = Q × X，gV = W^T × G
+    // 与 recompute_W_ 同一粒度：一个自洽的数学段，调用点只剩"进布局、出布局"。
+    [[nodiscard]] exstl::Result<void>
+    attention_backward_rx_(ComputeEngine& engine, const Tensor& grad_concat_re, std::size_t BH,
+                           std::size_t seq, Tensor& grad_Q_re, Tensor& grad_K_re,
+                           Tensor& grad_V_re) const
+    {
+        // P = grad_A = batched_matmul(grad_concat^T, V, BH, true, false)
+        // forward: O = V × A^T → grad_A = grad_O^T × V（后续 R/X 分解的 P 输入）
+        // dsl::matmul(batch)（GPU 首次执行时按结构 key 现编并写 `.nnk` 缓存）；
+        // 输出形状：transA=true → rows=BH*A.cols()；transB=false → cols=B.cols()
+        // GQA：V_cache_ 存的是 n_head_kv 个头 → B 侧按头分组比取行块
+        const std::uint32_t kvr = static_cast<std::uint32_t>(kv_ratio_);
+        auto grad_A =
+            dsl::compute(engine, dsl::matmul_kv(grad_concat_re, V_cache_, true, false, BH, 1, kvr),
+                         BH * grad_concat_re.cols(), V_cache_.cols(), p_.compute);
+        EX_TRY_CHECK(grad_A);
+        nn_dbg_scan("attn.grad_A", engine, *grad_A);
+        // G = grad_concat_re^T 按 batch 转置 → (BH*seq, d_k)，
+        // 供 grad_V[j][k] = Σ_i W·G[i][k]（同 V 的布局转换）
+        EX_TRY(G_T_full, engine.transpose(grad_concat_re));
+        EX_TRY(G, engine.rearrange_3d(*G_T_full, seq, BH, d_k_, false));
+        // ── IR 路径（R/X 表达式 + batched matmul）──
+        //   从 Q/K 重算 W（W 与 m/l 均不缓存——recompute_W_ 内部
+        //   softmax 单表达式归一化）；
+        //   FLOPs ×1.5-2（QK^T 重算），训练可接受。
+        EX_TRY(W_re, recompute_W_(engine, Q_cache_, K_cache_, BH, seq));
+        nn_dbg_scan("attn.W_re", engine, *W_re);
+        //   R  = row_sum(W·P)                     → (BH*seq, 1)
+        //   X  = scale·W·(P − R)                  → (BH*seq, seq)（物化）
+        //   grad_Q = K × X^T；grad_K = Q × X；grad_V = W^T × G
+        auto R = dsl::compute_reduce(
+            engine, dsl::row_reduce_sum(dsl::leaf(*W_re) * dsl::leaf(*grad_A)), BH * seq, seq);
+        EX_TRY_CHECK(R);
+        nn_dbg_scan("attn.R", engine, *R);
+        auto X = dsl::compute(engine,
+                              dsl::leaf(*W_re) * (dsl::leaf(*grad_A) - dsl::row_broadcast(*R)),
+                              BH * seq, seq, p_.compute);
+        EX_TRY_CHECK(X);
+        nn_dbg_scan("attn.X", engine, *X);
+        // grad_Q = K × X^T（K_b (d_k,seq)，X_b (seq,seq) 按 X^T 使用）
+        // dsl::matmul(batch)（transA=F,transB=T → rows=K.rows(), cols=X.rows()/BH）
+        // GQA：A 侧 K 只存 n_head_kv 个头 → 按头分组比取行块；输出仍是
+        //   **全 H 头**（rows = BH·d_k），即"紧输入 → 满输出"的映射。
+        auto gq = dsl::compute(engine, dsl::matmul_kv(K_cache_, *X, false, true, BH, kvr, 1),
+                               BH * d_k_, X->rows() / BH, p_.compute);
+        EX_TRY_CHECK(gq);
+        nn_dbg_scan("attn.gq(pre-scale)", engine, *gq);
+        // grad_Q 补乘 scale（forward 把 scale 折进了 Q）：compute_into 原地
+        // （同 forward 2.6 的写法；rparam 承载 scale 值不进 key）
+        {
+            auto gqs = dsl::compute_into(engine, dsl::leaf(*gq) * dsl::rparam(scale_), *gq);
+            EX_TRY_CHECK(gqs);
+        }
+        // grad_K = Q × X（dsl::matmul(batch)：false,false → rows=Q.rows(), cols=X.cols()）
+        auto gk = dsl::compute(engine, dsl::matmul(Q_cache_, *X, false, false, BH),
+                               Q_cache_.rows(), X->cols(), p_.compute);
+        EX_TRY_CHECK(gk);
+        nn_dbg_scan("attn.gk", engine, *gk);
+        // grad_V = W^T × G（W_b (seq,seq) 按 W^T 使用，G_b (seq,d_k)）→ (BH*seq, d_k)
+        // dsl::matmul(batch)：transA=T,transB=F → rows=BH*W.cols(), cols=G.cols()
+        auto gv_t = dsl::compute(engine, dsl::matmul(*W_re, *G, true, false, BH),
+                                 BH * W_re->cols(), G->cols(), p_.compute);
+        EX_TRY_CHECK(gv_t);
+        // grad_V 转置回 (BH*d_k, seq)（与 forward 的 V_t→V 逆变换一致）
+        EX_TRY(gv_T, engine.transpose(*gv_t));
+        EX_TRY(gv_re, engine.rearrange_3d(*gv_T, d_k_, BH, seq, false));
+        nn_dbg_scan("attn.gv_re", engine, *gv_re);
+        grad_Q_re = std::move(*gq);
+        grad_K_re = std::move(*gk);
+        grad_V_re = std::move(*gv_re);
+
+        // 位置编码 backward：对 Q/K 梯度施加反角旋转
+        // （RoPE 的旋转矩阵正交，逆 = 转置 = 反角：grad*cos − rot(grad)*sin；
+        //   非 RoPE 策略 = 恒等，无标志位判断）
+        EX_TRY(q_rot, pos_->apply_qk(engine, grad_Q_re, seq, /*backward=*/true));
+        EX_TRY(k_rot, pos_->apply_qk(engine, grad_K_re, seq, /*backward=*/true));
+        return {};
+    }
+
     // ── 从 Q/K 重算 S 与 W（backward 用）───────────────────────────────
     //   W 与 m/l 均不作缓存：softmax 单表达式在 kernel 内部归一化，m/l 不外溢。
     //   S 由两条**正交**的链依次得到（各一次虚调用，无变体判断链）：

@@ -70,6 +70,42 @@ using nn::cli::verify_dataset_identity;
 
 namespace
 {
+// ── 启动配置横幅（纯打印：不改 cfg、不碰引擎/模型）────────────────────────
+// 从主流程抽出是因为它只读配置、与训练阶段无关；主流程因此只留阶段接线。
+void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
+                        const std::string& loss_scope)
+{
+    std::cout << "========================================\n";
+    std::cout << "  GPT 文本生成训练\n";
+    std::cout << "========================================\n";
+    std::cout << "  词表大小: " << tokenizer.vocab_size() << "\n";
+    std::cout << "  模型维度: " << cfg.d_model << "\n";
+    std::cout << "  注意力头: " << cfg.num_heads << "\n";
+    std::cout << "  Transformer 层数: " << cfg.num_layers << "\n";
+    std::cout << "  FFN 维度: " << cfg.d_ff << "\n";
+    std::cout << "  序列长度: " << cfg.seq_len << "\n";
+    std::cout << "  模型架构: " << (cfg.model_type == "rapt" ? "RAPT (ReLU 线性注意力)" : "GPT")
+              << "\n";
+    if (cfg.model_type == "rapt")
+    {
+        std::cout << "  位置编码: RoPE（RLA 强制，施加在 ReLU 之前）\n";
+    }
+    std::cout << "  优化器: " << cfg.optimizer_name << "  学习率: " << cfg.lr << "\n";
+    // β1/β2 的消费方 = 表中 beta = true 的优化器（sgd 家族/muon 忽略）
+    if (const auto* om = nn::find_optimizer(cfg.optimizer_name); om != nullptr && om->beta)
+    {
+        // 前面的计时打印固定过 precision(1)，这里恢复足够位数（0.95 才不会印成 0.9）
+        std::cout << std::defaultfloat << std::setprecision(6) << "  Adam β1/β2: " << cfg.beta1
+                  << " / " << cfg.beta2 << "\n";
+    }
+    std::cout << "  loss 范围: " << loss_scope << "（生成期定好，随数据集）\n";
+    if (cfg.max_steps > 0) std::cout << "  最大步数: " << cfg.max_steps << "\n";
+    std::cout << "  轮数: " << cfg.epochs << "  批大小: " << cfg.batch_size << "\n";
+    std::cout << "  GPU: " << (cfg.gpu_enabled ? "启用" : "禁用") << "\n";
+    std::cout << "  梯度日志: " << (cfg.grad_log ? "启用" : "禁用") << "\n";
+    std::cout << "========================================\n\n";
+}
+
 // ── 训练主流程（除 CLI 参数解析外**不终止进程**；见文件头）──────────────
 // 返回值 = 进程退出码：0 = 正常；1 = 断点保存失败（详见 checkpoint 模块）。
 // 错误经 Result 交给 main 打印 + 退出码 1（P1-1 口径）。
@@ -183,35 +219,7 @@ namespace
     }
 
     // ── 打印配置 ─────────────────────────────────────────────
-    std::cout << "========================================\n";
-    std::cout << "  GPT 文本生成训练\n";
-    std::cout << "========================================\n";
-    std::cout << "  词表大小: " << tokenizer->vocab_size() << "\n";
-    std::cout << "  模型维度: " << cfg.d_model << "\n";
-    std::cout << "  注意力头: " << cfg.num_heads << "\n";
-    std::cout << "  Transformer 层数: " << cfg.num_layers << "\n";
-    std::cout << "  FFN 维度: " << cfg.d_ff << "\n";
-    std::cout << "  序列长度: " << cfg.seq_len << "\n";
-    std::cout << "  模型架构: " << (cfg.model_type == "rapt" ? "RAPT (ReLU 线性注意力)" : "GPT")
-              << "\n";
-    if (cfg.model_type == "rapt")
-    {
-        std::cout << "  位置编码: RoPE（RLA 强制，施加在 ReLU 之前）\n";
-    }
-    std::cout << "  优化器: " << cfg.optimizer_name << "  学习率: " << cfg.lr << "\n";
-    // β1/β2 的消费方 = 表中 beta = true 的优化器（sgd 家族/muon 忽略）
-    if (const auto* om = nn::find_optimizer(cfg.optimizer_name); om != nullptr && om->beta)
-    {
-        // 前面的计时打印固定过 precision(1)，这里恢复足够位数（0.95 才不会印成 0.9）
-        std::cout << std::defaultfloat << std::setprecision(6) << "  Adam β1/β2: " << cfg.beta1
-                  << " / " << cfg.beta2 << "\n";
-    }
-    std::cout << "  loss 范围: " << loss_scope << "（生成期定好，随数据集）\n";
-    if (cfg.max_steps > 0) std::cout << "  最大步数: " << cfg.max_steps << "\n";
-    std::cout << "  轮数: " << cfg.epochs << "  批大小: " << cfg.batch_size << "\n";
-    std::cout << "  GPU: " << (cfg.gpu_enabled ? "启用" : "禁用") << "\n";
-    std::cout << "  梯度日志: " << (cfg.grad_log ? "启用" : "禁用") << "\n";
-    std::cout << "========================================\n\n";
+    print_train_banner(*tokenizer, cfg, loss_scope);
 
     // ── 创建计算引擎 ─────────────────────────────────────────
     nn::cli::EngineConfig eng_cfg;

@@ -8,8 +8,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <random>
@@ -59,7 +57,10 @@ private:
     bool causal_;            // true=因果前缀和；false=全量双向
     // 位置编码策略（注意力层自持；非 RoPE 类型 = 恒等 → 热路径无标志位判断）
     std::unique_ptr<PositionEncoder> pos_;
-    Linear w_q_, w_k_, w_v_, w_o_;
+    // 投影层走线性层工厂（与 AttentionBase/FeedForward/GPTModel 同一形态）。
+    // RAPT 明确拒绝 T1_58（`--arch rapt --precision-param t1_58` 前置报错），
+    // 故工厂恒返回 Linear；成员用 unique_ptr 是为了与其余复合层同构。
+    std::unique_ptr<Layer> w_q_, w_k_, w_v_, w_o_;
 
     // forward 缓存（backward 用）
     Tensor Qp_cache_;        // (BH*d_k, seq) ReLU(RoPE(Q))
@@ -251,12 +252,167 @@ private:
         return output;
     }
 
+    // ── 逐头 RMSNorm 反向后处理（Q/K 各一次，原地替换）───────────────────
+    [[nodiscard]] exstl::Result<void> rms_norm_backward_inplace_(ComputeEngine& engine, Tensor& g,
+                                                                 const Tensor& normed,
+                                                                 const Tensor& rms_inv,
+                                                                 std::size_t batch, std::size_t seq)
+    {
+        EX_TRY(r, rms_norm_backward_(engine, g, normed, rms_inv, batch * num_heads_, d_k_, seq));
+        g = std::move(*r);
+        return {};
+    }
+
+    // ── 扫描求 gQ/gK/gV（backward 的主段）────────────────────────────────
+    // 输入 gcr = dO 在 (BH*dk, seq) 布局。输出 gQ/gK/gV（同布局，均**未过** ReLU
+    // 反向）：z-scan 取分母的 z、主扫描读出 B^T·g 与 r = g·(B·q)、因果走一次
+    // suffix(dB) 与一次 suffix(scale·q)（双向走全集常数 + 行和）。文档边界张量
+    // 与中间量全部留在本函数内。
+    [[nodiscard]] exstl::Result<void> attention_backward_scan_(ComputeEngine& engine,
+                                                               const Tensor& gcr,
+                                                               std::size_t batch, std::size_t seq,
+                                                               Tensor& gQt, Tensor& gKt,
+                                                               Tensor& gVt)
+    {
+        const std::size_t BH = batch * num_heads_;
+        const std::size_t BHdk = BH * d_k_;
+        Tensor boundary_t;
+        bool has_bnd = false;
+        if (has_doc_ids_)
+        {
+            const auto boundary = build_boundary_(batch, seq);
+            std::vector<Scalar> bm(batch * seq, Scalar{0});   // 宿主桥（17 §3 D11）
+            for (std::size_t i = 0; i < boundary.size(); ++i)
+                bm[i] = static_cast<Scalar>(boundary[i]);
+            auto bt = nn::upload_span(engine, 1, batch * seq, Precision::F32, std::span(bm));
+            EX_TRY_CHECK(bt);
+            boundary_t = std::move(*bt);
+            has_bnd = true;
+        }
+        else
+        {
+            EX_TRY(bd, make_dummy_(engine));
+            boundary_t = std::move(*bd);
+        }
+        EX_TRY(dummy_r, make_dummy_(engine));
+        const Tensor& dummy = *dummy_r;
+
+        // ── z-scan：获取 z 和 q·z（backward 需要 z 向量） ────────────
+        EX_TRY(ones_r, ensure_ones_(engine, BH, d_k_, seq));
+        auto Z_sc =
+            engine.scan_prefix_outer(Kp_cache_, V_ones_cache_, Qp_cache_, V_ones_cache_, dummy,
+                                     dummy, false, d_k_, num_heads_, causal_, boundary_t, has_bnd);
+        EX_TRY_CHECK(Z_sc);
+        auto u_r = engine.slice_rows(*Z_sc, 0, BHdk);         // q·z（标量重复 dk 次）
+        EX_TRY_CHECK(u_r);
+        auto z2_r = engine.slice_rows(*Z_sc, 2 * BHdk, BHdk); // dk·z（向量）
+        EX_TRY_CHECK(z2_r);
+        auto z_inv_r = dsl::compute(
+            engine, dsl::leaf(*z2_r) * dsl::rparam(Scalar{1} / static_cast<Scalar>(d_k_)),
+            z2_r->rows(), z2_r->cols(), p_.compute);
+        EX_TRY_CHECK(z_inv_r); // z = [2)/dk
+
+        // ── pass 1：主扫描，读出 B^T·g 和 r = g·(B·q) ────────────
+        auto Sc = engine.scan_prefix_outer(Kp_cache_, V_re_cache_, Qp_cache_, gcr, dummy, dummy,
+                                           false, d_k_, num_heads_, causal_, boundary_t, has_bnd);
+        EX_TRY_CHECK(Sc);
+        auto BTR_r = engine.slice_rows(*Sc, 2 * BHdk, BHdk);  // B^T·g
+        EX_TRY_CHECK(BTR_r);
+        auto r_r = engine.slice_rows(*Sc, 4 * BHdk, BHdk);    // r = g·(B·q)
+        EX_TRY_CHECK(r_r);
+
+        // ── 公共中间量（逐元素链全融合为 DSL，消除 inv/den² 中间缓冲）──
+        //   gnum = g/(u+ε)           （分子梯度，用于 outer→dB）
+        //   scale = -r/(u+ε)²        （分母修正系数，用于 gQ/gK）
+        //   gQt  = B^T·g/(u+ε) + scale·z   （gQ 完整表达式）
+        const std::size_t cRows = (*u_r).rows(), cCols = (*u_r).cols();
+        auto gnum_r = dsl::compute(engine, dsl::leaf(gcr) / (dsl::leaf(*u_r) + Scalar{1e-4}), cRows,
+                                   cCols, p_.compute);
+        EX_TRY_CHECK(gnum_r);
+        auto scale_r = dsl::compute(engine,
+                                    dsl::neg(dsl::leaf(*r_r)) / ((dsl::leaf(*u_r) + Scalar{1e-4}) *
+                                                                 (dsl::leaf(*u_r) + Scalar{1e-4})),
+                                    cRows, cCols, p_.compute);
+        EX_TRY_CHECK(scale_r); // -r/den²（标量重复 dk 次）
+
+        // ── gQ = B^T·gnum + scale·z（全链融合为单 kernel） ─────────────
+        auto gQt_r = dsl::compute(engine,
+                                  dsl::leaf(*BTR_r) / (dsl::leaf(*u_r) + Scalar{1e-4}) +
+                                      dsl::leaf(*scale_r) * dsl::leaf(*z_inv_r),
+                                  cRows, cCols, p_.compute);
+        EX_TRY_CHECK(gQt_r);
+        gQt = std::move(*gQt_r);
+
+        // ── gV 和 gK ─────────────────────────────────────────────────
+        // dB = outer(gnum, q) — dL/dB 矩阵
+        EX_TRY(dB_r, engine.outer_col(*gnum_r, Qp_cache_, dummy, d_k_, false));
+
+        if (causal_)
+        {
+            // 因果：S_B = suffix(dB)，gV = S_B·k，gK_B = S_B^T·v
+            auto SBc_r = engine.scan_suffix_outer(*dB_r, Kp_cache_, V_re_cache_, d_k_, num_heads_,
+                                                  true, boundary_t, has_bnd);
+            EX_TRY_CHECK(SBc_r);
+            EX_TRY(gv_r, engine.slice_rows(*SBc_r, 0, BHdk));
+            gVt = std::move(*gv_r);
+            EX_TRY(gK_B_r, engine.slice_rows(*SBc_r, 2 * BHdk, BHdk));
+
+            // suffix(scale·q)：D = outer(q, e_0, scale)，suffix(D)·e_0
+            EX_TRY(D_zq_r, engine.outer_col(Qp_cache_, e_0_cache_, *scale_r, d_k_, true));
+            auto SZ_r = engine.scan_suffix_outer(*D_zq_r, e_0_cache_, e_0_cache_, d_k_, num_heads_,
+                                                 true, boundary_t, has_bnd);
+            EX_TRY_CHECK(SZ_r);
+            EX_TRY(suffix_sq_r, engine.slice_rows(*SZ_r, 0, BHdk));
+            auto gk_r = dsl::compute(engine, dsl::leaf(*gK_B_r) + dsl::leaf(*suffix_sq_r),
+                                     gK_B_r->rows(), gK_B_r->cols(), p_.compute);
+            EX_TRY_CHECK(gk_r);
+            gKt = std::move(*gk_r);
+        }
+        else
+        {
+            // 双向：A/B 为全集常数 → dB 在所有位置广播相同值
+            // 归约步用 dsl::compute_reduce
+            auto dB_sum_r = dsl::compute_reduce(engine, dsl::row_reduce_sum(dsl::leaf(*dB_r)),
+                                                dB_r->rows(), dB_r->cols(), p_.compute);
+            EX_TRY_CHECK(dB_sum_r);
+            // Bb = row_broadcast(dB_sum)：单条表达式一次 dispatch 完成，
+            // 不物化中间张量。
+            // 注：IR 规定"输出 = 最后一条指令的 dst"，故**单视图表达式不合法**
+            // （指令表为空会被 validate_expr_spec 拒绝）。这里与一个**运行时 0**
+            // （RParam，编译期无法被常量折叠掉）相加，使表达式合法且语义不变。
+            auto Bb_r = dsl::compute(engine, dsl::row_broadcast(*dB_sum_r) + dsl::rparam(Scalar{0}),
+                                     BHdk * d_k_, seq, p_.compute);
+            EX_TRY_CHECK(Bb_r);
+            auto SBc_r = engine.scan_suffix_outer(*Bb_r, Kp_cache_, V_re_cache_, d_k_, num_heads_,
+                                                  false, dummy, false);
+            EX_TRY_CHECK(SBc_r);
+            EX_TRY(gv_r, engine.slice_rows(*SBc_r, 0, BHdk));
+            gVt = std::move(*gv_r);
+            EX_TRY(gK_B_r, engine.slice_rows(*SBc_r, 2 * BHdk, BHdk));
+
+            // 双向 gK 的常数项：Σ_t scale_t · q_t（逐元素链与行归约融合为单次
+            // dispatch，不物化 scale_q 中间张量）
+            auto tsq_r = dsl::compute_reduce(
+                engine, dsl::row_reduce_sum(dsl::leaf(*scale_r) * dsl::leaf(Qp_cache_)), BHdk, seq,
+                p_.compute);
+            EX_TRY_CHECK(tsq_r);
+            // gk = gK_B + row_broadcast(tsq)：单条表达式一次 dispatch 完成
+            // （不物化中间张量）
+            auto gk_r = dsl::compute(engine, dsl::leaf(*gK_B_r) + dsl::row_broadcast(*tsq_r),
+                                     gK_B_r->rows(), gK_B_r->cols(), p_.compute);
+            EX_TRY_CHECK(gk_r);
+            gKt = std::move(*gk_r);
+        }
+        return {};
+    }
+
 public:
     ReLULinearAttention(std::size_t d_model, std::size_t num_heads, std::size_t seq_len = 0,
                         bool causal = true, PosEncodingType pos_enc = PosEncodingType::RoPE)
         : d_model_(d_model), num_heads_(num_heads), d_k_(d_model / num_heads), seq_len_(seq_len),
-          causal_(causal), w_q_(d_model, d_model), w_k_(d_model, d_model), w_v_(d_model, d_model),
-          w_o_(d_model, d_model)
+          causal_(causal), w_q_(make_linear_layer(d_model, d_model)),
+          w_k_(make_linear_layer(d_model, d_model)), w_v_(make_linear_layer(d_model, d_model)),
+          w_o_(make_linear_layer(d_model, d_model))
     {
         // RV-01：整除不成立 → d_k_ 错值（除零/越界索引）在后续热路径静默发生
         EX_ASSERT_ALWAYS(d_model % num_heads == 0,
@@ -269,10 +425,10 @@ public:
 
     [[nodiscard]] exstl::Result<void> init_impl(ComputeEngine& engine) override
     {
-        EX_TRY(r1, w_q_.init(engine));
-        EX_TRY(r2, w_k_.init(engine));
-        EX_TRY(r3, w_v_.init(engine));
-        EX_TRY(r4, w_o_.init(engine));
+        EX_TRY(r1, w_q_->init(engine));
+        EX_TRY(r2, w_k_->init(engine));
+        EX_TRY(r3, w_v_->init(engine));
+        EX_TRY(r4, w_o_->init(engine));
         // #P7：分母展开索引（一次上传，decode 热路径零宿主桥）
         {
             const std::size_t rows = num_heads_ * d_k_;
@@ -288,52 +444,39 @@ public:
         return {};
     }
 
-    // ── D7：精度下传（P2-3，2026-10-14）──────────────────────────────────
-    // 本层**自持** 4 个 `Linear` 成员与 1 个位置编码器（非 layer 树子节点），
-    // 因此必须显式转发 profile —— 否则 `--f16` 下这 4 个 Linear 仍按各自默认
-    // （f32）建立**权重**，"f16 省字节"在注意力投影上完全落空（数值仍对，属
-    // **静默降级**）。由 `Layer::init` 的 `check_param_precision_()`（P1-6 R2）
-    // 兜底发现：该自检在扫描期直接报出本层 (16x16)f32 与 param=f16 不符。
+    // ── D7：精度下传 ─────────────────────────────────────────────────────
+    // 4 个投影是 `param_children()` 里的子层，profile 由基类默认广播覆盖；
+    // 位置编码器不是 Layer（注入的策略对象），必须在此显式转发——漏传时
+    // `--f16` 下 RoPE 的 DSL 求值退回 F32，静默丢掉存储收益。
     void set_precision_profile(const PrecisionProfile& profile) override
     {
         Layer::set_precision_profile(profile);
-        w_q_.set_precision_profile(profile);
-        w_k_.set_precision_profile(profile);
-        w_v_.set_precision_profile(profile);
-        w_o_.set_precision_profile(profile);
         if (pos_) pos_->set_precision_profile(profile);
     }
 
     std::vector<TensorRef> parameters() override
     {
-        auto p = w_q_.parameters();
-        auto k = w_k_.parameters();
-        auto v = w_v_.parameters();
-        auto o = w_o_.parameters();
-        p.insert(p.end(), k.begin(), k.end());
-        p.insert(p.end(), v.begin(), v.end());
-        p.insert(p.end(), o.begin(), o.end());
-        return p;
+        return collect_refs(w_q_->parameters(), w_k_->parameters(), w_v_->parameters(),
+                            w_o_->parameters());
     }
+
+    // 子层结构（部署格式的完整遍历；顺序 = 上面 `parameters()` 的拼接顺序）
+    [[nodiscard]] std::vector<Layer*> param_children() noexcept override
+    { return {w_q_.get(), w_k_.get(), w_v_.get(), w_o_.get()}; }
+
     std::vector<TensorRef> param_gradients() override
     {
-        auto g = w_q_.param_gradients();
-        auto k = w_k_.param_gradients();
-        auto v = w_v_.param_gradients();
-        auto o = w_o_.param_gradients();
-        g.insert(g.end(), k.begin(), k.end());
-        g.insert(g.end(), v.begin(), v.end());
-        g.insert(g.end(), o.begin(), o.end());
-        return g;
+        return collect_refs(w_q_->param_gradients(), w_k_->param_gradients(),
+                            w_v_->param_gradients(), w_o_->param_gradients());
     }
 
     void set_checkpoint_mode(bool enabled) override
     {
         Layer::set_checkpoint_mode(enabled);
-        w_q_.set_checkpoint_mode(enabled);
-        w_k_.set_checkpoint_mode(enabled);
-        w_v_.set_checkpoint_mode(enabled);
-        w_o_.set_checkpoint_mode(enabled);
+        w_q_->set_checkpoint_mode(enabled);
+        w_k_->set_checkpoint_mode(enabled);
+        w_v_->set_checkpoint_mode(enabled);
+        w_o_->set_checkpoint_mode(enabled);
     }
 
     void clear_cache() override
@@ -347,10 +490,10 @@ public:
         K_rms_inv_cache_ = Tensor{};
         batch_cache_ = 0;
         seq_cache_ = 0;
-        w_q_.clear_cache();
-        w_k_.clear_cache();
-        w_v_.clear_cache();
-        w_o_.clear_cache();
+        w_q_->clear_cache();
+        w_k_->clear_cache();
+        w_v_->clear_cache();
+        w_o_->clear_cache();
     }
 
     // 文档感知：记录每位置文档 id（batch-major），forward/backward 据此
@@ -383,13 +526,13 @@ public:
         if (K_normed_cache_.valid()) r.emplace_back(K_normed_cache_);
         if (Q_rms_inv_cache_.valid()) r.emplace_back(Q_rms_inv_cache_);
         if (K_rms_inv_cache_.valid()) r.emplace_back(K_rms_inv_cache_);
-        auto wq = w_q_.activation_cache();
+        auto wq = w_q_->activation_cache();
         r.insert(r.end(), wq.begin(), wq.end());
-        auto wk = w_k_.activation_cache();
+        auto wk = w_k_->activation_cache();
         r.insert(r.end(), wk.begin(), wk.end());
-        auto wv = w_v_.activation_cache();
+        auto wv = w_v_->activation_cache();
         r.insert(r.end(), wv.begin(), wv.end());
-        auto wo = w_o_.activation_cache();
+        auto wo = w_o_->activation_cache();
         r.insert(r.end(), wo.begin(), wo.end());
         return r;
     }
@@ -413,9 +556,9 @@ public:
             EX_FAIL("ReLULinearAttention forward: cols not divisible by seq_len");
         const std::size_t H_dk = num_heads_ * d_k_;
 
-        EX_TRY(q_res, w_q_.forward(input));
-        EX_TRY(k_res, w_k_.forward(input));
-        EX_TRY(v_res, w_v_.forward(input));
+        EX_TRY(q_res, w_q_->forward(input));
+        EX_TRY(k_res, w_k_->forward(input));
+        EX_TRY(v_res, w_v_->forward(input));
 
         Tensor Q, K, V;   // (BH*dk, seq) rearranged
         if (batch > 1)
@@ -530,7 +673,7 @@ public:
         batch_cache_ = batch;
         seq_cache_ = seq;
 
-        return w_o_.forward(concat);
+        return w_o_->forward(concat);
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -566,7 +709,7 @@ public:
         const std::size_t batch = batch_cache_;
         const std::size_t H_dk = num_heads_ * d_k_;
 
-        EX_TRY(gc, w_o_.backward(grad_output));
+        EX_TRY(gc, w_o_->backward(grad_output));
         Tensor gcr;
         if (batch > 1)
         {
@@ -578,136 +721,9 @@ public:
             gcr = std::move(*gc);
         }
 
-        const std::size_t BH = batch * num_heads_;
-        const std::size_t BHdk = BH * d_k_;
-        Tensor boundary_t;
-        bool has_bnd = false;
-        if (has_doc_ids_)
-        {
-            const auto boundary = build_boundary_(batch, seq);
-            std::vector<Scalar> bm(batch * seq, Scalar{0});   // 宿主桥（17 §3 D11）
-            for (std::size_t i = 0; i < boundary.size(); ++i)
-                bm[i] = static_cast<Scalar>(boundary[i]);
-            auto bt = nn::upload_span(engine, 1, batch * seq, Precision::F32, std::span(bm));
-            EX_TRY_CHECK(bt);
-            boundary_t = std::move(*bt);
-            has_bnd = true;
-        }
-        else
-        {
-            EX_TRY(bd, make_dummy_(engine));
-            boundary_t = std::move(*bd);
-        }
-        EX_TRY(dummy_r, make_dummy_(engine));
-        const Tensor& dummy = *dummy_r;
-
-        // ── z-scan：获取 z 和 q·z（backward 需要 z 向量） ────────────
-        EX_TRY(ones_r, ensure_ones_(engine, BH, d_k_, seq));
-        auto Z_sc =
-            engine.scan_prefix_outer(Kp_cache_, V_ones_cache_, Qp_cache_, V_ones_cache_, dummy,
-                                     dummy, false, d_k_, num_heads_, causal_, boundary_t, has_bnd);
-        EX_TRY_CHECK(Z_sc);
-        auto u_r = engine.slice_rows(*Z_sc, 0, BHdk);         // q·z（标量重复 dk 次）
-        EX_TRY_CHECK(u_r);
-        auto z2_r = engine.slice_rows(*Z_sc, 2 * BHdk, BHdk); // dk·z（向量）
-        EX_TRY_CHECK(z2_r);
-        auto z_inv_r = dsl::compute(
-            engine, dsl::leaf(*z2_r) * dsl::rparam(Scalar{1} / static_cast<Scalar>(d_k_)),
-            z2_r->rows(), z2_r->cols(), p_.compute);
-        EX_TRY_CHECK(z_inv_r); // z = [2)/dk
-
-        // ── pass 1：主扫描，读出 B^T·g 和 r = g·(B·q) ────────────
-        auto Sc = engine.scan_prefix_outer(Kp_cache_, V_re_cache_, Qp_cache_, gcr, dummy, dummy,
-                                           false, d_k_, num_heads_, causal_, boundary_t, has_bnd);
-        EX_TRY_CHECK(Sc);
-        auto BTR_r = engine.slice_rows(*Sc, 2 * BHdk, BHdk);  // B^T·g
-        EX_TRY_CHECK(BTR_r);
-        auto r_r = engine.slice_rows(*Sc, 4 * BHdk, BHdk);    // r = g·(B·q)
-        EX_TRY_CHECK(r_r);
-
-        // ── 公共中间量（逐元素链全融合为 DSL，消除 inv/den² 中间缓冲）──
-        //   gnum = g/(u+ε)           （分子梯度，用于 outer→dB）
-        //   scale = -r/(u+ε)²        （分母修正系数，用于 gQ/gK）
-        //   gQt  = B^T·g/(u+ε) + scale·z   （gQ 完整表达式）
-        const std::size_t cRows = (*u_r).rows(), cCols = (*u_r).cols();
-        auto gnum_r = dsl::compute(engine, dsl::leaf(gcr) / (dsl::leaf(*u_r) + Scalar{1e-4}), cRows,
-                                   cCols, p_.compute);
-        EX_TRY_CHECK(gnum_r);
-        auto scale_r = dsl::compute(engine,
-                                    dsl::neg(dsl::leaf(*r_r)) / ((dsl::leaf(*u_r) + Scalar{1e-4}) *
-                                                                 (dsl::leaf(*u_r) + Scalar{1e-4})),
-                                    cRows, cCols, p_.compute);
-        EX_TRY_CHECK(scale_r); // -r/den²（标量重复 dk 次）
-
-        // ── gQ = B^T·gnum + scale·z（全链融合为单 kernel） ─────────────
-        auto gQt_r = dsl::compute(engine,
-                                  dsl::leaf(*BTR_r) / (dsl::leaf(*u_r) + Scalar{1e-4}) +
-                                      dsl::leaf(*scale_r) * dsl::leaf(*z_inv_r),
-                                  cRows, cCols, p_.compute);
-        EX_TRY_CHECK(gQt_r);
-        Tensor gQt = std::move(*gQt_r);
-
-        // ── gV 和 gK ─────────────────────────────────────────────────
-        Tensor gKt, gVt;
-        // dB = outer(gnum, q) — dL/dB 矩阵
-        EX_TRY(dB_r, engine.outer_col(*gnum_r, Qp_cache_, dummy, d_k_, false));
-
-        if (causal_)
-        {
-            // 因果：S_B = suffix(dB)，gV = S_B·k，gK_B = S_B^T·v
-            auto SBc_r = engine.scan_suffix_outer(*dB_r, Kp_cache_, V_re_cache_, d_k_, num_heads_,
-                                                  true, boundary_t, has_bnd);
-            EX_TRY_CHECK(SBc_r);
-            EX_TRY(gv_r, engine.slice_rows(*SBc_r, 0, BHdk));
-            gVt = std::move(*gv_r);
-            EX_TRY(gK_B_r, engine.slice_rows(*SBc_r, 2 * BHdk, BHdk));
-
-            // suffix(scale·q)：D = outer(q, e_0, scale)，suffix(D)·e_0
-            EX_TRY(D_zq_r, engine.outer_col(Qp_cache_, e_0_cache_, *scale_r, d_k_, true));
-            auto SZ_r = engine.scan_suffix_outer(*D_zq_r, e_0_cache_, e_0_cache_, d_k_, num_heads_,
-                                                 true, boundary_t, has_bnd);
-            EX_TRY_CHECK(SZ_r);
-            EX_TRY(suffix_sq_r, engine.slice_rows(*SZ_r, 0, BHdk));
-            auto gk_r = dsl::compute(engine, dsl::leaf(*gK_B_r) + dsl::leaf(*suffix_sq_r),
-                                     gK_B_r->rows(), gK_B_r->cols(), p_.compute);
-            EX_TRY_CHECK(gk_r);
-            gKt = std::move(*gk_r);
-        }
-        else
-        {
-            // 双向：A/B 为全集常数 → dB 在所有位置广播相同值
-            // 归约步用 dsl::compute_reduce
-            auto dB_sum_r = dsl::compute_reduce(engine, dsl::row_reduce_sum(dsl::leaf(*dB_r)),
-                                                dB_r->rows(), dB_r->cols(), p_.compute);
-            EX_TRY_CHECK(dB_sum_r);
-            // Bb = row_broadcast(dB_sum)：单条表达式一次 dispatch 完成，
-            // 不物化中间张量。
-            // 注：IR 规定"输出 = 最后一条指令的 dst"，故**单视图表达式不合法**
-            // （指令表为空会被 validate_expr_spec 拒绝）。这里与一个**运行时 0**
-            // （RParam，编译期无法被常量折叠掉）相加，使表达式合法且语义不变。
-            auto Bb_r = dsl::compute(engine, dsl::row_broadcast(*dB_sum_r) + dsl::rparam(Scalar{0}),
-                                     BHdk * d_k_, seq, p_.compute);
-            EX_TRY_CHECK(Bb_r);
-            auto SBc_r = engine.scan_suffix_outer(*Bb_r, Kp_cache_, V_re_cache_, d_k_, num_heads_,
-                                                  false, dummy, false);
-            EX_TRY_CHECK(SBc_r);
-            EX_TRY(gv_r, engine.slice_rows(*SBc_r, 0, BHdk));
-            gVt = std::move(*gv_r);
-            EX_TRY(gK_B_r, engine.slice_rows(*SBc_r, 2 * BHdk, BHdk));
-
-            // 双向 gK 的常数项：Σ_t scale_t · q_t（逐元素链与行归约融合为单次
-            // dispatch，不物化 scale_q 中间张量）
-            auto tsq_r = dsl::compute_reduce(
-                engine, dsl::row_reduce_sum(dsl::leaf(*scale_r) * dsl::leaf(Qp_cache_)), BHdk, seq,
-                p_.compute);
-            EX_TRY_CHECK(tsq_r);
-            // gk = gK_B + row_broadcast(tsq)：单条表达式一次 dispatch 完成
-            // （不物化中间张量）
-            auto gk_r = dsl::compute(engine, dsl::leaf(*gK_B_r) + dsl::row_broadcast(*tsq_r),
-                                     gK_B_r->rows(), gK_B_r->cols(), p_.compute);
-            EX_TRY_CHECK(gk_r);
-            gKt = std::move(*gk_r);
-        }
+        // ── 主扫描与两次 suffix 扫描：产出 gQ / gV / gK（未过 ReLU 反向）──
+        Tensor gQt, gKt, gVt;
+        EX_TRY_CHECK(attention_backward_scan_(engine, gcr, batch, seq, gQt, gKt, gVt));
 
         // ── ReLU 反向：(x>0) ? g : 0 ───────────────────────────────
         auto gq_relu = dsl::compute(
@@ -726,17 +742,10 @@ public:
         }
 
         // ── RLA-2 RMSNorm 反向（RoPE 反向之后、rearrange 之前） ──────
-        {
-            const std::size_t BHrms = batch * num_heads_;
-            auto gq_rn = rms_norm_backward_(engine, *gq_relu, Q_normed_cache_, Q_rms_inv_cache_,
-                                            BHrms, d_k_, seq);
-            EX_TRY_CHECK(gq_rn);
-            gq_relu = std::move(*gq_rn);
-            auto gk_rn = rms_norm_backward_(engine, *gk_relu, K_normed_cache_, K_rms_inv_cache_,
-                                            BHrms, d_k_, seq);
-            EX_TRY_CHECK(gk_rn);
-            gk_relu = std::move(*gk_rn);
-        }
+        EX_TRY_CHECK(rms_norm_backward_inplace_(engine, *gq_relu, Q_normed_cache_,
+                                                Q_rms_inv_cache_, batch, seq));
+        EX_TRY_CHECK(rms_norm_backward_inplace_(engine, *gk_relu, K_normed_cache_,
+                                                K_rms_inv_cache_, batch, seq));
 
         Tensor gq_r, gk_r, gv_r;
         if (batch > 1)
@@ -755,9 +764,9 @@ public:
             gv_r = std::move(gVt);
         }
 
-        EX_TRY(giq, w_q_.backward(gq_r));
-        EX_TRY(gik, w_k_.backward(gk_r));
-        EX_TRY(giv, w_v_.backward(gv_r));
+        EX_TRY(giq, w_q_->backward(gq_r));
+        EX_TRY(gik, w_k_->backward(gk_r));
+        EX_TRY(giv, w_v_->backward(gv_r));
         // grad_input = gq + gk + gv：三路累加**原地**融合为单趟（目标传递，
         // 不额外分配）；求和按 (gq + gk) + gv 的固定顺序结合，跨 run 确定
         auto acc =
@@ -774,10 +783,10 @@ public:
     [[nodiscard]] exstl::Result<Tensor> forward_step(ComputeEngine& engine, const Tensor& input,
                                               Tensor& B_state, Tensor& z_state, std::size_t pos)
     {
-        auto q_res = w_q_.forward(input);   // (d_model, 1) = (H*dk, 1)
+        auto q_res = w_q_->forward(input);   // (d_model, 1) = (H*dk, 1)
         EX_TRY_CHECK(q_res);
-        EX_TRY(k_res, w_k_.forward(input));
-        EX_TRY(v_res, w_v_.forward(input));
+        EX_TRY(k_res, w_k_->forward(input));
+        EX_TRY(v_res, w_v_->forward(input));
         Tensor Q = std::move(*q_res), K = std::move(*k_res), V = std::move(*v_res);
         // RLA-2：RMSNorm on Q and K（per-head, dk blocks）
         {
@@ -801,7 +810,8 @@ public:
         const std::size_t dk = d_k_;
 
         // 更新运行态：B += k' ⊗ v，z += k'（原地累加，dsl::compute_into）
-        // dsl::matmul(batch)：纯 {0,1} 结构（attention backward 已登记同 key）
+        // dsl::matmul(batch)：纯 {0,1} 结构（与 attention backward 同一结构 key，
+        // 首次执行时现编一次后走 `.nnk` 缓存命中）
         auto B_add_r =
             dsl::compute(engine,        // v·k'^T → (H*dk, dk)
                          dsl::matmul(V, *Kp, false, true, H), V.rows(), Kp->rows() / H, p_.compute);
@@ -817,7 +827,7 @@ public:
         }
 
         // num = B·q'：batched_matmul(B_state, Qp, H) → (H*dk, 1)
-        // dsl::matmul(batch)：纯 {0,0} 结构（scan 手工登记同 key）
+        // dsl::matmul(batch)：纯 {0,0} 结构（与 forward 的 num = B·q' 同一 key）
         auto num_r = dsl::compute(engine, dsl::matmul(B_state, *Qp, false, false, H),
                                   B_state.rows(), Qp->cols(), p_.compute);
         EX_TRY_CHECK(num_r);
@@ -852,11 +862,11 @@ public:
         EX_TRY(den_t, engine.gather_rows(*den_h, den_idx_));
 
         // out = num / (den + ε)：与 forward 的除法（:491）**逐 token 同构**
-        // （同结构 key；AOT 收集已删，P3——GPU 走 JIT 现编同源 GLSL）。
+        // （同结构 key；GPU 首次执行时按 key 现编同一份 GLSL）。
         auto out_r = dsl::compute(engine, dsl::leaf(*num_r) / (dsl::leaf(*den_t) + Scalar{1e-4}),
                                   (*num_r).rows(), (*num_r).cols(), p_.compute);
         EX_TRY_CHECK(out_r);
-        return w_o_.forward(*out_r);
+        return w_o_->forward(*out_r);
     }
 };
 
@@ -914,10 +924,26 @@ public:
         return collect_refs(norm1_->parameters(), attn_.parameters(), norm2_->parameters(),
                             ff_.parameters());
     }
+
+    // 子层结构（部署格式的完整遍历；顺序 = 上面 `parameters()` 的拼接顺序）
+    [[nodiscard]] std::vector<Layer*> param_children() noexcept override
+    { return {norm1_.get(), &attn_, norm2_.get(), &ff_}; }
+
     std::vector<TensorRef> param_gradients() override
     {
         return collect_refs(norm1_->param_gradients(), attn_.param_gradients(),
                             norm2_->param_gradients(), ff_.param_gradients());
+    }
+
+    // 训练/推理双态：norm_type=BatchNorm 时 `norm1_`/`norm2_` 必须拿到开关，
+    // 否则恒用 batch 统计（推理/评估路径拿到训练态统计）。
+    void set_training(bool training) override
+    {
+        Layer::set_training(training);
+        if (norm1_) norm1_->set_training(training);
+        attn_.set_training(training);
+        if (norm2_) norm2_->set_training(training);
+        ff_.set_training(training);
     }
 
     void set_checkpoint_mode(bool enabled) override
@@ -945,9 +971,12 @@ public:
     // forward 不会重建子层缓存 → backward 要么报错、要么误用上一 step 的陈旧缓存）。
     [[nodiscard]] exstl::Result<Tensor> forward_recompute(const Tensor& saved_input) override
     {
+        // 临时关闭本块及其子层的 checkpoint 模式使 forward 重建缓存，随后恢复
+        // 进入前的前值（失败路径同样恢复——本块的标志位不该被这次重算改写）。
+        const bool prev_ckpt = checkpoint_mode_;
         set_checkpoint_mode(false);
         auto r = forward(saved_input);
-        set_checkpoint_mode(true);
+        set_checkpoint_mode(prev_ckpt);
         return r;
     }
 
@@ -1046,7 +1075,9 @@ private:
     std::unique_ptr<PositionEncoder> pos_encoder_;
     std::vector<RAPTBlock> blocks_;
     std::unique_ptr<Layer> ln_f_;
-    Linear lm_head_;
+    // LM head 走线性层工厂（与 GPTModel 同一形态）。RAPT 拒绝 T1_58，
+    // 故工厂恒返回 Linear。
+    std::unique_ptr<Layer> lm_head_;
 
     Tensor stored_tokens_tensor_;
     std::size_t batch_size_ = 0;
@@ -1071,12 +1102,12 @@ public:
               NormType norm_type = NormType::LayerNorm, bool causal = true,
               PrecisionProfile precision = PrecisionProfile{})
         : vocab_size_(vocab_size), d_model_(d_model), seq_len_(seq_len), num_heads_(num_heads),
-          ln_f_(make_norm_layer(d_model, norm_type)), lm_head_(d_model, vocab_size)
+          ln_f_(make_norm_layer(d_model, norm_type)), lm_head_(make_linear_layer(d_model, vocab_size))
     {
         // D7：将精度配置注入自身和所有子层（§9.2）
         set_precision_profile(precision);
         if (ln_f_) ln_f_->set_precision_profile(precision);
-        lm_head_.set_precision_profile(precision);
+        lm_head_->set_precision_profile(precision);
 
         // ── 位置编码器（**嵌入侧**）：模型只负责"加到 token 嵌入上"那一半 ────
         // RLA-2 强约束：必须 RoPE（v1 不支持 ALiBi）。RoPE 的注入点在注意力层
@@ -1099,7 +1130,7 @@ public:
     {
         Layer::set_precision_profile(profile);
         if (ln_f_) ln_f_->set_precision_profile(profile);
-        lm_head_.set_precision_profile(profile);
+        lm_head_->set_precision_profile(profile);
         for (auto& b : blocks_)
             b.set_precision_profile(profile);
         if (pos_encoder_) pos_encoder_->set_precision_profile(profile);
@@ -1121,7 +1152,7 @@ public:
         }
         if (ln_f_) { EX_TRY(r, ln_f_->init(engine)); }
         {
-            EX_TRY(r, lm_head_.init(engine));
+            EX_TRY(r, lm_head_->init(engine));
         }
         return {};
     }
@@ -1130,13 +1161,36 @@ public:
     {
         return collect_refs(token_emb_, pos_encoder_->parameters(),
                             collect_block_refs_(blocks_, &RAPTBlock::parameters),
-                            ln_f_->parameters(), lm_head_.parameters());
+                            ln_f_->parameters(), lm_head_->parameters());
     }
+
+    // 子层结构（部署格式的完整遍历；顺序 = 上面 `parameters()` 的拼接顺序）
+    [[nodiscard]] std::vector<Layer*> param_children() noexcept override
+    {
+        std::vector<Layer*> r;
+        r.reserve(blocks_.size() + 1);
+        for (auto& b : blocks_)
+            r.push_back(&b);
+        if (ln_f_) r.push_back(ln_f_.get());
+        r.push_back(lm_head_.get());
+        return r;
+    }
+
     std::vector<TensorRef> param_gradients() override
     {
         return collect_refs(grad_token_emb_, pos_encoder_->param_gradients(),
                             collect_block_refs_(blocks_, &RAPTBlock::param_gradients),
-                            ln_f_->param_gradients(), lm_head_.param_gradients());
+                            ln_f_->param_gradients(), lm_head_->param_gradients());
+    }
+
+    // 训练/推理双态：逐块与 final norm 下传（BatchNorm 双态在推理/评估路径必需）
+    void set_training(bool training) override
+    {
+        Layer::set_training(training);
+        for (auto& b : blocks_)
+            b.set_training(training);
+        if (ln_f_) ln_f_->set_training(training);
+        lm_head_->set_training(training);
     }
 
     void set_checkpoint_mode(bool enabled) override
@@ -1145,7 +1199,7 @@ public:
         for (auto& b : blocks_)
             b.set_checkpoint_mode(enabled);
         ln_f_->set_checkpoint_mode(enabled);
-        lm_head_.set_checkpoint_mode(enabled);
+        lm_head_->set_checkpoint_mode(enabled);
     }
 
     // 只释放 backward 中间激活（Layer::clear_cache 契约）。
@@ -1158,7 +1212,7 @@ public:
         for (auto& b : blocks_)
             b.clear_cache();
         ln_f_->clear_cache();
-        lm_head_.clear_cache();
+        lm_head_->clear_cache();
         checkpoint_inputs_.clear();
     }
 
@@ -1264,7 +1318,7 @@ public:
             }
         }
         EX_TRY(ln, ln_f_->forward(x));
-        return lm_head_.forward(*ln);
+        return lm_head_->forward(*ln);
     }
 
     [[nodiscard]] exstl::Result<Tensor> backward(const Tensor& grad_output) override
@@ -1273,7 +1327,7 @@ public:
         const std::size_t seq = seq_len_;
         const std::size_t batch = batch_size_;
 
-        EX_TRY(b_lm, lm_head_.backward(grad_output));
+        EX_TRY(b_lm, lm_head_->backward(grad_output));
         EX_TRY(b_ln, ln_f_->backward(*b_lm));
         Tensor grad_x = std::move(*b_ln);
 
@@ -1291,10 +1345,8 @@ public:
                                  "RAPTModel backward: checkpoint input missing");
                 EX_TRY(cr, blocks_[idx].forward_recompute(checkpoint_inputs_[seg]));
             }
-            auto br = blocks_[idx].backward(grad_x);
-            if (!br)
-                EX_FAIL("RAPTModel::backward: block " + std::to_string(idx) +
-                        " failed: " + br.error().message);
+            EX_TRY_MSG(br, "RAPTModel::backward: block " + std::to_string(idx),
+                       blocks_[idx].backward(grad_x));
             grad_x = std::move(*br);
             // 重算/恢复出来的激活用后即释放，避免跨块累积（否则抵消省显存收益）
             if (checkpoint_every_ > 0 || activation_offload_) blocks_[idx].clear_cache();
@@ -1358,7 +1410,7 @@ public:
                 h = std::move(*r);
             }
             EX_TRY(ln, ln_f_->forward(h));
-            EX_TRY(logits, lm_head_.forward(*ln));
+            EX_TRY(logits, lm_head_->forward(*ln));
             auto lm_v = nn::download_vector(engine, *logits);   // 宿主桥 D11
             EX_TRY_CHECK(lm_v);
             const std::size_t lm_cols = logits->cols();

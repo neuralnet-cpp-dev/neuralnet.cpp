@@ -1,9 +1,8 @@
 // ───────────────────────────────────────────────────────────────────────────
-//  fused_gpu_test — AOT 融合 shader GPU 数值验证（端到端）
+//  fused_gpu_test — 融合表达式 GPU 数值验证（端到端）
 //
 //  架构：表达式**只内联写在 Layer**；运行时 dsl::compute → GpuEngine::eval_expr
-//  查 .nnk 算子缓存 → miss 走 JIT 现编（libnn-kernelgen.so），P3 起不再有
-//  构建期 AOT 注册表（scan_exprs 收集链已删，docs/internal/35 P3/D4）。
+//  查 .nnk 算子缓存 → miss 走 JIT 现编（libnn-kernelgen.so）。
 //
 //  本测试验证真实路径：
 //    1. 内联表达式在 GPU 端经缓存/JIT 执行（fold/reduce/into/multi 四入口全覆盖）
@@ -161,8 +160,9 @@ int run_matmul_shapes(ComputeEngine& cpu, ComputeEngine& gpu)
                 {
                     auto gmx = gpu.to_matrix(*grx);
                     EX_EXIT(gmx, 1, "  [f16in] download fail\n");
-                    const Scalar ex = max_abs_diff(download(cpu, *crx), *gmx);
-                    const auto& csx = download(cpu, *crx).span();
+                    const Matrix cmx = download(cpu, *crx);
+                    const Scalar ex = max_abs_diff(cmx, *gmx);
+                    const auto csx = cmx.span();
                     const auto& gsx = gmx->span();
                     Scalar elx = 0;
                     for (std::size_t cc2 = 0; cc2 < c.N; ++cc2)
@@ -195,9 +195,10 @@ int run_matmul_shapes(ComputeEngine& cpu, ComputeEngine& gpu)
             {
                 auto gm16 = gpu.to_matrix(*gr16);
                 EX_EXIT(gm16, 1, "  [f16] download fail\n");
-                const Scalar e16 = max_abs_diff(download(cpu, *cr16), *gm16);
+                const Matrix cm16 = download(cpu, *cr16);
+                const Scalar e16 = max_abs_diff(cm16, *gm16);
                 const bool ok16 = e16 < 5e-3f;
-                const auto& cs16 = download(cpu, *cr16).span();
+                const auto cs16 = cm16.span();
                 const auto& gs16 = gm16->span();
                 Scalar el16 = 0;
                 for (std::size_t cc = 0; cc < c.N; ++cc)
@@ -234,10 +235,11 @@ int run_matmul_shapes(ComputeEngine& cpu, ComputeEngine& gpu)
         }
         auto gm = gpu.to_matrix(*gr);
         EX_EXIT(gm, 1, "  [shapes] download fail\n");
-        const Scalar err = max_abs_diff(download(cpu, *cr), *gm);
+        const Matrix cm = download(cpu, *cr);
+        const Scalar err = max_abs_diff(cm, *gm);
         const bool ok = err < 1e-3f;
         // 打印最后两行的误差帮助定位尾行
-        const auto& cs = download(cpu, *cr).span();
+        const auto cs = cm.span();
         const auto& gs = gm->span();
         const std::size_t rows = c.M, cols = c.N;
         Scalar el = 0, eb = 0;
@@ -335,7 +337,7 @@ int run_swiglu(ComputeEngine& cpu, ComputeEngine& gpu)
 
 // ── GeLU forward/backward：GPU（单表达式 DSL 融合 shader）vs CPU ─────────
 // forward:  x / (1 + exp(-βx))；backward: grad_out * s*(1 + βx*(1-s))。
-// GPU 走融合 shader（scan 已收集 GeLU 结构），CPU 走 eval_cpu，二者应一致。
+// GPU 走融合 shader（按结构 key 现编并缓存），CPU 走 eval_cpu，二者应一致。
 int run_gelu(ComputeEngine& cpu, ComputeEngine& gpu)
 {
     const std::size_t R = 6, C = 9;   // 结构不依赖形状（JIT 按结构 key 现编）
@@ -388,7 +390,7 @@ int run_gelu(ComputeEngine& cpu, ComputeEngine& gpu)
 // ── Softmax forward/backward：GPU（行归约融合 shader）vs CPU ───────────
 // forward:  exp(x - row_max) / row_sum(exp(x - row_max))
 // backward: out * (grad - row_dot(out * grad))
-// 归约融合 shader 未命中（未扫描）时 GPU 端 eval_expr 硬报错。
+// GPU 端执行失败（现编/缓存加载错误）时 eval_expr 硬报错。
 int run_softmax(ComputeEngine& cpu, ComputeEngine& gpu)
 {
     const std::size_t R = 6, C = 9;   // 结构不依赖形状（JIT 按结构 key 现编）
@@ -443,7 +445,7 @@ int run_softmax(ComputeEngine& cpu, ComputeEngine& gpu)
 
 // ── 归一化层通用：GPU（归约融合 shader）vs CPU ────────────────────────
 // 驱动同一个 Layer（RMSNorm/LayerNorm）在 CPU 与 GPU 引擎上，对比
-// forward/backward 输出。未命中融合 shader 时 GPU 端 eval_expr 硬报错。
+// forward/backward 输出。GPU 侧执行失败（JIT 现编/缓存加载错误）时硬报错。
 template <typename NormT> int run_norm(const char* name, ComputeEngine& cpu, ComputeEngine& gpu)
 {
     const std::size_t F = 8, B = 5;
@@ -497,8 +499,8 @@ template <typename NormT> int run_norm(const char* name, ComputeEngine& cpu, Com
 }
 
 // ── matmul 融合：matmul(A,B)+bias+relu 单 kernel vs CPU ────────
-// DSL 折叠出前置 matmul 段（MatmulSpec）+ 尾逐元素链，GPU 命中 AOT 合成
-// 的 matmul 融合 shader（JIT 按同结构现编）；k（求和维度）是形状
+// DSL 折叠出前置 matmul 段（MatmulSpec）+ 尾逐元素链，GPU 按结构 key
+// 现编 matmul 融合 shader（`.nnk` 缓存）；k（求和维度）是形状
 // 参数不进 key：不同 K 共享同一融合 shader（mm_k push constant 运行时填充）。
 int run_matmul(ComputeEngine& cpu, ComputeEngine& gpu)
 {
@@ -756,12 +758,11 @@ int run_matmul_reduce(ComputeEngine& cpu, ComputeEngine& gpu)
     return (ok1 && ok2 && ok3 && ok4) ? 0 : 1;
 }
 
-// ── 运行期 JIT：未扫描表达式 → 引擎现编并执行（Phase 2；docs/internal/33）──
-// 构造一个任何 Layer 都不使用的表达式（x*y + 3），其 key **不在内嵌注册表**
-// （旧行为：闭合世界硬报错；fused_gpu_test 的 run_fallback 此前断言 GPU 必须
-// 返回错误）。Phase 2 起未命中走 JIT：引擎 dlopen libnn-kernelgen.so 现编
-// SPIR-V → 懒建 pipeline → 执行 → 持久化进 .nnk 缓存。本用例断言 GPU 侧
-// **成功**且结果与 CPU 参考一致（绝不静默回退 CPU——成功即证明走了融合 kernel）。
+// ── 运行期 JIT：任意表达式首次执行 → 引擎现编并执行（docs/internal/33）────
+// 构造一个 Layer 调用点不常见的表达式（x*y + 3），其 key 首次见到时缓存
+// 必 miss → 引擎 dlopen libnn-kernelgen.so 现编 SPIR-V → 懒建 pipeline →
+// 执行 → 持久化进 .nnk 缓存。本用例断言 GPU 侧**成功**且结果与 CPU 参考
+// 一致（绝不静默回退 CPU）。
 // 运行需 NN_KERNELGEN_PATH 指向 libnn-kernelgen.so（引擎 dlopen 搜索路径）。
 int run_fallback(ComputeEngine& cpu, ComputeEngine& gpu)
 {
@@ -781,13 +782,12 @@ int run_fallback(ComputeEngine& cpu, ComputeEngine& gpu)
     auto cr = nn::dsl::compute(cpu, nn::dsl::leaf(xt_cpu) * nn::dsl::leaf(yt_cpu) + three, R, C);
     EX_EXIT(cr, 1, "  CPU 求值失败: ");
 
-    // 未扫描表达式在 GPU 上经 **JIT 现编**成功（不再硬报错）。成功即证明走了融合 kernel
-    // （key 不在内嵌注册表）。
+    // 首次执行经 JIT 现编成功
     auto gr = nn::dsl::compute(gpu, nn::dsl::leaf(xt_gpu) * nn::dsl::leaf(yt_gpu) + three, R, C);
     if (!gr)
     {
-        std::cerr << "  未扫描表达式 JIT 现编/执行失败: " << gr.error().message << "\n";
-        std::cout << "[FAIL] 未扫描表达式 → JIT 现编并执行\n";
+        std::cerr << "  JIT 现编/执行失败: " << gr.error().message << "\n";
+        std::cout << "[FAIL] JIT 现编并执行\n";
         return 1;
     }
     auto gm = gpu.to_matrix(*gr);
@@ -795,12 +795,12 @@ int run_fallback(ComputeEngine& cpu, ComputeEngine& gpu)
     const Scalar err = max_abs_diff(download(cpu, *cr), *gm);
     const bool ok = err < 1e-4f;
     if (!ok) std::cerr << "  JIT 结果与 CPU 参考不一致 err=" << err << "\n";
-    std::cout << "[" << (ok ? "PASS" : "FAIL") << "] 未扫描表达式 → JIT 现编（结果与 CPU 一致）\n";
+    std::cout << "[" << (ok ? "PASS" : "FAIL") << "] JIT 现编（结果与 CPU 一致）\n";
     return ok ? 0 : 1;
 }
 
 // ── 归约表达式内联常量：CPU vs GPU（push-constant 固定头长度按形态算）─────
-// 结构（与 AOT 时代 dry-run 定义一致——收集链已删，P3）：
+// 结构：
 //   col_reduce_sum(select(x == col_broadcast(mx), 1, 0))
 // 该结构带**常量池**。⚠ GPU 侧 push-constant 固定头长度必须逐形态与
 //   生成器 PC 声明一致（逐元素 2 / 逐元素+matmul 5 / 归约 4 /
@@ -1524,7 +1524,7 @@ int run_f16_diamond(ComputeEngine& cpu, ComputeEngine& gpu)
 }
 
 // ── fold v1 分块状态归约：CPU vs GPU 对拍 ──────────────────────────────
-// 同 spec → 同 key → 命中 scan 收集的 fold shader；同分块(EXPR_FOLD_BLOCK)、
+// 同 spec → 同 key → 命中同一 `.nnk` fold kernel；同分块(EXPR_FOLD_BLOCK)、
 // 同指令序、每线程一行与 CPU 执行器逐指令同构 → rowmax 期望**逐位一致**；
 // rowsum/denom 给小容差（fp 加法结合序驱动差异 / exp 软硬件实现差异）。
 // K 族覆盖单列 / 非块整除 / 整除 / 尾块（EXPR_FOLD_BLOCK=128 边界两侧——
@@ -1606,8 +1606,8 @@ int run_fold_gpu(ComputeEngine& cpu, ComputeEngine& gpu)
 }
 
 // ── attention fold（v2 双域）GPU 对拍 ──────────────────────────────
-// 与 scan 登记的 spec 同源（vec_state_len 不进 key——形状参数经 PC
-// vector_out 槽填充，dk 族登记是同 key 去重）；v2 与 CPU 执行器同分块/
+// 与 fold 构造方（compute_layer_attention.hpp）同一 spec（vec_state_len 不进
+// key——形状参数经 PC vector_out 槽填充，同结构去重）；v2 与 CPU 执行器同分块/
 // 同指令序——max 类逐位；sum/vecacc 类 GPU 蝶形结合序异于 CPU 串行、exp
 // 软硬件有差 → 走容差 1e-4（非全逐位）。
 // 覆盖 mm 段/5 掩码/vecacc/向量域 finalize/dispatch(ceil(rows/NR))、
@@ -1759,7 +1759,7 @@ int run_fold_attn_gpu(ComputeEngine& cpu, ComputeEngine& gpu)
 int main()
 {
     std::cout << "========================================\n"
-              << "  AOT 融合 shader GPU 数值验证（端到端）\n"
+              << "  融合表达式 GPU 数值验证（端到端）\n"
               << "========================================\n";
     auto cpu_engine = nn::create_cpu_engine();
     if (!cpu_engine)

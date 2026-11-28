@@ -29,6 +29,7 @@
 #include <exstl/errors.hpp>      // exstl::Result（read_kv）
 #include <kvrec/kvrecord.hpp>  // kvrec::KeyValueRecord（write_kv/read_kv）
 
+#include <neuralnet.cpp/precision.hpp>   // WeightQuant / weight_quant_name
 #include "tensor_schema.hpp"
 
 namespace nn
@@ -105,22 +106,10 @@ enum class NormPlace : uint32_t
     }
 }
 
-// ── 权重三值量化（docs/internal/21-quantized-weights.md §4.7）──────────
-// 描述"这个模型的线性层是不是 BitLinear（三值权重 1.58-bit + STE）"。
-//   None  = 普通 Linear（f32/f16 权重）
-//   T1_58 = BitLinear（param=T1_58；latent 仍 f32，量化缓冲是派生物、不落盘）
-//
-// **缺键 → None**：旧模型文件（没有 weight_quant 键）读回 None，
-// 参数条数/顺序不变 → 无需升 MODEL_VERSION，与 norm_place 的缺键处理同款。
-enum class WeightQuant : uint32_t
-{
-    None = 0,
-    T1_58 = 1,
-};
-
-// WeightQuant → CLI/日志/序列化用短名（唯一命名口径；与 Precision::T1_58 同词法）
-[[nodiscard]] inline const char* weight_quant_name(WeightQuant q) noexcept
-{ return q == WeightQuant::T1_58 ? "t1_58" : "none"; }
+// ── 权重三值量化：`WeightQuant` / `weight_quant_name` 的**定义**在
+// precision.hpp（精度词汇头）——L2 层基类也要用这个词，本头只是它的消费者。
+// 语义（docs/internal/21-quantized-weights.md §4.7）与"缺键 → None"的旧文件
+// 兼容口径同样记在那里的枚举注释上。
 
 // ── 旧文件数值 type（仅作向下回落识别；规格判别符 = ModelSpecBase::type_name）──
 // 规格对象不再持有本枚举：新文件的 `type` 键写**类型名字符串**（如 "GPT"），
@@ -457,6 +446,9 @@ struct ModelSpec
 // ── 自定义模型类型注册表（#26 开放扩展点）────────────────────────────────
 // 内建类型直通 `make_spec_by_name`；自定义域 `register_type("MyNet", …)` 后，
 // 文件 `type="MyNet"` 即可读回 —— 加新模型不改本头任何 switch。
+// 进程级单例（静态局部）：注册是进程范围内的隐式副作用，同名类型后注册者覆盖
+// 先注册者。需要隔离的场景（并行测试、多引擎宿主）请各自用唯一类型名，或直接
+// 持有 Factory 自行分派，不要依赖跨组件共享的注册顺序。
 class ModelRegistry
 {
 public:

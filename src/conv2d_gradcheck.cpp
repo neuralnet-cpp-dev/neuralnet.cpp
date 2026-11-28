@@ -5,7 +5,7 @@
 //         forward : Z = matmul(W, im2col(x)) + b（matmul 段融合行广播偏置）
 //         backward: grad_w += matmul(gZ, col^T)（matmul 段融合原地累加）
 //                   grad_b += row_sum(gZ)
-//       这两条路径是 AOT 融合 shader 结构，必须两引擎都验证（--gpu）。
+//       这两条路径在 GPU 上走运行期 JIT 现编的融合 kernel，必须两引擎都验证（--gpu）。
 //
 // 用法：conv2d_gradcheck [--gpu]
 // ─────────────────────────────────────────────────────────────────────────
@@ -194,9 +194,11 @@ int main(int argc, char* argv[])
     Matrix gw_ref, gb_ref;
     ref.bwd(gm, gw_ref, gb_ref);
     auto gw = eng.to_matrix(conv.param_gradients()[0].get());
+    EX_EXIT(gw, 1, "  grad_w 下载失败: ");
+    report("grad_w", *gw, gw_ref);
     auto gb = eng.to_matrix(conv.param_gradients()[1].get());
-    if (gw) report("grad_w", *gw, gw_ref);
-    if (gb) report("grad_b", *gb, gb_ref);
+    EX_EXIT(gb, 1, "  grad_b 下载失败: ");
+    report("grad_b", *gb, gb_ref);
 
     std::cout << "----------------------------------------\n";
     std::cout << "  结果: " << (failures == 0 ? "✅ 全部通过" : "❌ 存在失败") << "\n";

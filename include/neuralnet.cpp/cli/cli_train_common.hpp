@@ -5,7 +5,7 @@
 //   --epochs <n>            训练轮数（正整数）
 //   --lr <lr>               学习率
 //   --batch-size <n>        批大小（正整数）
-//   --optimizer <name>      优化器：sgd/sgd_momentum/adam/adamw/muon
+//   --optimizer <name>      优化器：名单与校验见 compute_optimizer.hpp 的 kOptimizerTable
 //   --weight-decay <w>      AdamW 权重衰减系数
 //   --min-lr <lr>           余弦退火最低学习率
 //   --warmup-epochs <n>     线性预热轮数
@@ -37,6 +37,7 @@
 
 #include "neuralnet.cpp/core_config.hpp"      // nn::Scalar
 #include <exstl/errors.hpp>  // exstl::parse_number
+#include "neuralnet.cpp/compute_optimizer.hpp"  // nn::find_optimizer / optimizer_names
 #include "neuralnet.cpp/cli/cli_gpu_option.hpp"
 
 namespace nn::cli
@@ -114,11 +115,11 @@ inline bool parse_train_common_args(int argc, char* argv[], int& i, TrainCommonA
     if (arg == "--optimizer" && i + 1 < argc)
     {
         cfg.optimizer = argv[++i];
-        if (cfg.optimizer != "sgd" && cfg.optimizer != "sgd_momentum" && cfg.optimizer != "adam" &&
-            cfg.optimizer != "adamw" && cfg.optimizer != "muon")
+        // RV-04：校验与文案都查 kOptimizerTable（唯一真源），本头不维护第二份白名单
+        if (nn::find_optimizer(cfg.optimizer) == nullptr)
         {
             std::cerr << "未知优化器: " << cfg.optimizer
-                      << "，可选: sgd, sgd_momentum, adam, adamw, muon\n";
+                      << "，可选: " << nn::optimizer_names(", ") << "\n";
             std::exit(1);
         }
         return true;

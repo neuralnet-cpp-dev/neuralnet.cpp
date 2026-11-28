@@ -2,11 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <iostream>
 #include <limits>
 #include <memory>
-#include <random>
 #include <vector>
 
 #include "compute_layer_base.hpp"
@@ -120,7 +117,7 @@ public:
         // 计算精度 = p_.compute（in-place 累加的目标精度 = grad_w_ 的存储精度，
         // compute_into 无需 P：§8.3 in-place 存储精度不可变）
         // grad_input = W^T × grad_output：纯 matmul 段（无尾链），由 dsl::compute
-        // 直写（scan 的 Linear backward dry-run 自动登记该结构）。
+        // 直写（GPU 首次执行时按结构 key 现编 GLSL 并写 `.nnk` 缓存）。
         auto grad_input = dsl::compute(engine, dsl::matmul(w_, grad_output, true, false),
                                        p_.compute);   // (K, N) 由表达式推导
         EX_TRY_CHECK(grad_input);
@@ -456,8 +453,10 @@ public:
 //             mean_gn = (1/F) * Σ_f gy_norm            (col_reduce_sum + scale)
 //             std_inv 从 x 重算（mean/var 两条链式 ColSum，不缓存）
 //             grad_x = (gy - mean_g - normalized*mean_gn) * std_inv
-//             grad_gamma += Σ_b gy_norm                (row_reduce_sum)
-//             grad_beta += Σ_b grad_out                (row_reduce_sum)
+//             grad_gamma += Σ_b grad_out ⊙ normalized     (row_reduce_sum)
+//             grad_beta += Σ_b grad_out                    (row_reduce_sum)
+//   （γ 只是 out 的线性因子：∂L/∂γ = Σ_b grad_out·normalized，梯度表达式里不再
+//     乘 γ；gy = grad_out·γ 只参与 mean_g/mean_gn 两条链。）
 // ══════════════════════════════════════════════════════════════════════════
 class LayerNorm final : public Layer
 {
@@ -584,8 +583,8 @@ public:
             p_.stable);
         EX_TRY_CHECK(grad_x);
 
-        // 2. grad_gamma += row_reduce_sum(gy ⊙ normalized) → (F,1)
-        //    （∂L/∂γ_f = Σ_b gy·n：γ 是 out 的线性因子，导数不含 γ）
+        // 2. grad_gamma += row_reduce_sum(grad_out ⊙ normalized) → (F,1)
+        //    （∂L/∂γ_f = Σ_b grad_out·n：γ 是 out 的线性因子，导数不含 γ）
         auto gg = dsl::compute_reduce(
             engine, dsl::row_reduce_sum(dsl::leaf(grad_output) * dsl::leaf(normalized_cache_)), F,
             B, p_.stable);
@@ -622,7 +621,9 @@ public:
 //             m        = (1/F) * Σ_f gy_norm       (col_reduce_sum + scale)
 //             rms_inv  从 x 重算（ColSum(x²)，不缓存）
 //             grad_x   = (gy - m*normed) * rms_inv (broadcast_col Mul + Sub + Mul)
-//             grad_gamma += row_reduce_sum(gy_norm) (row_reduce_sum)
+//             grad_gamma += Σ_b grad_out ⊙ normed   (row_reduce_sum)
+//   （γ 只是 out 的线性因子：∂L/∂γ = Σ_b grad_out·normed，梯度表达式里不再乘 γ；
+//     gy = grad_out·γ 只参与 m 的归约。）
 // ══════════════════════════════════════════════════════════════════════════
 class RMSNorm final : public Layer
 {
@@ -712,7 +713,7 @@ public:
     //   m        = col_reduce_sum(gy ⊙ normed) * invF
     //   grad_x   = (gy - m*normed) * rms_inv   —— 单个 dsl::compute
     //             （2 归约指令 + 全网格尾，纯 col 轴）
-    //   grad_gamma += row_reduce_sum(gy ⊙ normed)（row 归约 + 累加两步保留）
+    //   grad_gamma += row_reduce_sum(grad_out ⊙ normed)（row 归约 + 累加两步保留）
     [[nodiscard]] exstl::Result<Tensor> backward(const Tensor& grad_output) override
     {
         ComputeEngine& engine = engine_ref();
@@ -732,8 +733,8 @@ public:
             dsl::compute(engine, (gy - m * dsl::leaf(normed_cache_)) * sinv, F, B, p_.stable);
         EX_TRY_CHECK(grad_x);
 
-        // 2. grad_gamma += row_reduce_sum(gy ⊙ normed) → (F,1)
-        //    （∂L/∂γ_f = Σ_b gy·n：γ 是 out 的线性因子，导数不含 γ）
+        // 2. grad_gamma += row_reduce_sum(grad_out ⊙ normed) → (F,1)
+        //    （∂L/∂γ_f = Σ_b grad_out·n：γ 是 out 的线性因子，导数不含 γ）
         auto gg = dsl::compute_reduce(
             engine, dsl::row_reduce_sum(dsl::leaf(grad_output) * dsl::leaf(normed_cache_)), F, B,
             p_.stable);
@@ -856,7 +857,12 @@ public:
     }
 
     // 训练/推理双态切换（Model::set_training → 本层）
-    void set_training(bool training) override { training_ = training; }
+    // 先调基类：它是"逐子层广播"的统一入口（本层今天无子层，但约定先调再记状态）。
+    void set_training(bool training) override
+    {
+        Layer::set_training(training);
+        training_ = training;
+    }
 
     void clear_cache() override
     {
@@ -1110,5 +1116,18 @@ private:
     if (quant == WeightQuant::T1_58)
         return std::make_unique<BitLinear>(in_features, out_features, inference_only);
     return std::make_unique<Linear>(in_features, out_features);
+}
+
+// ── 激活层工厂：按 ActivationType 创建 GeLU / SwiGLU / ReLU2GLU ──────────
+// 与 make_norm_layer/make_linear_layer 同一先例：复合层（FeedForward）用运行期
+// 开关选激活类型，成员类型统一为 `std::unique_ptr<Layer>`（forward/backward
+// 不再各自 if-else 分派）。d_ff 只对门控激活（SwiGLU/ReLU2GLU 的 split/merge）
+// 有意义，GeLU 恒等忽略。
+[[nodiscard]] inline std::unique_ptr<Layer> make_activation_layer(ActivationType activation,
+                                                                 std::size_t d_ff)
+{
+    if (activation == ActivationType::SwiGLU) return std::make_unique<SwiGLU>(d_ff);
+    if (activation == ActivationType::ReLU2) return std::make_unique<ReLU2GLU>(d_ff);
+    return std::make_unique<GeLU>();
 }
 } // namespace nn

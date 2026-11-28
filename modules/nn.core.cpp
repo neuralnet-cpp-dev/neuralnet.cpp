@@ -69,6 +69,8 @@ export namespace nn {
     using nn::sha256_hex;
     using nn::write_pod;
     using nn::write_pod_span;
+    // nn::detail 是内部实现细节（库外不承诺兼容）；此处仅为与 include 面等价的
+    // 镜像——既有测试按该路径引用，故保留导出。
     namespace detail {
         using nn::detail::Sha256State;
         using nn::detail::float_to_half_bits;

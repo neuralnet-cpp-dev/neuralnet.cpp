@@ -45,6 +45,7 @@ void test_row_sum_broadcast()
 
     auto out = dsl::compute(eng, dsl::leaf(x) / dsl::row_reduce_sum(x), R, C);
     CHECK(out.has_value(), "row_sum_broadcast: compute failed");
+    if (!out) return;
 
     // 参考：out[r][c] = x[r][c] / Σ_c x[r][c]
     nn::Matrix ref(R, C);
@@ -72,6 +73,7 @@ void test_row_max_shift()
 
     auto out = dsl::compute(eng, dsl::leaf(x) - dsl::row_reduce_max(x), R, C);
     CHECK(out.has_value(), "row_max_shift: compute failed");
+    if (!out) return;
 
     nn::Matrix ref(R, C);
     const nn::Matrix xm = download(eng, x);
@@ -102,6 +104,7 @@ void test_softmax_mixed()
                 dsl::row_reduce_sum(dsl::exp(dsl::leaf(x) - dsl::row_reduce_max(x)));
     auto out = dsl::compute(eng, expr, R, C);
     CHECK(out.has_value(), "softmax_mixed: compute failed");
+    if (!out) return;
 
     nn::Matrix ref(R, C);
     const nn::Matrix xm = download(eng, x);
@@ -132,6 +135,7 @@ void test_reduce_instr_output()
     // 纯归约指令：row_sum(exp(x))，输出 (rows,1) 向量广播到 (rows,cols)
     auto out = dsl::compute(eng, dsl::row_reduce_sum(dsl::exp(dsl::leaf(x))), R, C);
     CHECK(out.has_value(), "reduce_instr_output: compute failed");
+    if (!out) return;
 
     nn::Matrix ref(R, C);
     const nn::Matrix xm = download(eng, x);
@@ -158,6 +162,7 @@ void test_col_max_broadcast()
 
     auto out = dsl::compute(eng, dsl::leaf(x) * dsl::col_reduce_max(x), R, C);
     CHECK(out.has_value(), "col_max_broadcast: compute failed");
+    if (!out) return;
 
     nn::Matrix ref(R, C);
     const nn::Matrix xm = download(eng, x);
@@ -185,6 +190,7 @@ void test_reduce_of_reduce_view()
     // col_sum(x) 为归约视图 (1,C)；row_sum(该视图) 为归约指令 → 全局和
     auto out = dsl::compute(eng, dsl::row_reduce_sum(dsl::col_reduce_sum(x)), R, C);
     CHECK(out.has_value(), "reduce_of_reduce_view: compute failed");
+    if (!out) return;
 
     const nn::Matrix xm = download(eng, x);
     float total = 0.0f;
@@ -211,6 +217,7 @@ void test_reduce_with_scalar()
     auto out =
         dsl::compute(eng, dsl::leaf(x) - (dsl::row_reduce_sum(x) * nn::dsl::ConstLeaf{inv}), R, C);
     CHECK(out.has_value(), "reduce_with_scalar: compute failed");
+    if (!out) return;
 
     nn::Matrix ref(R, C);
     const nn::Matrix xm = download(eng, x);

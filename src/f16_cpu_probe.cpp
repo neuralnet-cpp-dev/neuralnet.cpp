@@ -1,6 +1,6 @@
 // ── f16_cpu_probe — CPU f16 组件级探针（分阶段定位数值故障）───────────────
 // 目的：把 profile_f16 下的数值异常（非有限值 / 轨迹发散）拆到具体 Layer/原语。
-// 编译：CMake app 目标 f16_cpu_probe；亦可纯 CPU 独立编译（不经 AOT 管线）：
+// 编译：CMake app 目标 f16_cpu_probe；亦可纯 CPU 独立编译（无 GPU/Vulkan 依赖）：
 //   clang++ -std=c++26 -O1 -fno-exceptions -fexperimental-library -Wno-pass-failed -Iinclude src/f16_cpu_probe.cpp -o build/f16_cpu_probe.exe
 // 每个阶段执行前打印标记（flush），崩溃时能直接看到断点位置。
 #include <exstl/error_macros.hpp>
@@ -270,9 +270,10 @@ int main()
             std::printf("    init FAIL\n");
             return 1;
         }
-        auto opt = nn::create_optimizer("adam", ad, ln.parameters(), ln.param_gradients(), 1e-3f,
-                                        0.0f, prof_f);
-        EX_EXIT(opt, 1, "    create_optimizer FAIL\n");
+        auto opt_r = nn::create_optimizer("adam", ad, ln.parameters(), ln.param_gradients(), 1e-3f,
+                                          0.0f, prof_f);
+        EX_EXIT(opt_r, 1, "    create_optimizer FAIL\n");
+        std::unique_ptr<nn::Optimizer>& opt = *opt_r;
         for (int s = 0; s < 3; ++s)
         {
             auto x16 = ad.from_matrix(rnd(D, TOTAL, 100 + (unsigned)s));
@@ -370,14 +371,15 @@ int main()
                 std::printf("    from_matrix FAIL\n");
                 return 1;
             }
-            auto opt = nn::create_optimizer("adamw", ad, mr->parameters(), mr->param_gradients(),
-                                            3e-3f, 0.0f, cs.prof);
-            if (!opt)
+            auto opt_r = nn::create_optimizer("adamw", ad, mr->parameters(), mr->param_gradients(),
+                                              3e-3f, 0.0f, cs.prof);
+            if (!opt_r)
             {
                 std::printf("    optimizer FAIL\n");
                 ++g_bad;
                 continue;
             }
+            std::unique_ptr<nn::Optimizer>& opt = *opt_r;
             nn::CrossEntropyLoss ce;
             ce.set_precision_profile(cs.prof);
             for (int s = 0; s < 6; ++s)

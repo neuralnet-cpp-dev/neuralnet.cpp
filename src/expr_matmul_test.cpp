@@ -59,7 +59,7 @@ nn::Tensor ref_matmul_bias_relu(nn::ComputeEngine& e, const nn::Tensor& A, const
                                 const nn::Tensor& bias)
 {
     auto m = e.matmul(A, B, false, false);
-    nn::Tensor t = add_bias(e, *m, bias);
+    nn::Tensor t = add_bias(e, EX_UNWRAP(m, "ref: eng.matmul"), bias);
     nn::Matrix tm = download(e, t);
     auto sp = tm.span();
     for (auto& v : sp)
@@ -90,8 +90,8 @@ void test_pure_matmul()
         CHECK(false, "纯 matmul eval_expr 失败");
         return;
     }
-    auto ref = eng.matmul(A, B, false, false);
-    check_close(eng, *r, *ref, "纯 matmul：eval_expr == 独立 matmul", g_fail);
+    const nn::Tensor ref = EX_UNWRAP(eng.matmul(A, B, false, false), "纯 matmul 参考 matmul 失败");
+    check_close(eng, *r, ref, "纯 matmul：eval_expr == 独立 matmul", g_fail);
 }
 
 // ── 2) matmul + bias（matmul 段 + 尾逐元素链 Add）───────────────────────
@@ -123,7 +123,9 @@ void test_matmul_bias()
         CHECK(false, "matmul+bias eval_expr 失败");
         return;
     }
-    auto ref = add_bias(eng, *eng.matmul(A, B, false, false), bias);
+    auto ref =
+        add_bias(eng, EX_UNWRAP(eng.matmul(A, B, false, false), "matmul+bias 参考 matmul 失败"),
+                 bias);
     check_close(eng, *r, ref, "matmul+bias：eval_expr == 参考", g_fail);
 
     // DSL 路径：dsl::matmul(A,B) + bias
@@ -146,7 +148,7 @@ void test_matmul_bias_relu()
     const nn::Tensor B = make_tensor(eng, K, N, 0.1f, -0.02f);
     const nn::Tensor bias = make_tensor(eng, M, N, -0.4f, 0.03f);
 
-    // DSL：max(matmul(A,B) + bias, 0) —— canonicalize 后与 scan 端一致
+    // DSL：max(matmul(A,B) + bias, 0) —— canonicalize 后与直接构造的 spec 一致
     auto r = nn::dsl::compute(eng, dsl::max(dsl::matmul(A, B) + dsl::leaf(bias), Scalar{0}), M, N);
     if (!r)
     {
@@ -198,7 +200,9 @@ void test_transpose_variants()
             CHECK(false, "transpose variant eval_expr 失败");
             return std::string{};
         }
-        auto ref = add_bias(eng, *eng.matmul(A, B, trA, trB), bias);
+        auto ref =
+            add_bias(eng, EX_UNWRAP(eng.matmul(A, B, trA, trB), "transpose 参考 matmul 失败"),
+                     bias);
         check_close(eng, *r, ref,
                     trA && trB
                         ? "matmul(A^T,B^T)+bias == 参考"
@@ -283,7 +287,8 @@ void test_key_shape_invariance()
         CHECK(false, "K=8 求值失败");
         return;
     }
-    auto ref = add_bias(eng, *eng.matmul(A, B, false, false), bias);
+    auto ref =
+        add_bias(eng, EX_UNWRAP(eng.matmul(A, B, false, false), "K=8 参考 matmul 失败"), bias);
     check_close(eng, *r, ref, "K=8 求值 == 参考（k 只影响形状，不影响结构）", g_fail);
 }
 
@@ -315,9 +320,10 @@ void test_matmul_reduce_instr()
         return;
     }
     CHECK(r->rows() == M && r->cols() == 1, "row_sum(matmul) 输出形状应为 (M,1)");
-    auto mm = eng.matmul(A, B, false, false);
-    auto ref = eng.row_reduce_sum(*mm);
-    check_close(eng, *r, *ref, "row_sum(matmul) == 参考 row_reduce_sum(matmul)", g_fail);
+    const nn::Tensor mm =
+        EX_UNWRAP(eng.matmul(A, B, false, false), "row_sum(matmul) 参考 matmul 失败");
+    const nn::Tensor ref = EX_UNWRAP(eng.row_reduce_sum(mm), "row_sum(matmul) 参考 row_reduce 失败");
+    check_close(eng, *r, ref, "row_sum(matmul) == 参考 row_reduce_sum(matmul)", g_fail);
 
     // 广播输出：eval_expr（非 vector_out）应广播归约结果
     auto rb = eng.eval_expr(s, std::vector<nn::Tensor>{A, B}, M, N);
@@ -328,7 +334,7 @@ void test_matmul_reduce_instr()
     }
     nn::Matrix refb_m(M, N);
     {
-        const nn::Matrix rrm = download(eng, *ref);
+        const nn::Matrix rrm = download(eng, ref);
         auto d = refb_m.span();
         const auto rr = rrm.span();
         for (std::size_t r = 0; r < M; ++r)
@@ -460,8 +466,9 @@ void test_dsl_pure_matmul()
         CHECK(false, "DSL 纯 matmul compute 失败");
         return;
     }
-    auto ref = eng.matmul(A, B, false, false);
-    check_close(eng, *r, *ref, "DSL 纯 matmul == 独立 matmul", g_fail);
+    const nn::Tensor ref =
+        EX_UNWRAP(eng.matmul(A, B, false, false), "DSL 纯 matmul 参考 matmul 失败");
+    check_close(eng, *r, ref, "DSL 纯 matmul == 独立 matmul", g_fail);
 }
 
 } // namespace

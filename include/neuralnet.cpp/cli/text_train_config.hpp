@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
@@ -30,6 +31,7 @@
 #include <exstl/errors.hpp>        // exstl::parse_number
 #include "neuralnet.cpp/compute_optimizer.hpp"  // nn::find_optimizer / optimizer_names
 #include "neuralnet.cpp/domain_gpt.hpp"         // GPT_* 默认形状
+#include "neuralnet.cpp/lr_scheduler.hpp"       // nn::is_known_lr_schedule / lr_schedule_names
 #include "neuralnet.cpp/model_spec.hpp"         // PosEncodingType / ActivationType / NormType
 #include "neuralnet.cpp/precision.hpp"          // nn::Precision / PrecisionProfile
 #include "neuralnet.cpp/text_train_config.hpp"  // nn::TextTrainConfig（配方唯一真源）
@@ -115,8 +117,8 @@ inline void print_text_train_usage(const char* prog)  // inline：同 parse_text
 
     help.section("学习率调度");
     help.opt("--lr-schedule <type>",
-             "学习率调度: fixed/cosine/step_cosine (默认: fixed)\ncosine: 余弦退火 (epoch 级)，lr "
-             "从初始值衰减到 min-lr\nstep_cosine: 余弦退火 (step "
+             "学习率调度: fixed/cosine/multistep/step_cosine (默认: fixed)\ncosine: 余弦退火 (epoch 级)，lr "
+             "从初始值衰减到 min-lr\nmultistep: 每过一个 milestone 乘一次 gamma\nstep_cosine: 余弦退火 (step "
              "级)，按单个训练步预热+退火，\n适合每 epoch 步数很多的场景 (如大语料)");
     help.opt("--warmup-epochs <n>", "线性预热轮数 (默认: 0，仅 cosine)");
     help.opt("--warmup-steps <n>", "线性预热步数 (默认: 0，仅 step_cosine)");
@@ -291,6 +293,411 @@ precision_offload_combo_error(const TrainConfig& cfg)
                        "  请改用 --checkpoint-every，或把精度改回 f16/f32。\n");
 }
 
+// ══ 取值与解析子例程 ══════════════════════════════════════════════════════
+// 各族的解析分支由 `parse_text_train_*_flags` 承载，主函数只做「登记 → 分发 →
+// 收尾校验」。族间 flag 名互不重叠，故分发顺序不改变语义；每族返回 true 表示
+// 已消费（i 已递增到本次消费的最后一个 argv 索引）。
+//
+// 取值一律经下面两个 helper：缺值与「未知参数」分开报，免得「--save 后面没跟
+// 路径」被说成「未知参数」而误导排错。
+//
+// 这些子例程是本头的解析内部件，不进模块导出面（对外入口只有
+// `parse_text_train_args` 与 `print_text_train_usage`）。
+
+// 取 flag 的取值。缺值即报错退出（不动 i —— 缺值时本就没有可消费的下一个 token）。
+[[nodiscard]] inline std::string_view text_train_take_value(int argc, char* argv[], int& i,
+                                                            std::string_view flag)
+{
+    if (i + 1 >= argc)
+    {
+        std::cerr << "参数 " << flag << " 缺少取值\n使用 --help 查看用法\n";
+        std::exit(1);
+    }
+    return argv[++i];
+}
+
+// 数值取值 + 解析。invalid_token = true 时解析失败回显原始 token，否则回显解析器
+// 消息（两种文案都在用：前者是早期写法，脚本按文案匹配时不能变）。
+template <typename T>
+[[nodiscard]] inline T text_train_number(int argc, char* argv[], int& i, std::string_view flag,
+                                         bool invalid_token = false)
+{
+    const std::string_view raw = text_train_take_value(argc, argv, i, flag);
+    auto v = exstl::parse_number<T>(raw);
+    if (!v)
+    {
+        std::cerr << "无效 " << flag << ": "
+                  << (invalid_token ? std::string(raw) : v.error().message) << "\n";
+        std::exit(1);
+    }
+    return *v;
+}
+
+// ── 入口 / 模型文件（保存路径、恢复路径、恢复起点）─────────────────────
+inline bool parse_text_train_entry_flags(int argc, char* argv[], int& i, TrainConfig& cfg)
+{
+    const std::string_view arg = argv[i];
+    if (arg == "--save")
+    {
+        cfg.save_path = std::string(text_train_take_value(argc, argv, i, arg));
+        return true;
+    }
+    if (arg == "--resume")
+    {
+        cfg.resume_path = std::string(text_train_take_value(argc, argv, i, arg));
+        cfg.load_existing = true;
+        return true;
+    }
+    if (arg == "--resume-epoch")
+    {
+        const int v = text_train_number<int>(argc, argv, i, arg, /*invalid_token=*/true);
+        if (v < 0)
+        {
+            std::cerr << "无效 --resume-epoch: " << argv[i] << "\n";
+            std::exit(1);
+        }
+        cfg.start_epoch = v;
+        return true;
+    }
+    if (arg == "--resume-step")
+    {
+        cfg.start_step =
+            text_train_number<std::size_t>(argc, argv, i, arg, /*invalid_token=*/true);
+        return true;
+    }
+    return false;
+}
+
+// ── 数据 / 批次（batch 与窗口网格）──────────────────────────────────────
+inline bool parse_text_train_data_flags(int argc, char* argv[], int& i, TrainConfig& cfg)
+{
+    const std::string_view arg = argv[i];
+    if (arg == "--batch-size")
+    {
+        const std::size_t v = text_train_number<std::size_t>(argc, argv, i, arg);
+        if (v == 0)
+        {
+            std::cerr << "--batch-size 必须 >= 1\n";
+            std::exit(1);
+        }
+        cfg.batch_size = v;
+        return true;
+    }
+    if (arg == "--accum-steps")
+    {
+        const std::size_t v = text_train_number<std::size_t>(argc, argv, i, arg);
+        if (v == 0)
+        {
+            std::cerr << "--accum-steps 必须 >= 1\n";
+            std::exit(1);
+        }
+        cfg.accum_steps = v;
+        return true;
+    }
+    if (arg == "--seq-len")
+    {
+        cfg.seq_len = text_train_number<std::size_t>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--stride")
+    {
+        cfg.stride = text_train_number<std::size_t>(argc, argv, i, arg);
+        return true;
+    }
+    return false;
+}
+
+// ── 优化器与超参 ───────────────────────────────────────────────────────
+inline bool parse_text_train_optimizer_flags(int argc, char* argv[], int& i, TrainConfig& cfg)
+{
+    const std::string_view arg = argv[i];
+    if (arg == "--lr")
+    {
+        cfg.lr = text_train_number<Scalar>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--optimizer")
+    {
+        cfg.optimizer_name = std::string(text_train_take_value(argc, argv, i, arg));
+        // RV-04：校验查表（唯一真源）——不再维护第二份硬编码白名单
+        if (nn::find_optimizer(cfg.optimizer_name) == nullptr)
+        {
+            std::cerr << "未知优化器: " << cfg.optimizer_name
+                      << "，可选: " << nn::optimizer_names(", ") << "\n";
+            std::exit(1);
+        }
+        return true;
+    }
+    if (arg == "--weight-decay")
+    {
+        cfg.weight_decay = text_train_number<Scalar>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--beta1" || arg == "--beta2")
+    {
+        // 解析失败与越界共用同一条文案（sgd 家族与 muon 不看这两个值，越界即用户误用）
+        const auto v = exstl::parse_number<Scalar>(text_train_take_value(argc, argv, i, arg));
+        if (!v || *v <= 0 || *v >= 1)
+        {
+            std::cerr << arg << " 须在 (0, 1) 区间内\n";
+            std::exit(1);
+        }
+        (arg == "--beta1" ? cfg.beta1 : cfg.beta2) = *v;
+        return true;
+    }
+    if (arg == "--max-norm")
+    {
+        cfg.max_norm = text_train_number<Scalar>(argc, argv, i, arg);
+        return true;
+    }
+    return false;
+}
+
+// ── 模型结构（架构 / 形状 / 位置编码 / 激活 / 归一化）────────────────────
+inline bool parse_text_train_model_flags(int argc, char* argv[], int& i, TrainConfig& cfg)
+{
+    const std::string_view arg = argv[i];
+    if (arg == "--model")
+    {
+        cfg.model_type = std::string(text_train_take_value(argc, argv, i, arg));
+        if (cfg.model_type != "gpt" && cfg.model_type != "rapt")
+        {
+            std::cerr << "未知模型架构: " << cfg.model_type << ", 可选: gpt, rapt\n";
+            if (cfg.model_type == "zipt")
+                std::cerr << "（ZiPT 已移除，代码保留在 legacy/zipt 分支；"
+                             "恢复前提见 docs/history/history.md）\n";
+            std::exit(1);
+        }
+        return true;
+    }
+    if (arg == "--d-model")
+    {
+        cfg.d_model = text_train_number<std::size_t>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--num-heads")
+    {
+        cfg.num_heads = text_train_number<std::size_t>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--num-layers")
+    {
+        cfg.num_layers = text_train_number<std::size_t>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--d-ff")
+    {
+        cfg.d_ff = text_train_number<std::size_t>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--positional-encoding")
+    {
+        const std::string v(text_train_take_value(argc, argv, i, arg));
+        if (v == "learned") cfg.pos_encoding = nn::PosEncodingType::Learned;
+        else if (v == "sinusoidal") cfg.pos_encoding = nn::PosEncodingType::Sinusoidal;
+        else if (v == "alibi") cfg.pos_encoding = nn::PosEncodingType::ALiBi;
+        else if (v == "rope") cfg.pos_encoding = nn::PosEncodingType::RoPE;
+        else
+        {
+            std::cerr << "未知位置编码类型: " << v << "，可选: learned, sinusoidal, alibi, rope\n";
+            std::exit(1);
+        }
+        return true;
+    }
+    if (arg == "--activation")
+    {
+        const std::string v(text_train_take_value(argc, argv, i, arg));
+        if (v == "gelu") cfg.activation = nn::ActivationType::GeLU;
+        else if (v == "swiglu") cfg.activation = nn::ActivationType::SwiGLU;
+        else if (v == "relu2") cfg.activation = nn::ActivationType::ReLU2;
+        else
+        {
+            std::cerr << "未知激活类型: " << v << "，可选: gelu, swiglu, relu2\n";
+            std::exit(1);
+        }
+        return true;
+    }
+    if (arg == "--norm")
+    {
+        const std::string v(text_train_take_value(argc, argv, i, arg));
+        if (v == "layernorm") cfg.norm_type = nn::NormType::LayerNorm;
+        else if (v == "rmsnorm") cfg.norm_type = nn::NormType::RMSNorm;
+        else
+        {
+            std::cerr << "未知归一化层类型: " << v << "，可选: layernorm, rmsnorm\n";
+            std::exit(1);
+        }
+        return true;
+    }
+    return false;
+}
+
+// ── 精度（预设 + 四槽）──────────────────────────────────────────────────
+inline bool parse_text_train_precision_flags(int argc, char* argv[], int& i, TrainConfig& cfg)
+{
+    const std::string_view arg = argv[i];
+    if (arg == "--f16")
+    {
+        // 快捷方式：**f16 存储**（param=F16 + compute=F16；stable/optimizer
+        // 留 F32）。与 profile_master_weights()（f32 主权重混合）的区别正是
+        // param 由 F32 变 F16。stable/optimizer 留 f32 有实测依据（f16 的
+        // softmax/loss 链 ~200 步 NaN、Adam 的 m/v f16 下溢发散）：见
+        // precision.hpp profile_f16() 注释。
+        // 想要四字段全 f16（实验性）：--f16 --precision-stable f16
+        //                                  --precision-optimizer f16
+        cfg.precision = nn::profile_f16();
+        return true;
+    }
+    if (arg == "--t1_58")
+    {
+        // 精度预设 t1_58 = **三值权重 + f16 存储**（profile_t1_58()：
+        // param=T1_58, compute=F16, stable/optimizer=F32）——就是 --f16 再
+        // 把 param 换成 t1_58，故三条命令等价：
+        //   --t1_58 / --f16 --precision-param t1_58 / --precision-param t1_58
+        //   --precision-compute f16
+        // 与 --f16 同理，想要字面四槽全 f16 再追加 --precision-stable f16
+        // --precision-optimizer f16（数值上不可用于训练，见 precision.hpp）。
+        cfg.precision = nn::profile_t1_58();
+        return true;
+    }
+    if (arg == "--precision-param")
+    {
+        cfg.precision.param = parse_precision(
+            std::string(text_train_take_value(argc, argv, i, arg)), "precision-param",
+            /*allow_t1_58=*/true);
+        return true;
+    }
+    if (arg == "--precision-compute")
+    {
+        cfg.precision.compute = parse_precision(
+            std::string(text_train_take_value(argc, argv, i, arg)), "precision-compute");
+        return true;
+    }
+    if (arg == "--precision-stable")
+    {
+        cfg.precision.stable = parse_precision(
+            std::string(text_train_take_value(argc, argv, i, arg)), "precision-stable");
+        return true;
+    }
+    if (arg == "--precision-optimizer")
+    {
+        cfg.precision.optimizer = parse_precision(
+            std::string(text_train_take_value(argc, argv, i, arg)), "precision-optimizer");
+        return true;
+    }
+    return false;
+}
+
+// ── 轮数 / 学习率调度 ───────────────────────────────────────────────────
+inline bool parse_text_train_schedule_flags(int argc, char* argv[], int& i, TrainConfig& cfg)
+{
+    const std::string_view arg = argv[i];
+    if (arg == "--epochs")
+    {
+        cfg.epochs = text_train_number<int>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--lr-schedule")
+    {
+        cfg.lr_schedule = std::string(text_train_take_value(argc, argv, i, arg));
+        if (!nn::is_known_lr_schedule(cfg.lr_schedule))
+        {
+            std::cerr << "未知 --lr-schedule: " << cfg.lr_schedule
+                      << "，可选: " << nn::lr_schedule_names(", ") << "\n";
+            std::exit(1);
+        }
+        return true;
+    }
+    if (arg == "--warmup-epochs")
+    {
+        cfg.warmup_epochs = text_train_number<int>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--warmup-steps")
+    {
+        cfg.warmup_steps = text_train_number<std::size_t>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--min-lr")
+    {
+        cfg.min_lr = text_train_number<Scalar>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--lr-per-epoch")
+    {
+        const std::string dims_str(text_train_take_value(argc, argv, i, arg));
+        std::stringstream ss(dims_str);
+        std::string token;
+        while (std::getline(ss, token, ','))
+        {
+            auto v = exstl::parse_number<Scalar>(token);
+            if (!v)
+            {
+                std::cerr << "无效 --lr-per-epoch 值: " << v.error().message << "\n";
+                std::exit(1);
+            }
+            cfg.lr_per_epoch.push_back(*v);
+        }
+        return true;
+    }
+    return false;
+}
+
+// ── 运行时 / 日志 / 硬件（含显存优化与断点间隔）──────────────────────────
+inline bool parse_text_train_runtime_flags(int argc, char* argv[], int& i, TrainConfig& cfg)
+{
+    const std::string_view arg = argv[i];
+    if (arg == "--log-interval")
+    {
+        // 0 → 1，避免步进 % 0 除零
+        cfg.log_interval =
+            std::max<std::size_t>(1, text_train_number<std::size_t>(argc, argv, i, arg));
+        return true;
+    }
+    if (arg == "--save-interval")
+    {
+        cfg.save_interval = text_train_number<std::size_t>(argc, argv, i, arg);  // 0 = 禁用保存
+        return true;
+    }
+    if (arg == "--max-steps")
+    {
+        cfg.max_steps = text_train_number<std::size_t>(argc, argv, i, arg);  // 0 = 不限步数
+        return true;
+    }
+    if (auto gpu_dev = nn::cli::parse_gpu_option(argc, argv, i))
+    {
+        cfg.gpu_enabled = true;
+        if (!gpu_dev->empty()) cfg.gpu_device = *gpu_dev;
+        return true;
+    }
+    if (arg == "--grad-log")
+    {
+        cfg.grad_log = true;
+        return true;
+    }
+    if (arg == "--no-warmup")
+    {
+        cfg.jit_warmup = false;
+        return true;
+    }
+    if (arg == "--flush-interval")
+    {
+        cfg.flush_interval = text_train_number<std::size_t>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--checkpoint-every")
+    {
+        cfg.checkpoint_every = text_train_number<std::size_t>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--activation-offload")
+    {
+        cfg.activation_offload = true;
+        return true;
+    }
+    return false;
+}
+
 inline TrainConfig parse_text_train_args(int argc, char* argv[])  // inline：模块化后消费方无文本包含，需可由 BMI 发射定义（P5）
 {
     TrainConfig cfg;
@@ -309,405 +716,28 @@ inline TrainConfig parse_text_train_args(int argc, char* argv[])  // inline：�
             print_text_train_usage(argv[0]);
             std::exit(0);
         }
-        else if (arg == "--save" && i + 1 < argc) cfg.save_path = argv[++i];
-        else if (arg == "--resume" && i + 1 < argc)
+        if (parse_text_train_entry_flags(argc, argv, i, cfg)) continue;
+        if (parse_text_train_data_flags(argc, argv, i, cfg)) continue;
+        if (parse_text_train_optimizer_flags(argc, argv, i, cfg)) continue;
+        if (parse_text_train_model_flags(argc, argv, i, cfg)) continue;
+        if (parse_text_train_precision_flags(argc, argv, i, cfg)) continue;
+        if (parse_text_train_schedule_flags(argc, argv, i, cfg)) continue;
+        if (parse_text_train_runtime_flags(argc, argv, i, cfg)) continue;
+
+        // 位置参数只有数据集路径一个；重复给出即报错，不静默丢弃前一个
+        if (!arg.starts_with("--"))
         {
-            cfg.resume_path = argv[++i];
-            cfg.load_existing = true;
-        }
-        else if (arg == "--resume-epoch" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<int>(argv[++i]);
-            if (!v || *v < 0)
+            if (!cfg.text_path.empty())
             {
-                std::cerr << "无效 --resume-epoch: " << argv[i] << "\n";
+                std::cerr << "重复的位置参数: " << arg << "（数据集已给出 " << cfg.text_path
+                          << "）\n使用 --help 查看用法\n";
                 std::exit(1);
             }
-            cfg.start_epoch = *v;
+            cfg.text_path = arg;
+            continue;
         }
-        else if (arg == "--resume-step" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --resume-step: " << argv[i] << "\n";
-                std::exit(1);
-            }
-            cfg.start_step = *v;
-        }
-        else if (arg == "--epochs" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<int>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --epochs: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.epochs = *v;
-        }
-        else if (arg == "--lr" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<Scalar>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --lr: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.lr = *v;
-        }
-        else if (arg == "--batch-size" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --batch-size: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            if (*v == 0)
-            {
-                std::cerr << "--batch-size 必须 >= 1\n";
-                std::exit(1);
-            }
-            cfg.batch_size = *v;
-        }
-        else if (arg == "--accum-steps" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --accum-steps: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            if (*v == 0)
-            {
-                std::cerr << "--accum-steps 必须 >= 1\n";
-                std::exit(1);
-            }
-            cfg.accum_steps = *v;
-        }
-        else if (arg == "--seq-len" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --seq-len: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.seq_len = *v;
-        }
-        else if (arg == "--stride" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --stride: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.stride = *v;
-        }
-        else if (arg == "--optimizer" && i + 1 < argc)
-        {
-            cfg.optimizer_name = argv[++i];
-            // RV-04：校验查表（唯一真源）——不再维护第二份硬编码白名单
-            if (nn::find_optimizer(cfg.optimizer_name) == nullptr)
-            {
-                std::cerr << "未知优化器: " << cfg.optimizer_name
-                          << "，可选: " << nn::optimizer_names(", ") << "\n";
-                std::exit(1);
-            }
-        }
-        else if (arg == "--weight-decay" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<Scalar>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --weight-decay: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.weight_decay = *v;
-        }
-        else if (arg == "--beta1" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<Scalar>(argv[++i]);
-            if (!v || *v <= 0 || *v >= 1)
-            {
-                std::cerr << "--beta1 须在 (0, 1) 区间内\n";
-                std::exit(1);
-            }
-            cfg.beta1 = *v;
-        }
-        else if (arg == "--beta2" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<Scalar>(argv[++i]);
-            if (!v || *v <= 0 || *v >= 1)
-            {
-                std::cerr << "--beta2 须在 (0, 1) 区间内\n";
-                std::exit(1);
-            }
-            cfg.beta2 = *v;
-        }
-        else if (arg == "--d-model" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --d-model: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.d_model = *v;
-        }
-        else if (arg == "--num-heads" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --num-heads: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.num_heads = *v;
-        }
-        else if (arg == "--num-layers" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --num-layers: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.num_layers = *v;
-        }
-        else if (arg == "--d-ff" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --d-ff: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.d_ff = *v;
-        }
-        else if (arg == "--model" && i + 1 < argc)
-        {
-            cfg.model_type = argv[++i];
-            if (cfg.model_type != "gpt" && cfg.model_type != "rapt")
-            {
-                std::cerr << "未知模型架构: " << cfg.model_type << ", 可选: gpt, rapt\n";
-                if (cfg.model_type == "zipt")
-                    std::cerr << "（ZiPT 已移除，代码保留在 legacy/zipt 分支；"
-                                 "恢复前提见 docs/history/history.md）\n";
-                std::exit(1);
-            }
-        }
-        else if (arg == "--log-interval" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --log-interval: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.log_interval = std::max<std::size_t>(1, *v);  // 0 → 1，避免步进 % 0 除零
-        }
-        else if (arg == "--save-interval" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --save-interval: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.save_interval = *v;  // 0 = 禁用保存（下方 % 前有 >0 保护）
-        }
-        else if (arg == "--max-steps" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --max-steps: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.max_steps = *v;  // 0 = 不限步数
-        }
-        else if (auto gpu_dev = nn::cli::parse_gpu_option(argc, argv, i))
-        {
-            cfg.gpu_enabled = true;
-            if (!gpu_dev->empty()) cfg.gpu_device = *gpu_dev;
-        }
-        else if (arg == "--grad-log") cfg.grad_log = true;
-        else if (arg == "--f16")
-        {
-            // 快捷方式：**f16 存储**（param=F16 + compute=F16；stable/optimizer
-            // 留 F32）。与 profile_master_weights()（f32 主权重混合）的区别正是
-            // param 由 F32 变 F16。stable/optimizer 留 f32 有实测依据（f16 的
-            // softmax/loss 链 ~200 步 NaN、Adam 的 m/v f16 下溢发散）：见
-            // precision.hpp profile_f16() 注释。
-            // 想要四字段全 f16（实验性）：--f16 --precision-stable f16
-            //                                  --precision-optimizer f16
-            cfg.precision = nn::profile_f16();
-        }
-        else if (arg == "--t1_58")
-        {
-            // 精度预设 t1_58 = **三值权重 + f16 存储**（profile_t1_58()：
-            // param=T1_58, compute=F16, stable/optimizer=F32）——就是 --f16 再
-            // 把 param 换成 t1_58，故三条命令等价：
-            //   --t1_58 / --f16 --precision-param t1_58 / --precision-param t1_58
-            //   --precision-compute f16
-            // 与 --f16 同理，想要字面四槽全 f16 再追加 --precision-stable f16
-            // --precision-optimizer f16（数值上不可用于训练，见 precision.hpp）。
-            cfg.precision = nn::profile_t1_58();
-        }
-        else if (arg == "--precision-param" && i + 1 < argc)
-        {
-            cfg.precision.param = parse_precision(argv[++i], "precision-param",
-                                                  /*allow_t1_58=*/true);
-        }
-        else if (arg == "--precision-compute" && i + 1 < argc)
-        {
-            cfg.precision.compute = parse_precision(argv[++i], "precision-compute");
-        }
-        else if (arg == "--precision-stable" && i + 1 < argc)
-        {
-            cfg.precision.stable = parse_precision(argv[++i], "precision-stable");
-        }
-        else if (arg == "--precision-optimizer" && i + 1 < argc)
-        {
-            cfg.precision.optimizer = parse_precision(argv[++i], "precision-optimizer");
-        }
-        else if (arg == "--lr-schedule" && i + 1 < argc)
-        {
-            cfg.lr_schedule = argv[++i];
-            if (cfg.lr_schedule != "fixed" && cfg.lr_schedule != "cosine" &&
-                cfg.lr_schedule != "step_cosine")
-            {
-                std::cerr << "未知 --lr-schedule: " << cfg.lr_schedule
-                          << "，可选: fixed, cosine, step_cosine\n";
-                std::exit(1);
-            }
-        }
-        else if (arg == "--no-warmup")
-        {
-            cfg.jit_warmup = false;
-        }
-        else if (arg == "--warmup-epochs" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<int>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --warmup-epochs: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.warmup_epochs = *v;
-        }
-        else if (arg == "--warmup-steps" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --warmup-steps: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.warmup_steps = *v;
-        }
-        else if (arg == "--min-lr" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<Scalar>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --min-lr: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.min_lr = *v;
-        }
-        else if (arg == "--lr-per-epoch" && i + 1 < argc)
-        {
-            std::string dims_str = argv[++i];
-            std::stringstream ss(dims_str);
-            std::string token;
-            while (std::getline(ss, token, ','))
-            {
-                auto v = exstl::parse_number<Scalar>(token);
-                if (!v)
-                {
-                    std::cerr << "无效 --lr-per-epoch 值: " << v.error().message << "\n";
-                    std::exit(1);
-                }
-                cfg.lr_per_epoch.push_back(*v);
-            }
-        }
-        else if (arg == "--max-norm" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<Scalar>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --max-norm: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.max_norm = *v;
-        }
-        else if (arg == "--positional-encoding" && i + 1 < argc)
-        {
-            std::string v = argv[++i];
-            if (v == "learned") cfg.pos_encoding = nn::PosEncodingType::Learned;
-            else if (v == "sinusoidal") cfg.pos_encoding = nn::PosEncodingType::Sinusoidal;
-            else if (v == "alibi") cfg.pos_encoding = nn::PosEncodingType::ALiBi;
-            else if (v == "rope") cfg.pos_encoding = nn::PosEncodingType::RoPE;
-            else
-            {
-                std::cerr << "未知位置编码类型: " << v
-                          << "，可选: learned, sinusoidal, alibi, rope\n";
-                std::exit(1);
-            }
-        }
-        else if (arg == "--activation" && i + 1 < argc)
-        {
-            std::string v = argv[++i];
-            if (v == "gelu") cfg.activation = nn::ActivationType::GeLU;
-            else if (v == "swiglu") cfg.activation = nn::ActivationType::SwiGLU;
-            else if (v == "relu2") cfg.activation = nn::ActivationType::ReLU2;
-            else
-            {
-                std::cerr << "未知激活类型: " << v << "，可选: gelu, swiglu, relu2\n";
-                std::exit(1);
-            }
-        }
-        else if (arg == "--norm" && i + 1 < argc)
-        {
-            std::string v = argv[++i];
-            if (v == "layernorm") cfg.norm_type = nn::NormType::LayerNorm;
-            else if (v == "rmsnorm") cfg.norm_type = nn::NormType::RMSNorm;
-            else
-            {
-                std::cerr << "未知归一化层类型: " << v << "，可选: layernorm, rmsnorm\n";
-                std::exit(1);
-            }
-        }
-        else if (arg == "--flush-interval" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --flush-interval: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.flush_interval = *v;
-        }
-        else if (arg == "--checkpoint-every" && i + 1 < argc)
-        {
-            auto v = exstl::parse_number<std::size_t>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --checkpoint-every: " << v.error().message << "\n";
-                std::exit(1);
-            }
-            cfg.checkpoint_every = *v;
-        }
-        else if (arg == "--activation-offload") { cfg.activation_offload = true; }
-        else if (!arg.starts_with("--")) cfg.text_path = arg;
-        else
-        {
-            std::cerr << "未知参数: " << arg << "\n使用 --help 查看用法\n";
-            std::exit(1);
-        }
+        std::cerr << "未知参数: " << arg << "\n使用 --help 查看用法\n";
+        std::exit(1);
     }
 
     if (cfg.text_path.empty())

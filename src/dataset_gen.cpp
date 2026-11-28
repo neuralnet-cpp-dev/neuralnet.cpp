@@ -86,7 +86,15 @@ Config parse_args(int argc, char* argv[])
         }
         else if (arg == "--license" && i + 1 < argc) cfg.license_path = argv[++i];
         else if (arg == "--source" && i + 1 < argc) cfg.source_name = argv[++i];
-        else if (!arg.starts_with("--")) cfg.text_path = arg;
+        else if (!arg.starts_with("--"))
+        {
+            if (cfg.text_path.empty()) cfg.text_path = arg;
+            else
+            {
+                std::cerr << "多余的位置参数: " << arg << "\n使用 --help 查看用法\n";
+                std::exit(1);
+            }
+        }
         else
         {
             std::cerr << "未知参数: " << arg << "\n使用 --help 查看用法\n";

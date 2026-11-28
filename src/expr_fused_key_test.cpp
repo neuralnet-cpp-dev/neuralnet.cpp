@@ -1,11 +1,11 @@
-// ── expr_fused_key_test — "结构 = 表达式类型" 不变量（AOT 自登记的前提）────────
-// 背景（docs/internal/02 §自登记锚点）：`FusedAnchor<Expr>` 在构建期按表达式
-// **类型**默认构造一个"符号实例"折叠出结构并登记；运行时同一调用点折叠出的 key
-// 必须与它一致，否则注册表 miss（走 JIT 兜底）。成立条件 = **key 只描述结构**：
+// ── expr_fused_key_test — "结构 = 表达式类型" 不变量（结构 key 的前提）────────
+// 背景：GPU 侧表达式按 `expr_spec_key` 查 `.nnk` 缓存、miss 才现编；同一
+// 调用点在符号实例（未绑定张量）与真实实例上折叠出的 key 必须一致，否则同一
+// 结构会被反复现编（缓存永不命中）。成立条件 = **key 只描述结构**：
 //   ① 常量池**值**不进 key（只喂个数；值经 push constant `c<i>` 传给 shader）
 //   ② matmul `transA/transB` 不进 key（运行期 operand layout，PC `mm_trans`）
 //   ③ 分组归约 `R` 不进 key（运行期视图参数，PC `vp`）
-// 本测试同时锁死**符号实例 key ≡ 真实实例 key** —— 这是自登记机制的全部依据。
+// 本测试同时锁死**符号实例 key ≡ 真实实例 key** —— 这是缓存命中的全部依据。
 // 若有人重新引入"运行期值决定结构"，这里会立刻红。
 //
 // 纯 CPU、无 GPU 依赖。
@@ -54,7 +54,7 @@ int main()
 
     using namespace nn;
 
-    // ── ① 符号实例 key ≡ 真实实例 key（FusedAnchor 的全部依据）──────────────
+    // ── ① 符号实例 key ≡ 真实实例 key（缓存命中的全部依据）──────────────────
     struct Pair
     {
         const char* name;

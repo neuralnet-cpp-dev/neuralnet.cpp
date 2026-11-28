@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -47,7 +48,8 @@ struct TextTrainConfig
     std::size_t accum_steps = 1; // 梯度累积次数；micro = batch_size / accum_steps
 
     // ── 学习率调度 ───────────────────────────────────────────────────────
-    std::string lr_schedule = "fixed";  // fixed / cosine / step_cosine
+    // schedule 名单由 `nn::lr_schedule_names()` 给出（lr_scheduler.hpp 是唯一真源）
+    std::string lr_schedule = "fixed";
     Scalar lr = 0.001f;
     Scalar min_lr = 1e-6f;
     int warmup_epochs = 0;
@@ -58,9 +60,16 @@ struct TextTrainConfig
     std::size_t log_interval = 50;
     std::size_t save_interval = 100;
     bool grad_log = false;
+    // 每 epoch shuffle 的种子；0 = 每进程从 random_device 取（默认，不可复现），
+    // 非 0 = 固定种子（同种子同数据 ⇒ 同 batch 顺序，用于可复现实验/单测）。
+    std::uint64_t shuffle_seed = 0;
 
     // ── 训练期配方（也写进断点状态段，续训时是权威）──────────────────────
     Scalar max_norm = 0.0f;              // 0 = 不裁剪
+    // 默认值 = CLI `--optimizer` 的默认值（`text_train` 口径），**不是**
+    // `TrainingConfig::optimizer` 的默认值（adamw）；两者都默认构造时
+    // `TextTrainer::create` 会按"配方一致性"报错，起步请用
+    // `nn::make_text_train_config(session)` 从 Session 派生。
     std::string optimizer_name = "adam";
     Scalar weight_decay = 0.01f;
     Scalar beta1 = 0.9f;

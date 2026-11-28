@@ -41,12 +41,14 @@ namespace
 {
 
 
+// 参考损失 L = Σ y*go（y = softmax(x)）。失败即终止：引擎 I/O 与层 forward
+// 失败属测试环境错误，继续解引用未检查的 Result 会 UB（RV-01 同一判定）。
 Scalar eval_loss(ComputeEngine& engine, Softmax& sm, const Tensor& x, const Tensor& go)
 {
-    auto y = sm.forward(x);
-    auto y_m = engine.to_matrix(*y);
-    auto go_m = engine.to_matrix(go);
-    return dot(*y_m, *go_m);
+    const Tensor& y = EX_UNWRAP(sm.forward(x), "softmax forward");
+    const Matrix y_m = EX_UNWRAP(engine.to_matrix(y), "to_matrix(softmax 输出)");
+    const Matrix go_m = EX_UNWRAP(engine.to_matrix(go), "to_matrix(go)");
+    return dot(y_m, go_m);
 }
 
 
@@ -56,21 +58,21 @@ bool check_input_grad(ComputeEngine& engine, Softmax& sm, const Tensor& go, cons
     bool ok = true;
     std::size_t bad = 0;
     Scalar max_err{0};
-    auto gxm = engine.to_matrix(grad_x);
+    const Matrix gxm = EX_UNWRAP(engine.to_matrix(grad_x), "to_matrix(grad_x)");
     for (std::size_t r = 0; r < x_m.rows(); ++r)
         for (std::size_t c = 0; c < x_m.cols(); ++c)
         {
             const Scalar orig = x_m.at_unchecked(r, c);
             Matrix pp = x_m;
             pp.set_value_unchecked(r, c, orig + eps);
-            auto xt = engine.from_matrix(pp);
-            const Scalar lp = eval_loss(engine, sm, *xt, go);
+            const Tensor& xt = EX_UNWRAP(engine.from_matrix(pp), "from_matrix(+eps)");
+            const Scalar lp = eval_loss(engine, sm, xt, go);
             Matrix pm = x_m;
             pm.set_value_unchecked(r, c, orig - eps);
-            auto xt2 = engine.from_matrix(pm);
-            const Scalar lm = eval_loss(engine, sm, *xt2, go);
+            const Tensor& xt2 = EX_UNWRAP(engine.from_matrix(pm), "from_matrix(-eps)");
+            const Scalar lm = eval_loss(engine, sm, xt2, go);
             const Scalar num = (lp - lm) / (Scalar{2} * eps);
-            const Scalar ana = gxm->at_unchecked(r, c);
+            const Scalar ana = gxm.at_unchecked(r, c);
             const Scalar err = std::fabs(num - ana);
             if (err > max_err) max_err = err;
             if (!approx(num, ana, tol))
@@ -124,7 +126,7 @@ int main(int argc, char* argv[])
     std::cout << "  rows=" << rows << " cols=" << cols << " tol=" << tol << "\n";
 
     Softmax sm;
-    (void)sm.init(eng);   // M6 段 C：层由 init 绑定引擎
+    EX_EXIT(sm.init(eng), 1, "Softmax init 失败: ");   // M6 段 C：层由 init 绑定引擎
     std::mt19937_64 rng(123);
     std::uniform_real_distribution<Scalar> dist(-2, 2);
     Matrix x_m(rows, cols);
@@ -135,9 +137,14 @@ int main(int argc, char* argv[])
         go_m.span()[i] = dist(rng);
 
     auto x = eng.from_matrix(x_m);
+    EX_EXIT(x, 1, "from_matrix(x) 失败: ");
     auto go = eng.from_matrix(go_m);
+    EX_EXIT(go, 1, "from_matrix(go) 失败: ");
+    // forward 的返回值只为填充 input_cache_（backward 依赖），绑定住保证活到 backward 之后
     auto y_fwd = sm.forward(*x);
+    EX_EXIT(y_fwd, 1, "forward 失败: ");
     auto gx = sm.backward(*go);
+    EX_EXIT(gx, 1, "backward 失败: ");
 
     const Scalar eps = 1e-3f;
     bool all_pass = check_input_grad(eng, sm, *go, *gx, x_m, eps, tol);

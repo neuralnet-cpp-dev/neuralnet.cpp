@@ -1,4 +1,4 @@
-﻿// ── threadpool_test — core_threadpool.hpp：exstl::ThreadPool 本体 ──────────────────
+// ── threadpool_test — core_threadpool.hpp：exstl::ThreadPool 本体 ──────────────────
 // 覆盖：
 //   1. 构造（指定线程数 / 0 → 回落 1）与析构（任务排空后线程退出）
 //   2. parallel_for_each：全覆盖（每元素恰好访问一次）、空区间、单元素

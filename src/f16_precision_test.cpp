@@ -101,6 +101,7 @@ void test_f32_zero_regression(nn::ComputeEngine& raw, nn::ComputeEngine& eng)
     auto ref_tr = raw.transpose(*ta);
     auto got_tr = eng.transpose(*ta);
     CHECK(ref_tr && got_tr, "transpose");
+    if (!ref_red || !got_red || !ref_tr || !got_tr) return;
 
     const nn::Tensor* refs[2] = {&*ref_red, &*ref_tr};
     const nn::Tensor* gots[2] = {&*got_red, &*got_tr};
@@ -121,7 +122,7 @@ void test_f32_zero_regression(nn::ComputeEngine& raw, nn::ComputeEngine& eng)
     }
 }
 
-// DSL 版 f32 零回归（CPU：不受 AOT 注册表约束）
+// DSL 版 f32 零回归（CPU 模板路径直接求值）
 void test_f32_zero_regression_dsl(nn::ComputeEngine& raw, nn::ComputeEngine& eng)
 {
     nn::Matrix a = make_rand(16, 8, 1);
@@ -503,13 +504,14 @@ TrainResult train_tiny_gpt(nn::ComputeEngine& eng, const nn::PrecisionProfile& p
         }
     }
 
-    auto opt = nn::create_optimizer("adamw", eng, model.parameters(), model.param_gradients(), lr,
-                                    0.0f, prof);
-    if (!opt)
+    auto opt_r = nn::create_optimizer("adamw", eng, model.parameters(), model.param_gradients(), lr,
+                                      0.0f, prof);
+    if (!opt_r)
     {
         CHECK(false, "create_optimizer");
         return out;
     }
+    std::unique_ptr<nn::Optimizer>& opt = *opt_r;
 
     const std::size_t batch = 2;
     const std::size_t total = batch * cfg.seq_len;
@@ -852,9 +854,9 @@ void run_suite(const char* label, nn::ComputeEngine& raw, nn::ComputeEngine& ada
     test_f32_zero_regression(raw, adapter);
     test_f16_move(raw, adapter);
     test_f16_reduce_matmul(raw, adapter);
-    // 任意表达式（DSL）在 GPU 上经 JIT 现编/缓存命中执行（AOT 登记已删，P3）
-    // （未登记走 JIT 兜底、有冷启动开销）。故这里只在 CPU 跑任意表达式；
-    // GPU 的 DSL / 原地 / 端到端由 test_f16_model_e2e（Layer 结构 = 已登记结构）覆盖。
+    // 任意表达式（DSL）在 GPU 上经 JIT 现编/缓存命中执行，有一次性冷启动
+    // 开销。故这里只在 CPU 跑任意表达式；GPU 的 DSL / 原地 / 端到端由
+    // test_f16_model_e2e 覆盖。
     if (allow_arbitrary_expr)
     {
         test_f32_zero_regression_dsl(raw, adapter);
@@ -862,7 +864,7 @@ void run_suite(const char* label, nn::ComputeEngine& raw, nn::ComputeEngine& ada
         test_f16_inplace(raw, adapter);
         test_f16_end_to_end(raw, adapter);
     }
-    // Layer/Model 级：CPU/GPU 都跑（结构均来自已登记的 Layer 表达式）
+    // Layer/Model 级：CPU/GPU 都跑（结构均来自 Layer 表达式）
     test_f16_model_e2e(raw, adapter);
     // profile 组合矩阵（含全 f16）：廉价断言进默认门禁，CPU/GPU 都跑
     run_profile_matrix(adapter, /*verbose=*/false);
@@ -877,7 +879,7 @@ int main()
 {
     std::printf("f16_precision_test（Phase 2：f16 存储经基类边界 cast 生效）\n");
 
-    // CPU（始终运行；任意 DSL 表达式不受 AOT 注册表约束）
+    // CPU（始终运行；任意 DSL 表达式 CPU 路径直接求值）
     {
         auto cpu_owner = nn::create_cpu_engine();
         nn::ComputeEngine& cpu = *cpu_owner;

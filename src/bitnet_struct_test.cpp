@@ -373,10 +373,10 @@ void test_gqa_mha_equivalence(nn::ComputeEngine& eng, const char* tag)
 void test_gqa_head_mapping(nn::ComputeEngine& eng, const char* tag)
 {
     std::printf("[8] GQA 头映射 = 块映射（与复制成 MHA 对拍，%s）\n", tag);
-    // 与 AOT 时代登记**故意不同配置**（heads=4/n_head_kv=2 → n_rep=2；收集链已删，P3，
-    // 而 scan 登记用 heads=2/n_head_kv=1）：头分组比是运行期的视图参数、
+    // 与旧登记配置**故意不同**（heads=4/n_head_kv=2 → n_rep=2，而非
+    // heads=2/n_head_kv=1）：头分组比是运行期的视图参数、
     // **不进 key** → 两侧必须折叠出同一 fold key。这条同时验证"任意 n_rep
-    // 共用一份 AOT shader"。
+    // 共用一份融合 shader"。
     const std::size_t D = 16, H = 4, S = 4, B = 2, n_kv = 2;
     const std::size_t d_k = D / H;
 
@@ -795,7 +795,7 @@ bool test_training(nn::ComputeEngine& eng, const char* tag)
         std::printf("    create_optimizer 失败\n");
         return false;
     }
-    nn::Optimizer& opt = *opt_r;
+    nn::Optimizer& opt = **opt_r;
 
     // 固定输入 token ids（seq, batch）与固定目标 logits
     nn::Matrix x_m(S, B);
@@ -983,13 +983,14 @@ double test_bitnet_training(nn::ComputeEngine& eng, const char* tag)
             return -1.0;
         }
         nn::Model& model = *m_r;
-        auto opt = nn::create_optimizer("adamw", eng, model.parameters(), model.param_gradients(),
-                                        nn::Scalar{3e-3}, nn::Scalar{0.0f}, pp);
-        if (!opt)
+        auto opt_r = nn::create_optimizer("adamw", eng, model.parameters(), model.param_gradients(),
+                                          nn::Scalar{3e-3}, nn::Scalar{0.0f}, pp);
+        if (!opt_r)
         {
             CHECK(false, "优化器创建成功");
             return -1.0;
         }
+        std::unique_ptr<nn::Optimizer>& opt = *opt_r;
         nn::CrossEntropyLoss ce;
         ce.set_precision_profile(pp);
 

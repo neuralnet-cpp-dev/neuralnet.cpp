@@ -340,17 +340,16 @@ public:
     {
         for (auto& layer : layers_)
         {
-            auto r = layer->zero_grad();
-            if (!r) return r;
+            EX_TRY_CHECK(layer->zero_grad());
         }
         return {};
     }
 };
 
 // ── model_warmup：跑一遍代表性 forward，把用到的表达式现编进 .nnk 缓存 ──
-// 运行期 JIT（docs/internal/33 §5；AOT 内嵌注册表已随 P3 删除，35 号 D4）：
-// 缓存未预热时首次 dispatch 走 JIT 现编（有编译延迟）；预热一次后，该模型
-// 用到的全部表达式都现编并持久化进缓存，后续真实推理/训练为缓存命中（无延迟）。
+// 运行期 JIT（docs/internal/33 §5）：缓存未预热时首次 dispatch 走 JIT 现编
+// （有编译延迟）；预热一次后，该模型用到的全部表达式都已现编并持久化进缓存，
+// 后续真实推理/训练为缓存命中（无延迟）。
 // 输入必须为该架构的代表性形状（MLP: (input_dim, batch)；GPT: (d_model, batch*seq)；
 // CNN: (C, H*W×batch)…——调用方按自己模型构造）。forward 走引擎已有绑定
 // （Layer::init(engine)），此函数只负责触发一次求值并落缓存。

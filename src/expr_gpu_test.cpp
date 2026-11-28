@@ -1,6 +1,6 @@
 // ── expr_gpu_test — 表达式/IR GPU 合并测试 ─────────────────────────────────
 // 合并：fused_gpu_test + tensor_expr_test
-// 覆盖：AOT 融合 shader 数值验证 / 表达式求值
+// 覆盖：融合表达式 GPU 数值验证 / 表达式求值
 // 注意：需要 Vulkan SDK；纯 CPU 构建返回 77（ctest SKIP）
 // ───────────────────────────────────────────────────────────────────────────
 
@@ -44,7 +44,7 @@ int main()
 {
     int failures = 0;
 
-    std::puts("=== fused_gpu (AOT shader numerical) ===");
+    std::puts("=== fused_gpu (fused-shader numerical) ===");
     int r = test_fused_gpu();
     if (r != 77) failures += r;
 

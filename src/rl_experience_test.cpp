@@ -35,36 +35,6 @@ int g_fail = 0;
 namespace
 {
 
-nn::Tensor matrix_tensor(nn::ComputeEngine& engine, std::size_t rows, std::size_t cols,
-                         std::initializer_list<float> values)
-{
-    nn::Matrix m(rows, cols);
-    EX_ASSERT_ALWAYS(values.size() == m.size(), "matrix_tensor size");
-    auto span = m.span();
-    std::size_t i = 0;
-    for (float v : values)
-        span[i++] = v;
-    return upload(engine, m);
-}
-
-std::vector<float> values_of(nn::ComputeEngine& engine, const nn::Tensor& tensor)
-{
-    auto m = download(engine, tensor);
-    std::vector<float> out;
-    out.reserve(m.size());
-    for (float v : m.span())
-        out.push_back(v);
-    return out;
-}
-
-bool near_values(const std::vector<float>& got, const std::vector<float>& want, float tol = 1e-5f)
-{
-    if (got.size() != want.size()) return false;
-    for (std::size_t i = 0; i < got.size(); ++i)
-        if (std::fabs(got[i] - want[i]) > tol * (1.0f + std::fabs(want[i]))) return false;
-    return true;
-}
-
 void test_experience_schema_and_view()
 {
     auto schema_r =
@@ -116,9 +86,9 @@ void test_gae_hand_calculation()
     auto out = gae.apply(*owner, reward, value, &done, nullptr, &bootstrap);
     CHECK(out.has_value(), "GAE forward");
     if (!out) return;
-    CHECK(near_values(values_of(*owner, out->advantage), {1.85f, 2.75f, 2.5f}),
+    CHECK(near_values(values_of(*owner, out->advantage), {1.85f, 2.75f, 2.5f}, 1e-5f),
           "GAE hand-computed advantages");
-    CHECK(near_values(values_of(*owner, out->returns), {2.35f, 3.25f, 3.0f}), "GAE returns");
+    CHECK(near_values(values_of(*owner, out->returns), {2.35f, 3.25f, 3.0f}, 1e-5f), "GAE returns");
 }
 
 void test_gae_done_mask_and_bootstrap()
@@ -133,7 +103,7 @@ void test_gae_done_mask_and_bootstrap()
     auto out = gae.apply(*owner, reward, value, &done, &mask);
     CHECK(out.has_value(), "GAE done/mask forward");
     if (!out) return;
-    CHECK(near_values(values_of(*owner, out->advantage), {1.0f, 0.0f, 3.0f}),
+    CHECK(near_values(values_of(*owner, out->advantage), {1.0f, 0.0f, 3.0f}, 1e-5f),
           "done terminates GAE and mask outside steps contributes zero");
 
     auto reward2 = matrix_tensor(*owner, 2, 1, {1, 1});
@@ -144,7 +114,7 @@ void test_gae_done_mask_and_bootstrap()
     auto boot = gae_lambda1.apply(*owner, reward2, value2, nullptr, nullptr, &bootstrap);
     CHECK(boot.has_value(), "GAE bootstrap forward");
     if (boot)
-        CHECK(near_values(values_of(*owner, boot->advantage), {2.0f, 2.0f}),
+        CHECK(near_values(values_of(*owner, boot->advantage), {2.0f, 2.0f}, 1e-5f),
               "terminal bootstrap enters GAE");
 
     auto reward3 = matrix_tensor(*owner, 3, 1, {1, 2, 3});
@@ -153,7 +123,7 @@ void test_gae_done_mask_and_bootstrap()
     auto masked_value = gae_lambda1.apply(*owner, reward3, value3, nullptr, &mask3);
     CHECK(masked_value.has_value(), "GAE masked-value forward");
     if (masked_value)
-        CHECK(near_values(values_of(*owner, masked_value->advantage), {1.0f, 0.0f, 3.0f}),
+        CHECK(near_values(values_of(*owner, masked_value->advantage), {1.0f, 0.0f, 3.0f}, 1e-5f),
               "masked state value does not leak into prior advantage");
 }
 
@@ -165,7 +135,7 @@ void test_returns_and_normalization()
     auto returns = mc.apply(*owner, reward);
     CHECK(returns.has_value(), "Monte Carlo return forward");
     if (returns)
-        CHECK(near_values(values_of(*owner, *returns), {2.75f, 3.5f, 3.0f}),
+        CHECK(near_values(values_of(*owner, *returns), {2.75f, 3.5f, 3.0f}, 1e-5f),
               "Monte Carlo discounted returns");
 
     auto values = matrix_tensor(*owner, 3, 1, {1, 2, 3});
@@ -176,7 +146,7 @@ void test_returns_and_normalization()
     if (norm)
     {
         const float s = std::sqrt(2.0f / 3.0f);
-        CHECK(near_values(values_of(*owner, *norm), {-1.0f / s, 0.0f, 1.0f / s}),
+        CHECK(near_values(values_of(*owner, *norm), {-1.0f / s, 0.0f, 1.0f / s}, 1e-5f),
               "population standard deviation normalization");
     }
 
@@ -184,7 +154,7 @@ void test_returns_and_normalization()
     auto zero_var = normalizer.apply(*owner, constant, mask);
     CHECK(zero_var.has_value(), "zero-variance normalization returns");
     if (zero_var)
-        CHECK(near_values(values_of(*owner, *zero_var), {0, 0, 0}),
+        CHECK(near_values(values_of(*owner, *zero_var), {0, 0, 0}, 1e-5f),
               "zero variance yields zero, not NaN");
 }
 
@@ -201,7 +171,7 @@ void test_group_advantage()
     CHECK(out.has_value(), "GRPO group normalization");
     if (!out) return;
     const float s = std::sqrt(2.0f / 3.0f);
-    CHECK(near_values(values_of(*owner, *out), {-1.0f / s, 0.0f, 1.0f / s, 0, 0, 0}),
+    CHECK(near_values(values_of(*owner, *out), {-1.0f / s, 0.0f, 1.0f / s, 0, 0, 0}, 1e-5f),
           "multiple groups normalize independently; zero-variance group -> 0");
 
     const std::vector<nn::GroupSpan> bad{

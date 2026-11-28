@@ -84,10 +84,11 @@ int main(int argc, char* argv[])
     EX_EXIT(model, 1, "build_rapt_model failed\n");
 
     // ── 2. 训练冒烟：合成数据（causal 下一位置预测），验证 loss 下降 ──
-    auto optimizer =
+    auto optimizer_r =
         nn::create_optimizer("adamw", eng, model->parameters(), model->param_gradients(),
                              nn::Scalar{1e-3}, nn::Scalar{0.01});
-    EX_EXIT(optimizer, 1, "optimizer creation failed\n");
+    EX_EXIT(optimizer_r, 1, "optimizer creation failed\n");
+    std::unique_ptr<nn::Optimizer>& optimizer = *optimizer_r;
 
     nn::CrossEntropyLoss ce;
     if (use_f16) ce.set_precision_profile(nn::profile_f16());

@@ -1,4 +1,4 @@
-// ── precision_test.cpp — T2：f16 转换往返 / round-half-to-even 舍入（docs/development/05-mixed-precision.md §13）──
+// ── precision_type_test.cpp — T2：f16 转换往返 / round-half-to-even 舍入（docs/development/05-mixed-precision.md §13）──
 // 验收标准（§12.2-2）：
 //   1. 全 65536 个 f16 位模式：f16 → f32 → f16 往返位型不变（NaN 例外：
 //      往返后必须仍是 quiet NaN——载荷可归一化）
@@ -32,7 +32,7 @@ import nn.opt;
 import nn.tokenizer;
 import nn.train;
 using nn::detail::float_to_half_bits;
-using nn::half_bits_to_float;
+using nn::detail::half_bits_to_float;
 
 namespace
 {
@@ -351,7 +351,7 @@ void test_arithmetic_semantics()
 void test_error_paths()
 {
     std::printf("  [6] 错误路径：BF16 / F64 → 清晰 Result 报错");
-    CHECK(!nn::check_precision_supported(nn::Precision::F16).has_value() == false, "F16 通过");
+    CHECK(nn::check_precision_supported(nn::Precision::F16).has_value(), "F16 通过");
     CHECK(nn::check_precision_supported(nn::Precision::F32).has_value(), "F32 通过");
     {
         auto r = nn::check_precision_supported(nn::Precision::BF16);
@@ -440,7 +440,7 @@ void test_reference_consistency()
 
 int main()
 {
-    std::printf("precision_test (docs/23 T2：f16 转换 / 舍入)\n");
+    std::printf("precision_type_test (docs/23 T2：f16 转换 / 舍入)\n");
     test_full_bitroundtrip();
     test_dense_sample_rhe();
     test_edge_values();
@@ -450,9 +450,9 @@ int main()
     test_reference_consistency();
     if (g_failures == 0)
     {
-        std::printf("precision_test: ALL PASSED\n");
+        std::printf("precision_type_test: ALL PASSED\n");
         return 0;
     }
-    std::printf("precision_test: %d FAILURES\n", g_failures);
+    std::printf("precision_type_test: %d FAILURES\n", g_failures);
     return 1;
 }

@@ -7,6 +7,9 @@
 //   2. Transformer   —— build_mnist_transformer_model（ViT 风格）
 //
 // 依赖：Model + ComputeEngine（model_container.hpp / compute_engine.hpp）
+//   + domain_cnn.hpp（`build_mnist_model_from_spec` 把 CNN 分支委托给
+//     build_cnn_model_from_spec）。L4 域工厂之间的复用方向固定为
+//     mnist → cnn（单向，cnn 不反向依赖 mnist）。
 // ─────────────────────────────────────────────────────────────────────────
 
 #include <cstddef>

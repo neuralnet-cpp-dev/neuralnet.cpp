@@ -1,6 +1,6 @@
 // ── cli_precision.hpp — --precision-* 参数解析的单一实现（#R8）──────────
-// mnist_train 与 text_train_config 原先各有一份逐字重复的 parse_precision，
-// 此处收敛为一份。行为（可接受词、报错文本、退出码）与两份旧实现完全一致。
+// mnist_train 与 text_train 共用这一份解析实现：可接受词、报错文本与退出码
+// 都是 CLI 对外契约的一部分，改动即破坏兼容。
 //
 // allow_t1_58：三值（T1_58）只适用于 param 槽（"该层权重是三值"）；
 // compute/stable/optimizer 出现它一律在参数解析处拒绝，而不是拖到 init 期才报

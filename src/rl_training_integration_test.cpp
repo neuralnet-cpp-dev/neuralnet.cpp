@@ -34,36 +34,7 @@ int g_fail = 0;
 namespace
 {
 
-nn::Tensor matrix_tensor(nn::ComputeEngine& engine, std::size_t rows, std::size_t cols,
-                         std::initializer_list<float> values)
-{
-    nn::Matrix m(rows, cols);
-    EX_ASSERT_ALWAYS(values.size() == m.size(), "matrix_tensor size");
-    auto span = m.span();
-    std::size_t i = 0;
-    for (float v : values)
-        span[i++] = v;
-    return upload(engine, m);
-}
-
-std::vector<float> values_of(nn::ComputeEngine& engine, const nn::Tensor& tensor)
-{
-    auto m = download(engine, tensor);
-    std::vector<float> out;
-    out.reserve(m.size());
-    for (float v : m.span())
-        out.push_back(v);
-    return out;
-}
-
-double l1_move(const std::vector<float>& a, const std::vector<float>& b)
-{
-    double total = 0;
-    const std::size_t n = std::min(a.size(), b.size());
-    for (std::size_t i = 0; i < n; ++i)
-        total += std::fabs(static_cast<double>(a[i] - b[i]));
-    return total;
-}
+// l1_move 收敛于 test_common.hpp。
 
 nn::TensorSchema policy_value_schema()
 {

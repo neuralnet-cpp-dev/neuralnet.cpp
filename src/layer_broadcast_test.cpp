@@ -1,4 +1,4 @@
-﻿// ── layer_broadcast_test — 复合层逐子层默认广播（issue #29）───────────────
+// ── layer_broadcast_test — 复合层逐子层默认广播（issue #29）───────────────
 // 背景：set_precision_profile / set_training / clear_cache 原本没有默认转发，
 // 复合层漏写 = 静默错误（子层留在 f32 / eval 时 Dropout/BN 行为错 / 显存残留）。
 // v1.14.0 起基类默认按 param_children() 转发。本测试锁定：
@@ -12,6 +12,7 @@
 #include <memory>
 #include <vector>
 #include <exstl/errors.hpp>
+#include "test_common.hpp"
 import nn.cli;
 import nn.core;
 import nn.dataset;
@@ -27,15 +28,6 @@ import nn.tokenizer;
 import nn.train;
 
 int g_fail = 0;
-#define CHECK(cond, msg)                                                                  \
-    do                                                                                    \
-    {                                                                                     \
-        if (!(cond))                                                                      \
-        {                                                                                 \
-            std::cout << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " << msg << "\n"; \
-            ++g_fail;                                                                     \
-        }                                                                                 \
-    } while (0)
 
 namespace
 {

@@ -119,21 +119,8 @@ struct Fixture
     }
 };
 
-[[nodiscard]] bool same_params(const std::vector<nn::Matrix>& a, const std::vector<nn::Matrix>& b)
-{
-    if (a.size() != b.size()) return false;
-    for (std::size_t i = 0; i < a.size(); ++i)
-    {
-        if (a[i].rows() != b[i].rows() || a[i].cols() != b[i].cols()) return false;
-        const auto sa = a[i].span();
-        const auto sb = b[i].span();
-        for (std::size_t k = 0; k < sa.size(); ++k)
-            if (sa[k] != sb[k]) return false;
-    }
-    return true;
-}
-
-[[nodiscard]] std::unique_ptr<nn::Optimizer> make(Fixture& fx, const std::string& name)
+[[nodiscard]] exstl::Result<std::unique_ptr<nn::Optimizer>> make(Fixture& fx,
+                                                                const std::string& name)
 {
     return nn::create_optimizer(name, fx.engine, fx.pref, fx.gref,
                                 /*lr=*/0.01f, /*weight_decay=*/0.01f, nn::PrecisionProfile{}, 0.9f,
@@ -158,9 +145,10 @@ void test_state_presence()
     {
         Fixture fx;
         fx.build();
-        auto opt = make(fx, std::string(meta.name));
-        CHECK(opt != nullptr, ("create_optimizer: " + std::string(meta.name)).c_str());
-        if (!opt) continue;
+        auto opt_r = make(fx, std::string(meta.name));
+        CHECK(opt_r.has_value(), ("create_optimizer: " + std::string(meta.name)).c_str());
+        if (!opt_r) continue;
+        std::unique_ptr<nn::Optimizer>& opt = *opt_r;
 
         for (std::size_t s = 0; s < 3; ++s)
             fx.step(*opt, s);
@@ -173,7 +161,7 @@ void test_state_presence()
               ("状态张量数 = " + std::to_string(want) + "（" + std::string(meta.name) +
                "），实际 " + std::to_string(state.size()))
                   .c_str());
-        if (meta.state_bufs == 0 && meta.name != "adamwquant")
+        if (meta.state_bufs == 0)
             CHECK(state.empty(), "无状态优化器（sgd）导出的状态为空");
         else if (state.empty())
             CHECK(false, "有状态优化器不得导出空状态（新优化器必须实现 save_state）");
@@ -217,12 +205,13 @@ void test_resume_continuity()
         // A：不中断直跑
         Fixture a;
         a.build();
-        auto opt_a = make(a, name);
-        if (!opt_a)
+        auto opt_a_r = make(a, name);
+        if (!opt_a_r)
         {
             CHECK(false, "create_optimizer (A)");
             continue;
         }
+        std::unique_ptr<nn::Optimizer>& opt_a = *opt_a_r;
         for (std::size_t s = 0; s < kTotal; ++s)
             a.step(*opt_a, s);
         const auto params_a = a.snapshot();
@@ -231,12 +220,13 @@ void test_resume_continuity()
         Fixture b;
         b.build();
         b.set_params_from_seed(1);   // 与 A 同一初值
-        auto opt_b = make(b, name);
-        if (!opt_b)
+        auto opt_b_r = make(b, name);
+        if (!opt_b_r)
         {
             CHECK(false, "create_optimizer (B)");
             continue;
         }
+        std::unique_ptr<nn::Optimizer>& opt_b = *opt_b_r;
         for (std::size_t s = 0; s < kSplit; ++s)
             b.step(*opt_b, s);
         std::vector<nn::Tensor> saved;
@@ -245,18 +235,19 @@ void test_resume_continuity()
         const std::uint64_t saved_step = opt_b->state_step();
 
         opt_b.reset();                       // "进程死了"：优化器连同状态一起消失
-        auto opt_b2 = make(b, name);         // 重启后重新构造（状态为零初始化）
-        if (!opt_b2)
+        auto opt_b2_r = make(b, name);       // 重启后重新构造（状态为零初始化）
+        if (!opt_b2_r)
         {
             CHECK(false, "create_optimizer (B2)");
             continue;
         }
+        std::unique_ptr<nn::Optimizer>& opt_b2 = *opt_b2_r;
         opt_b2->set_state_step(saved_step);
         auto lr2 = opt_b2->load_state(saved);
         CHECK(lr2.has_value(), ("load_state（重启）: " + name).c_str());
         for (std::size_t s = kSplit; s < kTotal; ++s)
             b.step(*opt_b2, s);
-        CHECK(same_params(params_a, b.snapshot()),
+        CHECK(matrices_exactly_equal(params_a, b.snapshot()),
               ("重启续跑与直跑参数逐位一致（" + name + "）").c_str());
 
         // 负例：不恢复状态（冷启动续跑）必须与直跑**不同** —— 否则上一条不具判别力
@@ -265,28 +256,30 @@ void test_resume_continuity()
         Fixture c;
         c.build();
         c.set_params_from_seed(1);
-        auto opt_c = make(c, name);
-        if (!opt_c)
+        auto opt_c_r = make(c, name);
+        if (!opt_c_r)
         {
             CHECK(false, "create_optimizer (C)");
             continue;
         }
+        std::unique_ptr<nn::Optimizer>& opt_c = *opt_c_r;
         for (std::size_t s = 0; s < kSplit; ++s)
             c.step(*opt_c, s);
         opt_c.reset();
-        auto opt_c2 = make(c, name);         // 不载入状态、不恢复 t
-        if (!opt_c2)
+        auto opt_c2_r = make(c, name);       // 不载入状态、不恢复 t
+        if (!opt_c2_r)
         {
             CHECK(false, "create_optimizer (C2)");
             continue;
         }
+        std::unique_ptr<nn::Optimizer>& opt_c2 = *opt_c2_r;
         for (std::size_t s = kSplit; s < kTotal; ++s)
             c.step(*opt_c2, s);
         if (stateful)
-            CHECK(!same_params(params_a, c.snapshot()),
+            CHECK(!matrices_exactly_equal(params_a, c.snapshot()),
                   ("冷启动续跑与直跑不同（负例具判别力：" + name + "）").c_str());
         else
-            CHECK(same_params(params_a, c.snapshot()),
+            CHECK(matrices_exactly_equal(params_a, c.snapshot()),
                   ("无状态优化器（" + name + "）冷启动续跑 = 直跑（无状态可丢）").c_str());
     }
 }
@@ -297,12 +290,13 @@ void test_state_mismatch()
     std::cout << "\n── [5] 状态不匹配 → 明确报错 ──\n";
     Fixture fx;
     fx.build();
-    auto opt = make(fx, "adam");
-    if (!opt)
+    auto opt_r = make(fx, "adam");
+    if (!opt_r)
     {
         CHECK(false, "create_optimizer");
         return;
     }
+    std::unique_ptr<nn::Optimizer>& opt = *opt_r;
     for (std::size_t s = 0; s < 2; ++s)
         fx.step(*opt, s);
     std::vector<nn::Tensor> state;
@@ -318,8 +312,8 @@ void test_state_mismatch()
     auto bad_shape = opt->load_state(wrong_shape);
     CHECK(!bad_shape.has_value(), "状态张量形状不符 → 报错");
     // sgd 无状态：给非空状态 → 报错
-    auto sgd = make(fx, "sgd");
-    if (sgd) CHECK(!sgd->load_state(state).has_value(), "无状态优化器收到状态 → 报错");
+    auto sgd_r = make(fx, "sgd");
+    if (sgd_r) CHECK(!(*sgd_r)->load_state(state).has_value(), "无状态优化器收到状态 → 报错");
 }
 } // namespace
 

@@ -30,6 +30,7 @@
 // ───────────────────────────────────────────────────────────────────────────
 
 #include "compute_layer_base.hpp"
+#include "model_spec.hpp"   // PosEncodingType（两个工厂的分发词表，L3 纯数据规格）
 
 #include <cmath>
 #include <cstddef>

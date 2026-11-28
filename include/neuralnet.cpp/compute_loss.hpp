@@ -284,6 +284,11 @@ public:
         if (!loss_mask.empty() && loss_mask.size() != total)
             EX_FAIL("sparse CE: mask size mismatch");
         if (classes == 0 || total == 0) EX_FAIL("sparse CE: empty input");
+        // 标签按浮点打包并经 RowGather 取值，超出 2^24 的 id 不能被 f32 精确表示
+        // （会舍入到相邻整数 → 取错行 → loss/梯度静默错值），故在此拒绝。
+        if (vocab_size > (std::size_t{1} << 24))
+            EX_FAIL("sparse CE: vocab_size 超出上限 2^24（实际 " + std::to_string(vocab_size) +
+                    "）——标签按浮点打包，超出后不可精确表示");
         // ── 融合路径（不物化全 softmax；失败直接透传错误，不降级） ──
         return fused_forward_sparse_(engine, logits, labels, loss_mask, vocab_size, num_valid_out,
                                      grad_reuse);

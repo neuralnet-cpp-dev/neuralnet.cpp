@@ -83,6 +83,8 @@ inline bool nn_nan_trace_on()
 
 // 最近一步喂进模型的 doc_ids（仅 NN_NAN_TRACE 时维护；命中时打印首样本的
 // 文档 id 序列与"每行可见列数"统计——文档感知掩码类缺陷靠它定位）。
+// 状态刻意用函数内 static：探针是单线程诊断路径（一个进程一条训练循环），
+// 不需要跨模块传递也没有并发读者。
 inline std::vector<std::size_t>& nn_nan_trace_doc_ids()
 {
     static std::vector<std::size_t> ids;
@@ -234,7 +236,14 @@ inline void log_text_train_gradient_stats(nn::ComputeEngine& engine,
         nn::Matrix mat;
         {
             auto m = engine.to_matrix(grad);
-            if (!m) continue;
+            if (!m)
+            {
+                // 诊断路径不终止训练，但下载失败不能无痕吞掉（否则统计静默缺项）
+                std::cerr << "    [" << tensor_idx << "] 梯度下载失败，跳过该张量: "
+                          << m.error().message << std::endl;
+                ++tensor_idx;
+                continue;
+            }
             mat = std::move(*m);
         }
 

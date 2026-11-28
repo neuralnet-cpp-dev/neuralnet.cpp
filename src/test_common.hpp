@@ -2,7 +2,9 @@
 //
 // 背景：本仓测试用「#define main test_xxx + #include 子测试.cpp」的聚合编译
 // 模式（见 expr_cpu_test.cpp / precision_test.cpp / layer_gradcheck_test.cpp）。
-// CHECK / make_tensor / check_close / approx / dot / close_to 收敛于本头
+// CHECK / CHECK_EX / make_tensor / check_close / approx / dot / close_to /
+// matrix_tensor / values_of / near_values / read_back /
+// matrices_exactly_equal / matrices_bit_identical / matrices_close 收敛于本头
 // （唯一副本），子测试通过 `#define` 重命名计数器接入聚合器；聚合器只需
 // 重命名 main、失败计数器与各测试独有的函数名（避免 ODR 冲突）。
 //
@@ -16,7 +18,7 @@
 //   3. 本头的函数均为 inline 单份定义；子测试**不得**再定义同名函数。
 //
 // 刻意不收编：
-//   · max_abs_diff —— 9 份副本语义有分叉（conv2d 版多形状守卫返回 1e9，
+//   · max_abs_diff —— 各文件副本语义有分叉（conv2d 版多形状守卫返回 1e9，
 //     其余无守卫），统一前需逐点确认语义，另案处理；
 //   · check_grad_tensor / eval_loss —— 按被测层类型特化，本就不可共享。
 // ─────────────────────────────────────────────────────────────────────────
@@ -25,10 +27,18 @@
 
 #include <exstl/error_macros.hpp>
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>   // std::system（子进程夹具）
+#include <initializer_list>
 #include <iostream>
 #include <string>
+#include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>   // WIFEXITED/WEXITSTATUS（normalize_system_rc）
+#endif
 import nn.cli;
 import nn.core;
 import nn.dataset;
@@ -57,6 +67,18 @@ import nn.train;
             std::printf("[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
             ++NN_TEST_COUNTER;                                            \
         }                                                                 \
+    } while (0)
+
+// CHECK 的"回显条件原文"变体：断言失败时连同失败条件的源码文本一起打印，
+// 便于在多分支场景里定位（纯诊断差异，失败计数口径与 CHECK 一致）。
+#define CHECK_EX(cond, msg)                                                \
+    do                                                                     \
+    {                                                                      \
+        if (!(cond))                                                       \
+        {                                                                  \
+            std::printf("[FAIL] %s:%d: %s  (%s)\n", __FILE__, __LINE__, (msg), #cond); \
+            ++NN_TEST_COUNTER;                                             \
+        }                                                                  \
     } while (0)
 
 // ── M1 访问收口（docs/internal/17 §4.1）：库外一律经引擎上传/下载 ───────
@@ -169,4 +191,197 @@ inline bool close_to(const nn::Matrix& a, const nn::Matrix& b, nn::Scalar tol,
     std::cout << "    [" << idx << "] " << name << "  max_abs=" << max_abs
               << "  max_rel=" << max_rel << (pass ? "  OK" : "  FAIL") << "\n";
     return pass;
+}
+
+// ── 由字面量建张量（行主序展平；数值个数与形状不符 = 夹具错误，非数值失败）──
+inline nn::Tensor matrix_tensor(nn::ComputeEngine& e, std::size_t rows, std::size_t cols,
+                                std::initializer_list<float> values)
+{
+    nn::Matrix m(rows, cols);
+    EX_ASSERT_ALWAYS(values.size() == m.size(), "matrix_tensor: 数值个数与形状不符");
+    auto sp = m.span();
+    std::size_t i = 0;
+    for (float v : values)
+        sp[i++] = v;
+    return upload(e, m);
+}
+
+// ── 取张量为 host 侧展平数组（零拷贝读序 = 行主序）─────────────────────────
+inline std::vector<float> values_of(nn::ComputeEngine& e, const nn::Tensor& t)
+{
+    const auto m = download(e, t);
+    std::vector<float> out;
+    out.reserve(m.size());
+    for (float v : m.span())
+        out.push_back(v);
+    return out;
+}
+
+// ── 逐元素近等（相对容差 tol*(1+|want|)）───────────────────────────────────
+// tol 无默认值：各测试的数值来源不同（闭式手算 / float 有限差分 / 混合精度），
+// 容差必须写在调用点，否则默认值会悄悄收紧或放宽别处的判别力。
+inline bool near_values(const std::vector<float>& got, const std::vector<float>& want, float tol)
+{
+    if (got.size() != want.size()) return false;
+    for (std::size_t i = 0; i < got.size(); ++i)
+        if (std::fabs(got[i] - want[i]) > tol * (1.0f + std::fabs(want[i]))) return false;
+    return true;
+}
+
+// ── 取张量为 host 侧展平数组（Scalar 版，供参数快照/自比用）────────────────
+inline std::vector<nn::Scalar> read_back(nn::ComputeEngine& e, const nn::Tensor& t)
+{
+    const auto m = download(e, t);
+    return std::vector<nn::Scalar>(m.span().begin(), m.span().end());
+}
+
+// ── 矩阵比较三件（语义必须靠名字区分：值相等 / 位型相等 / 容差近等）─────────
+// ① 逐元素**值**相等（用 float ==；NaN 与自身比判不等）
+inline bool matrices_exactly_equal(const nn::Matrix& a, const nn::Matrix& b)
+{
+    if (a.rows() != b.rows() || a.cols() != b.cols()) return false;
+    const auto sa = a.span();
+    const auto sb = b.span();
+    for (std::size_t i = 0; i < sa.size(); ++i)
+        if (sa[i] != sb[i]) return false;
+    return true;
+}
+
+// ② 逐元素**位型**相等：打包容器（f32 张量承载原始字）里可能是 NaN 位型，
+//    用 == 会误报不等，必须按 uint32 位型比。
+inline bool matrices_bit_identical(const nn::Matrix& a, const nn::Matrix& b)
+{
+    if (a.rows() != b.rows() || a.cols() != b.cols()) return false;
+    const auto sa = a.span();
+    const auto sb = b.span();
+    for (std::size_t i = 0; i < sa.size(); ++i)
+        if (std::bit_cast<std::uint32_t>(sa[i]) != std::bit_cast<std::uint32_t>(sb[i])) return false;
+    return true;
+}
+
+// ① 的逐矩阵序列版本（参数/梯度列表整体值相等；形状不齐 = 不等）
+inline bool matrices_exactly_equal(const std::vector<nn::Matrix>& a,
+                                   const std::vector<nn::Matrix>& b)
+{
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (!matrices_exactly_equal(a[i], b[i])) return false;
+    return true;
+}
+
+// ③ 容差近等（对称相对容差 tol*(1+|a|+|b|)；NaN 一律判不等）
+inline bool matrices_close(const nn::Matrix& a, const nn::Matrix& b, nn::Scalar tol)
+{
+    if (a.rows() != b.rows() || a.cols() != b.cols()) return false;
+    const auto sa = a.span();
+    const auto sb = b.span();
+    for (std::size_t i = 0; i < sa.size(); ++i)
+    {
+        const nn::Scalar d = std::fabs(sa[i] - sb[i]);
+        if (!(d <= tol * (1.0f + std::fabs(sa[i]) + std::fabs(sb[i])))) return false;
+    }
+    return true;
+}
+
+// ③ 的逐矩阵序列版本（参数/梯度列表整体近等）
+inline bool matrices_close(const std::vector<nn::Matrix>& a, const std::vector<nn::Matrix>& b,
+                           nn::Scalar tol)
+{
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (!matrices_close(a[i], b[i], tol)) return false;
+    return true;
+}
+
+// ── 参数快照 / L1 位移（训练冒烟"参数确实移动"类断言共用）──────────────────
+// 快照 = parameters() 顺序展平为宿主 f32 数组；I/O 失败属测试环境错误 → 终止
+//（EX_ASSERT_ALWAYS：Release 下同样终止，避免随后解引用 UB）。
+inline std::vector<nn::Scalar> snapshot_params(nn::ComputeEngine& eng, nn::Model& model)
+{
+    std::vector<nn::Scalar> out;
+    for (auto& t : model.parameters())
+    {
+        auto m = eng.to_matrix(t.get(), nn::Precision::F32);
+        EX_ASSERT_ALWAYS(m, "snapshot_params: to_matrix failed");
+        for (auto v : m->span())
+            out.push_back(v);
+    }
+    return out;
+}
+
+// L1 位移 Σ|Δ|；尺寸不齐返回 -1（调用方按"不移动/不一致"处理时先查 size）。
+inline double l1_move(const std::vector<nn::Scalar>& a, const std::vector<nn::Scalar>& b)
+{
+    if (a.size() != b.size()) return -1.0;
+    double s = 0;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        s += std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+    return s;
+}
+
+// ── 子进程夹具（assert_test / assert_always_test 共用）────────────────────
+// std::system 无法启动时的哨兵退出码（区别于任何真实子进程退出码）。
+inline constexpr int kTestSkipSystem = -1;
+
+// MSVC 的 std::system → cmd /c：命令串以引号开头会触发 cmd 的"首尾成对剥除"
+// 规则（剥掉首引号 → 内层引号失衡 → 整串被当命令名，子进程不执行）。加
+// cmd /c 前缀让字符串不以引号开头 → 引号按字面解析（发布门禁 MSVC 矩阵实测）。
+// stderr_path 非空时追加重定向（POSIX 与 cmd /c 均接受 `2> path`）。
+[[nodiscard]] inline std::string child_cmd(const std::string& self, const std::string& args,
+                                           const char* stderr_path = nullptr)
+{
+#ifdef _WIN32
+    std::string cmd = "cmd /c \"" + self + "\" " + args;
+#else
+    std::string cmd = "\"" + self + "\" " + args;
+#endif
+    if (stderr_path != nullptr) cmd += std::string(" 2> ") + stderr_path;
+    return cmd;
+}
+
+// 启动子进程并返回（已归一化的）退出码；无法启动 → kTestSkipSystem + 打印 SKIP。
+[[nodiscard]] inline int run_child(const std::string& self, const std::string& args,
+                                   const char* stderr_path = nullptr)
+{
+    const std::string cmd = child_cmd(self, args, stderr_path);
+    const int rc = std::system(cmd.c_str());
+    if (rc == -1)
+    {
+        std::printf("[SKIP] 无法启动子进程（system 返回 -1）\n");
+        return kTestSkipSystem;
+    }
+    return rc;
+}
+
+// std::system 退出码归一化（Windows 直接返回；POSIX 解 WIFEXITED/WIFSIGNALED）。
+[[nodiscard]] inline int normalize_system_rc(int rc)
+{
+#ifdef _WIN32
+    return rc;
+#else
+    if (WIFEXITED(rc)) return WEXITSTATUS(rc);
+    if (WIFSIGNALED(rc)) return 128 + WTERMSIG(rc);
+    return rc;
+#endif
+}
+
+// 读整个文件为字符串（打不开 → 空串）。MSVC CRT 把 fopen 标记 deprecated
+// （-Werror 下编译失败）→ 走 fopen_s；clang++ 在 Windows 下也定义 _MSC_VER，
+// 故不能按"编译器"判分支。
+[[nodiscard]] inline std::string read_file_contents(const char* path)
+{
+    std::string s;
+    std::FILE* f = nullptr;
+#if defined(_MSC_VER)
+    if (fopen_s(&f, path, "rb") != 0) f = nullptr;
+#else
+    f = std::fopen(path, "rb");
+#endif
+    if (f == nullptr) return s;
+    char buf[512];
+    std::size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
+        s.append(buf, n);
+    std::fclose(f);
+    return s;
 }

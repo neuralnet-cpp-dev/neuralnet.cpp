@@ -570,6 +570,67 @@ void test_spec_roundtrip()
     std::remove(file.c_str());
 }
 
+// ── [8]/[9] 共享的端到端小训练循环（两处用例只差超参与收敛判据）───────────
+// 单步序列 = zero_grad → forward → MSE → backward → step。任一步失败都打印引擎
+// 错误原文并计入 CHECK（cond 回显定位到具体哪一步），返回 false。
+bool run_mse_train_loop(nn::Model& model, nn::Optimizer& opt, nn::MSELoss& mse,
+                        nn::ComputeEngine& eng, const nn::Tensor& x, const nn::Tensor& y,
+                        int steps, float& first, float& last)
+{
+    const auto report = [](const char* what, const std::string& msg)
+    {
+        std::printf("    [FAIL] %s: %s\n", what, msg.c_str());
+        CHECK(false, what);
+    };
+    first = -1.f;
+    last = -1.f;
+    for (int step = 0; step < steps; ++step)
+    {
+        if (auto r = model.zero_grad(); !r)
+        {
+            report("zero_grad", r.error().message);
+            return false;
+        }
+        auto pred = model.forward(x);
+        if (!pred)
+        {
+            report("forward", pred.error().message);
+            return false;
+        }
+        auto loss = mse.forward(eng, *pred, y);
+        if (!loss)
+        {
+            report("loss", loss.error().message);
+            return false;
+        }
+        if (!std::isfinite(*loss))
+        {
+            CHECK(false, "loss 非有限");
+            return false;
+        }
+        if (step == 0) first = *loss;
+        last = *loss;
+        auto grad = mse.backward();
+        if (!grad)
+        {
+            report("loss.backward", "no grad");
+            return false;
+        }
+        if (auto r = model.backward(*grad); !r)
+        {
+            report("model.backward", r.error().message);
+            return false;
+        }
+        if (auto r = opt.step(); !r)
+        {
+            report("optimizer.step", r.error().message);
+            return false;
+        }
+    }
+    std::printf("    loss: %.6f → %.6f（%d 步）\n", first, last, steps);
+    return true;
+}
+
 bool test_training(nn::ComputeEngine& eng, const char* dev)
 {
     std::printf("[7] BitLinear MLP 端到端小训练（%s）：loss 收敛\n", dev);
@@ -599,10 +660,11 @@ bool test_training(nn::ComputeEngine& eng, const char* dev)
     }
     nn::Model& model = *m_r;
 
-    auto opt = nn::create_optimizer("adam", eng, model.parameters(), model.param_gradients(),
-                                    /*lr=*/0.05f, /*wd=*/0.0f, t1);
-    CHECK(opt != nullptr, "优化器创建成功");
-    if (!opt) return false;
+    auto opt_r = nn::create_optimizer("adam", eng, model.parameters(), model.param_gradients(),
+                                      /*lr=*/0.05f, /*wd=*/0.0f, t1);
+    CHECK(opt_r.has_value(), "优化器创建成功");
+    if (!opt_r) return false;
+    std::unique_ptr<nn::Optimizer>& opt = *opt_r;
 
     nn::MSELoss mse;
     mse.set_precision_profile(t1);
@@ -611,56 +673,7 @@ bool test_training(nn::ComputeEngine& eng, const char* dev)
 
     float first = -1.f, last = -1.f;
     constexpr int STEPS = 300;
-    // 失败时打印引擎错误原文（GPU 上多为"注册表 miss（JIT 兜底）/精度签名不支持"）
-    const auto report = [](const char* what, const std::string& msg)
-    {
-        std::printf("    [FAIL] %s: %s\n", what, msg.c_str());
-        CHECK(false, what);
-    };
-    for (int step = 0; step < STEPS; ++step)
-    {
-        if (auto r = model.zero_grad(); !r)
-        {
-            report("zero_grad", r.error().message);
-            return false;
-        }
-        auto pred = model.forward(Xt);
-        if (!pred)
-        {
-            report("forward", pred.error().message);
-            return false;
-        }
-        auto loss = mse.forward(eng, *pred, Yt);
-        if (!loss)
-        {
-            report("loss", loss.error().message);
-            return false;
-        }
-        if (!std::isfinite(*loss))
-        {
-            CHECK(false, "loss 非有限");
-            return false;
-        }
-        if (step == 0) first = *loss;
-        last = *loss;
-        auto grad = mse.backward();
-        if (!grad)
-        {
-            report("loss.backward", "no grad");
-            return false;
-        }
-        if (auto r = model.backward(*grad); !r)
-        {
-            report("model.backward", r.error().message);
-            return false;
-        }
-        if (auto r = opt->step(); !r)
-        {
-            report("optimizer.step", r.error().message);
-            return false;
-        }
-    }
-    std::printf("    loss: %.6f → %.6f（%d 步）\n", first, last, STEPS);
+    if (!run_mse_train_loop(model, *opt, mse, eng, Xt, Yt, STEPS, first, last)) return false;
     CHECK(last < first * 0.7f, "loss 显著下降（量化权重仍可训练）");
     return true;
 }
@@ -724,67 +737,20 @@ bool test_preset_t1_58(nn::ComputeEngine& eng, const char* dev)
     for (auto& v : Ym.span())
         v = ud(rng);
 
-    auto opt = nn::create_optimizer("adamw", eng, model.parameters(), model.param_gradients(),
-                                    /*lr=*/0.05f, /*wd=*/0.0f, t1);
-    CHECK(opt != nullptr, "预设创建优化器成功");
-    if (!opt) return false;
+    auto opt_r = nn::create_optimizer("adamw", eng, model.parameters(), model.param_gradients(),
+                                      /*lr=*/0.05f, /*wd=*/0.0f, t1);
+    CHECK(opt_r.has_value(), "预设创建优化器成功");
+    if (!opt_r) return false;
+    std::unique_ptr<nn::Optimizer>& opt = *opt_r;
 
     nn::MSELoss mse;
     mse.set_precision_profile(t1);
     const nn::Tensor Xt = upload(eng, Xm);
     const nn::Tensor Yt = upload(eng, Ym);
 
-    const auto report = [](const char* what, const std::string& msg)
-    {
-        std::printf("    [FAIL] %s: %s\n", what, msg.c_str());
-        CHECK(false, what);
-    };
-    float first = -1.f, last = -1.f;
     constexpr int STEPS = 60;
-    for (int step = 0; step < STEPS; ++step)
-    {
-        if (auto r = model.zero_grad(); !r)
-        {
-            report("zero_grad", r.error().message);
-            return false;
-        }
-        auto pred = model.forward(Xt);
-        if (!pred)
-        {
-            report("forward", pred.error().message);
-            return false;
-        }
-        auto loss = mse.forward(eng, *pred, Yt);
-        if (!loss)
-        {
-            report("loss", loss.error().message);
-            return false;
-        }
-        if (!std::isfinite(*loss))
-        {
-            CHECK(false, "loss 非有限");
-            return false;
-        }
-        if (step == 0) first = *loss;
-        last = *loss;
-        auto grad = mse.backward();
-        if (!grad)
-        {
-            report("loss.backward", "no grad");
-            return false;
-        }
-        if (auto r = model.backward(*grad); !r)
-        {
-            report("model.backward", r.error().message);
-            return false;
-        }
-        if (auto r = opt->step(); !r)
-        {
-            report("optimizer.step", r.error().message);
-            return false;
-        }
-    }
-    std::printf("    loss: %.6f → %.6f（%d 步）\n", first, last, STEPS);
+    float first = -1.f, last = -1.f;
+    if (!run_mse_train_loop(model, *opt, mse, eng, Xt, Yt, STEPS, first, last)) return false;
     CHECK(last < first * 0.5f, "预设（三值权重 + f16 存储）训练 loss 下降到一半以下");
     return true;
 }

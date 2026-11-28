@@ -73,23 +73,7 @@ std::filesystem::path scratch_dir()
 [[nodiscard]] nn::ModelSpec tiny_spec()
 { return nn::make_gpt_spec(VOCAB, D_MODEL, SEQ_LEN, HEADS, D_FF, LAYERS); }
 
-// 按参数顺序拍参数快照（宿主侧 f32；用于"参数确实移动"的断言）
-[[nodiscard]] std::vector<nn::Scalar> params_snapshot(nn::ComputeEngine& eng, nn::Model& m)
-{
-    std::vector<nn::Scalar> out;
-    for (auto& t : m.parameters())
-    {
-        auto mat = eng.to_matrix(t.get());
-        if (!mat)
-        {
-            out.push_back(-1e30f);
-            continue;
-        }
-        for (auto v : mat->span())
-            out.push_back(v);
-    }
-    return out;
-}
+// snapshot_params 收敛于 test_common.hpp（snapshot_params）。
 
 // 按参数顺序逐元素比较两个模型（同引擎、逐位相等；顺序由 parameters() 决定）
 [[nodiscard]] bool params_identical(nn::ComputeEngine& eng, nn::Model& a, nn::Model& b)
@@ -392,10 +376,11 @@ void test_role_gate_and_roundtrip(const std::filesystem::path& dir)
         }
 
         // 8 步 Adam：backward 可跑（不是只读部署态）、参数确实移动（P1-7 验收）
-        auto opt = nn::create_optimizer("adam", eng, t_model.parameters(),
-                                        t_model.param_gradients(), 1e-2f, 0.0f, t1);
-        EX_ASSERT_ALWAYS(opt != nullptr, "text_train_modules_test: 建三值优化器失败");
-        const std::vector<nn::Scalar> before = params_snapshot(eng, t_model);
+        auto opt_r = nn::create_optimizer("adam", eng, t_model.parameters(),
+                                          t_model.param_gradients(), 1e-2f, 0.0f, t1);
+        EX_ASSERT_ALWAYS(opt_r.has_value(), "text_train_modules_test: 建三值优化器失败");
+        std::unique_ptr<nn::Optimizer>& opt = *opt_r;
+        const std::vector<nn::Scalar> before = snapshot_params(eng, t_model);
 
         nn::CrossEntropyLoss ce;
         ce.set_precision_profile(t1);
@@ -438,7 +423,7 @@ void test_role_gate_and_roundtrip(const std::filesystem::path& dir)
             }
         }
         CHECK(steps_ok, "三值 warm start 后 8 步 Adam（forward/loss/backward/step）全部成功");
-        const std::vector<nn::Scalar> after = params_snapshot(eng, t_model);
+        const std::vector<nn::Scalar> after = snapshot_params(eng, t_model);
         std::size_t moved = 0, total = 0;
         for (std::size_t i = 0; i < before.size() && i < after.size(); ++i)
         {
@@ -495,9 +480,10 @@ void test_train_state_wiring(const std::filesystem::path& dir)
     EX_ASSERT_ALWAYS(built, "test_train_state_wiring: 构建小 GPT 失败");
     nn::Model model = std::move(*built);
 
-    auto opt = nn::create_optimizer("adam", eng, model.parameters(), model.param_gradients(), 1e-3f,
-                                    0.0f, nn::PrecisionProfile{}, 0.9f, 0.999f);
-    EX_ASSERT_ALWAYS(opt != nullptr, "test_train_state_wiring: 建优化器失败");
+    auto opt_r = nn::create_optimizer("adam", eng, model.parameters(), model.param_gradients(), 1e-3f,
+                                      0.0f, nn::PrecisionProfile{}, 0.9f, 0.999f);
+    EX_ASSERT_ALWAYS(opt_r.has_value(), "test_train_state_wiring: 建优化器失败");
+    std::unique_ptr<nn::Optimizer>& opt = *opt_r;
     EX_ASSERT_ALWAYS(opt->step(), "test_train_state_wiring: 一步失败");
 
     nn::cli::TrainConfig cfg;
@@ -558,9 +544,10 @@ void test_train_state_wiring(const std::filesystem::path& dir)
     }
 
     // 重启：新优化器（状态零初始化）→ 载入断点状态 → t 与张量恢复
-    auto opt2 = nn::create_optimizer("adam", eng, model.parameters(), model.param_gradients(),
-                                     1e-3f, 0.0f, nn::PrecisionProfile{}, 0.9f, 0.999f);
-    EX_ASSERT_ALWAYS(opt2 != nullptr, "test_train_state_wiring: 重建优化器失败");
+    auto opt2_r = nn::create_optimizer("adam", eng, model.parameters(), model.param_gradients(),
+                                       1e-3f, 0.0f, nn::PrecisionProfile{}, 0.9f, 0.999f);
+    EX_ASSERT_ALWAYS(opt2_r.has_value(), "test_train_state_wiring: 重建优化器失败");
+    std::unique_ptr<nn::Optimizer>& opt2 = *opt2_r;
     CHECK(opt2->state_step() == 0, "新优化器的步计数器从 0 起（前置条件）");
     std::ostringstream out2;
     auto lr = nn::cli::load_optimizer_state(eng, path.string(), *opt2, out2);

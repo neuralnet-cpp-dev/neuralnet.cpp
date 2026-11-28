@@ -2,7 +2,7 @@
 
 // ══════════════════════════════════════════════════════════════════════════
 //  dataset.hpp — 统一数据集：.nndataset 读写 + nn::Dataset 只读类
-//  （设计见 docs/todo/19-unified-dataset.md §4/§5）
+//  （设计见 docs/internal/19-unified-dataset.md §4/§5）
 //
 //  文件布局（§4.3）：
 //    [label "NNDS" + file_version=1][文件级 kvrec v2][doc 块 arena ...]
@@ -89,7 +89,7 @@ struct TextCorpus
 
 // ── 存储单位：一个 doc（数据集里的一行文本）─────────────────────────────
 // **样本（训练单位）= 窗口**，由 dataset_samples.hpp 的 TextSampleSet 给出；
-// doc 只是 `.nndataset` 的存储/切分单位（裁决 #2/#3，docs/todo/19 §0）。
+// doc 只是 `.nndataset` 的存储/切分单位（裁决 #2/#3，docs/internal/19 §0）。
 // 本结构给"按 doc 访问"用（检查数据/切分调试），训练走窗口样本。
 struct TextDoc
 {
@@ -349,10 +349,31 @@ namespace detail
 read_doc_block(std::ifstream& ifs, std::uint64_t offset, bool has_mask)
 {
     ifs.clear();
+    ifs.seekg(0, std::ios::end);
+    const auto fsize_raw = ifs.tellg();
+    if (fsize_raw < 0) EX_FAIL("数据集文件大小不可读（seek 失败）");
+    const auto fsize = static_cast<std::uint64_t>(fsize_raw);
+    if (offset > fsize)
+        EX_FAIL("数据集 doc 块偏移越界（offset=" + std::to_string(offset) +
+                ", file_size=" + std::to_string(fsize) + "）");
+    ifs.clear();
     ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
     if (!ifs) EX_FAIL("数据集文件 seek 失败");
     std::uint64_t count = 0;
     if (!read_pod(ifs, count)) EX_FAIL("数据集 doc 块读取失败（token_count）");
+    // ── 未信任长度防御（与 model_serialization.hpp read_matrix_v5 同一威胁模型）──
+    // token_count 直接来自文件：损坏/恶意值（如 2^60）会在分配前把堆打爆 →
+    // -fno-exceptions 下 bad_alloc 直接 terminate，连 Result 都回不去。
+    // 判据：块占用的剩余字节必须能容纳 count 个 token（+ 可选 mask 字节），
+    // 用除法比较，全程不产生 count × 每元素字节 的乘法溢出。
+    {
+        const std::uint64_t payload = fsize - offset - sizeof(std::uint64_t);
+        const std::uint64_t bytes_per_token = 8u + (has_mask ? 1u : 0u);
+        if (count > payload / bytes_per_token)
+            EX_FAIL("数据集 doc 块的 token_count 超出文件剩余字节（count=" +
+                    std::to_string(count) + ", 可用 " + std::to_string(payload) +
+                    " 字节）；文件已损坏或被篡改");
+    }
     std::vector<std::size_t> tokens(static_cast<std::size_t>(count));
     for (auto& t : tokens)
     {
@@ -461,7 +482,7 @@ public:
     {
         if (is_vocab_only_) EX_FAIL("该文件是 .nnvocab 词表，不含数据集子集: " + path_);
         if (info_.kind != DatasetKind::Text)
-            EX_FAIL("tabular 数据集尚未支持（阶段四预留，见 docs/todo/19 §4.4）");
+            EX_FAIL("tabular 数据集尚未支持（阶段四预留，见 docs/internal/19 §4.4）");
         if (subset == DatasetSubset::Test && info_.test_docs == 0)
             EX_FAIL("该数据集没有 test 子集: " + path_);
         const std::vector<std::uint64_t>& index_table =
@@ -491,7 +512,7 @@ public:
     {
         if (is_vocab_only_) EX_FAIL("该文件是 .nnvocab 词表，不含数据集子集: " + path_);
         if (info_.kind != DatasetKind::Text)
-            EX_FAIL("tabular 数据集尚未支持（阶段四预留，见 docs/todo/19 §4.4）");
+            EX_FAIL("tabular 数据集尚未支持（阶段四预留，见 docs/internal/19 §4.4）");
         const bool test = (subset == DatasetSubset::Test);
         const std::vector<std::uint64_t>& index = test ? test_index_ : train_index_;
         if (test && info_.test_docs == 0) EX_FAIL("该数据集没有 test 子集");

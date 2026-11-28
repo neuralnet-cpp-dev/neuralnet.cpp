@@ -41,7 +41,7 @@ namespace nn
 //  解码：直接拼接字节
 // ═══════════════════════════════════════════════════════════════════════════
 
-class BPETokenizer : public Tokenizer
+class BPETokenizer : public BpeTokenizerBase
 {
 public:
     static constexpr std::size_t BYTE_BASE = 256;
@@ -241,45 +241,10 @@ public:
         result.reserve(ids.size());
         for (auto id : ids)
         {
-            // 对话标记 → 原始文本
-            if (id == markers_.system)
+            // 对话标记 → 原始文本（标记串唯一真源在基类 dialogue_marker_strings）
+            if (const std::string_view mark = dialogue_marker_text_(id); !mark.empty())
             {
-                result += "<|system|>";
-                continue;
-            }
-            if (id == markers_.system_end)
-            {
-                result += "<|end_of_system|>";
-                continue;
-            }
-            if (id == markers_.user)
-            {
-                result += "<|user|>";
-                continue;
-            }
-            if (id == markers_.user_end)
-            {
-                result += "<|end_of_user|>";
-                continue;
-            }
-            if (id == markers_.assistant)
-            {
-                result += "<|assistant|>";
-                continue;
-            }
-            if (id == markers_.assistant_end)
-            {
-                result += "<|end_of_assistant|>";
-                continue;
-            }
-            if (id == markers_.start_think)
-            {
-                result += "<think>";
-                continue;
-            }
-            if (id == markers_.end_think)
-            {
-                result += "</think>";
+                result += mark;
                 continue;
             }
             result += id < vocab_.size() ? vocab_[id] : std::string{REPLACEMENT_CHAR};
@@ -325,6 +290,7 @@ public:
                     }
                     ++pos;
                     std::size_t nums[3]{};
+                    std::size_t parsed = 0;
                     for (int n = 0; n < 3; ++n)
                     {
                         while (pos < content.size() &&
@@ -336,9 +302,18 @@ public:
                         while (pos < content.size() && content[pos] >= '0' && content[pos] <= '9')
                             ++pos;
                         if (pos > digit_start)
-                            std::from_chars(content.data() + digit_start, content.data() + pos,
-                                            nums[n]);
+                        {
+                            const auto [ptr, ec] = std::from_chars(
+                                content.data() + digit_start, content.data() + pos, nums[n]);
+                            if (ec != std::errc{}) break;   // 数字超出 size_t 范围
+                            ++parsed;
+                        }
                     }
+                    // 凑不够三元组 = 词表损坏：静默入表会产出错误合并规则，
+                    // 且此后再无机会发现（旧 JSON 只是只读迁移路径，宁可拒绝）。
+                    if (parsed != 3)
+                        EX_FAIL("旧 JSON 词表的 merges 条目不是完整三元组（已解析 " +
+                                std::to_string(parsed) + " 个数字）；词表已损坏");
                     while (pos < content.size() && content[pos] != ']')
                         ++pos;
                     if (pos < content.size()) ++pos;
@@ -358,19 +333,23 @@ public:
 
     [[nodiscard]] static std::vector<std::string> pre_tokenize(std::string_view text)
     {
-        // 保留特殊标记（按长度降序，最长匹配优先，如 <|tool_result|> 优先于 <|tool|>）
+        // 保护标记 = 6 个对话标记（system…end_of_assistant，不含 <think>：思维标记
+        // 走普通字节路径）+ 8 个保留 token；串的单一真源在基类的
+        // dialogue_marker_strings / reserved_extra_tokens。按长度降序 = 最长匹配优先
+        // （如 <|tool_result|> 优先于 <|tool|>）。
         // 表是 constexpr 编译期常量且**不加 static**：函数内 static 局部量在「三个模块
         // GMF 文本包含同一头 → 消费方 TU 同时加载」时被 clang 发射成两份全局（一份带
         // 初值、一份恒零），标记循环恰绑定恒零副本——标记匹配整体失效（llvm#239625
         // 同族错代码，台账 36 号 C6 语境）。非静态 constexpr 无全局实体，逐处折叠常量。
         constexpr std::array<std::string_view, 14> markers = []
         {
-            std::array<std::string_view, 14> m = {
-                "<|system|>",      "<|end_of_system|>", "<|user|>",
-                "<|end_of_user|>", "<|assistant|>",     "<|end_of_assistant|>",
-                "<|end_of_turn|>", "<|sep|>",           "<|tool|>",
-                "<|tool_result|>", "<|image|>",         "<|audio|>",
-                "<|video|>",       "<|file|>"};
+            constexpr auto dialogue = dialogue_marker_strings();
+            constexpr auto extras = reserved_extra_tokens();
+            std::array<std::string_view, 14> m{};
+            for (std::size_t i = 0; i < 6; ++i)
+                m[i] = dialogue[i];
+            for (std::size_t i = 0; i < extras.size(); ++i)
+                m[6 + i] = extras[i];
             std::sort(m.begin(), m.end(),
                       [](std::string_view a, std::string_view b) { return a.size() > b.size(); });
             return m;

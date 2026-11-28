@@ -266,10 +266,6 @@ void test_gradcheck()
         EX_ASSERT_ALWAYS(cp, "gradcheck perturb: copy_from failed");
     };
 
-    const nn::Scalar base_q = q.cols() > 0 ? nn::Scalar{0} : nn::Scalar{0};
-    (void)base_q;
-    const nn::Scalar base_loss = eval();
-
     std::size_t bad_q = 0, bad_m = 0;
     // query 侧抽 4 个条目
     const std::size_t nq = d_model * batch * seq_q;
@@ -311,7 +307,6 @@ void test_gradcheck()
             ++bad_m;
         }
     }
-    (void)base_loss;
     CHECK(bad_q == 0, "[5] grad_query 数值梯度一致");
     CHECK(bad_m == 0, "[5] grad_memory 数值梯度一致");
 }

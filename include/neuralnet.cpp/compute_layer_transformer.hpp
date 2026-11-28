@@ -7,11 +7,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <iostream>
 #include <limits>
 #include <memory>
-#include <random>
 #include <vector>
 
 #include "compute_engine.hpp"
@@ -22,6 +19,15 @@
 namespace nn
 {
 
+// ══════════════════════════════════════════════════════════════════════════
+// PositionalEncoding — 固定的正弦位置编码**层**（ViT 用）
+//
+// 与 compute_position_encoding.hpp 的 `PositionEncoder` 族分工：
+//   · PositionEncoder = 策略对象（非 Layer），按注入点（嵌入侧/Q-K 侧/分数侧）
+//     选择性覆写，由工厂在构造期选定；覆盖 Learned/Sinusoidal/RoPE/ALiBi/None。
+//   · 本类 = 一个可放进 `Model` 的**叶子 Layer**：把 (d_model, N) 的编码表加到
+//     序列上，无参数、无反向（梯度直接穿透）。只在 ViT 的编码器前使用。
+// ══════════════════════════════════════════════════════════════════════════
 class PositionalEncoding final : public Layer
 {
 private:
@@ -71,6 +77,8 @@ private:
     }
 
 public:
+    [[nodiscard]] const char* layer_name() const noexcept override { return "PositionalEncoding"; }
+
     PositionalEncoding(std::size_t d_model, std::size_t max_len = 5000, std::size_t tile_size = 0)
         : d_model_(d_model), max_len_(max_len), tile_size_(tile_size)
     {
@@ -151,6 +159,10 @@ public:
                             norm2_->parameters());
     }
 
+    // 子层结构（部署格式的完整遍历；顺序 = 上面 `parameters()` 的拼接顺序）
+    [[nodiscard]] std::vector<Layer*> param_children() noexcept override
+    { return {&self_attn_, norm1_.get(), &ff_, norm2_.get()}; }
+
     std::vector<TensorRef> param_gradients() override
     {
         return collect_refs(self_attn_.param_gradients(), norm1_->param_gradients(),
@@ -171,10 +183,12 @@ public:
 
     [[nodiscard]] exstl::Result<Tensor> forward_recompute(const Tensor& saved_input) override
     {
-        // 临时关闭本层及其子层的 checkpoint 模式，使 forward 重建缓存
+        // 临时关闭本层及其子层的 checkpoint 模式使 forward 重建缓存，随后恢复
+        // 进入前的前值（失败路径同样恢复——本层的标志位不该被这次重算改写）。
+        const bool prev_ckpt = checkpoint_mode_;
         set_checkpoint_mode(false);
         auto r = forward(saved_input);
-        set_checkpoint_mode(true);
+        set_checkpoint_mode(prev_ckpt);
         return r;
     }
 
@@ -324,6 +338,17 @@ public:
         return refs;
     }
 
+    // 子层结构（部署格式的完整遍历；顺序 = 上面 `parameters()` 的拼接顺序）
+    [[nodiscard]] std::vector<Layer*> param_children() noexcept override
+    {
+        std::vector<Layer*> r;
+        r.reserve(layers_.size() + 1);
+        for (auto& l : layers_)
+            r.push_back(&l);
+        if (ln_f_) r.push_back(ln_f_.get());
+        return r;
+    }
+
     std::vector<TensorRef> param_gradients() override
     {
         auto refs = collect_block_refs_(layers_, &TransformerEncoderLayer::param_gradients);
@@ -398,8 +423,8 @@ public:
         auto r = dsl::compute_into(engine, dsl::leaf(*g_re) * dsl::rparam(inv_num_patches_), *g_re);
         EX_TRY_CHECK(r);
         // (*g_re): (batch*d_model, 1) × ones_row_ (1, num_patches) → (batch*d_model, num_patches)
-        // 纯 matmul 走 DSL 直写（结构经 scan 的 TransformerEncoderLayer dry-run 登记；
-        // 注意该调用在 pooling 路径，scan 的 enc dry-run 覆盖 forward/backward）
+        // 纯 matmul 走 DSL 直写（GPU 首次执行时按结构 key 现编 GLSL 并写
+        // `.nnk` 缓存；本调用在 pooling 路径，结构由一个 1×num_patches 行广播组成）
         auto unpooled = dsl::compute(engine, dsl::matmul(*g_re, ones_row_, false, false),
                                      g_re->rows(), ones_row_.cols(), p_.compute);
         EX_TRY_CHECK(unpooled);
@@ -437,8 +462,14 @@ public:
 //      [r, b * num_patches + p] = 样本 b 的 patch p 的第 r 维特征
 //      这样下游 TransformerEncoder 可整体批量化（消除 per-sample 循环）。
 //
-// 注意: patch 提取涉及复杂重排，此处用 to_matrix/from_matrix 在 CPU 端
-//       完成（batch 边界，PCIe 传输符合纯 GPU 架构约定）。
+// 实现（纯引擎原语 + DSL）：
+//   不重叠 patch 展开 = `im2col` 的 k=patch_size / stride=patch_size / pad=0 特例。
+//   im2col 要求 x 为 (C*H*W, B)，故先把 (img², batch) 经 rearrange_3d 转成
+//   (batch*img², 1)、把 **batch 当作通道轴**（C=batch、B=1）——每行天然是
+//   「样本 b 的展平图像」，col 的行即「样本 b 的 patch 展平」，再由一次
+//   rearrange_3d(inverse) 给出 batch-major 列序。反向对称：rearrange_3d →
+//   `col2im`（伴随散射）→ rearrange_3d 还原 (img², batch)。
+//   全程纯数据搬运（无算术），与原宿主循环逐位一致；无宿主循环、无 PCIe 往返。
 // ══════════════════════════════════════════════════════════════════════════
 class PatchEmbedding final : public Layer
 {
@@ -449,7 +480,9 @@ private:
     std::size_t num_patches_;
     std::size_t patch_dim_;
     std::size_t d_model_;
-    Linear projection_;
+    // 投影层走线性层工厂（与 AttentionBase/FeedForward 同一形态）。ViT 明确
+    // 拒绝 T1_58，故工厂恒返回 Linear；成员用 unique_ptr 是为了与其余复合层同构。
+    std::unique_ptr<Layer> projection_;
     Tensor input_cache_;
 
 public:
@@ -458,7 +491,7 @@ public:
     PatchEmbedding(std::size_t img_size, std::size_t patch_size, std::size_t d_model)
         : img_size_(img_size), patch_size_(patch_size), grid_size_(img_size / patch_size),
           num_patches_(grid_size_ * grid_size_), patch_dim_(patch_size * patch_size),
-          d_model_(d_model), projection_(patch_dim_, d_model)
+          d_model_(d_model), projection_(make_linear_layer(patch_dim_, d_model))
     {
         // RV-01：不整除 → num_patches_ 少算、后续按错误形状索引 → 无条件终止
         EX_ASSERT_ALWAYS(img_size % patch_size == 0,
@@ -466,63 +499,60 @@ public:
     }
 
     [[nodiscard]] exstl::Result<void> init_impl(ComputeEngine& engine) override
-    { return projection_.init(engine); }
+    { return projection_->init(engine); }
 
     // ── D7：精度配置下传（§9.2）：投影层是复合层的唯一子层 ───────────────
     void set_precision_profile(const PrecisionProfile& profile) override
     {
         Layer::set_precision_profile(profile);
-        projection_.set_precision_profile(profile);
+        projection_->set_precision_profile(profile);
     }
 
     [[nodiscard]] std::size_t num_patches() const noexcept { return num_patches_; }
     [[nodiscard]] std::size_t d_model() const noexcept { return d_model_; }
 
-    std::vector<TensorRef> parameters() override { return projection_.parameters(); }
+    std::vector<TensorRef> parameters() override { return projection_->parameters(); }
 
-    std::vector<TensorRef> param_gradients() override { return projection_.param_gradients(); }
+    // 子层结构（部署格式的完整遍历；顺序 = 上面 `parameters()` 的拼接顺序）
+    [[nodiscard]] std::vector<Layer*> param_children() noexcept override
+    { return {projection_.get()}; }
+
+    std::vector<TensorRef> param_gradients() override { return projection_->param_gradients(); }
 
     [[nodiscard]] exstl::Result<Tensor> forward(const Tensor& input) override
     {
         ComputeEngine& engine = engine_ref();
         input_cache_ = input;
         const std::size_t batch = input.cols();
+        if (batch == 0) EX_FAIL("PatchEmbedding forward: batch must be > 0");
+        if (input.rows() != img_size_ * img_size_)
+            EX_FAIL("PatchEmbedding forward: input rows must be img_size²");
 
-        // Step 1: CPU 端提取 patches，直接生成 batch-major 列布局
-        //   all_patches[flat, b * num_patches + p] = image_b[pixel(flat, p)]
-        //   样本 b 占连续列块 [b*num_patches, (b+1)*num_patches)，
-        //   便于下游 MHA 的 rearrange_3d 按 batch 切分列块。
-        // （patch 提取是 PatchEmbedding 的算法职责，无对应 op-level 原语；
-        //  此处为 batch 边界的合法 CPU 预处理，与 GPTModel 的 gather_rows 同性质；
-        //  宿主桥走 span，不经 Matrix——17 §3 D11）
-        EX_TRY(in_v, nn::download_vector(engine, input));
-        const std::size_t in_cols = input.cols();
-
-        std::vector<Scalar> all_patches(patch_dim_ * batch * num_patches_);
-        for (std::size_t b = 0; b < batch; ++b)
+        // Step 0: (img², batch) → (batch*img², 1)：样本作通道轴、每列一个"批"，
+        //   out[b*img² + pix, 0] = input[pix, b]（rearrange_3d 纯布局重排）。
+        // Step 1: patch 展开（引擎原语）：im2col（C=batch, k=stride=patch_size, pad=0）
+        //   → col (batch*patch_dim, num_patches)：
+        //      col[b*patch_dim + pr*patch_size + pc, p] = 样本 b 的 patch p 的第 (pr,pc) 像素
+        //   （patch_dim 行序 pr*patch_size + pc 与展开后 patch 的行序一致）
+        // Step 2: rearrange_3d(inverse) → (patch_dim, batch*num_patches)：
+        //   out[flat, b*num_patches + p] = col[b*patch_dim + flat, p]，即 batch-major 列序，
+        //   样本 b 占连续列块 [b*num_patches, (b+1)*num_patches)，便于下游 MHA
+        //   的 rearrange_3d 按 batch 切分列块。
+        // 精度：patch 展开结果固定为 F32（投影层输入的既有口径；图像入口本就是
+        //   F32，非 F32 输入先显式升位）。
+        Tensor src = input;
+        Tensor cast_in;
+        if (input.precision() != Precision::F32)
         {
-            for (std::size_t p = 0; p < num_patches_; ++p)
-            {
-                const std::size_t gr = (p / grid_size_) * patch_size_;
-                const std::size_t gc = (p % grid_size_) * patch_size_;
-                const std::size_t col_idx = b * num_patches_ + p;  // batch-major
-                for (std::size_t pr = 0; pr < patch_size_; ++pr)
-                    for (std::size_t pc = 0; pc < patch_size_; ++pc)
-                    {
-                        const std::size_t flat = pr * patch_size_ + pc;
-                        const std::size_t pix = (gr + pr) * img_size_ + (gc + pc);
-                        all_patches[flat * (batch * num_patches_) + col_idx] =
-                            (*in_v)[pix * in_cols + b];
-                    }
-            }
+            EX_TRY(c, engine.cast(input, Precision::F32));
+            cast_in = std::move(*c);
+            src = cast_in;
         }
-
-        auto ap_t = nn::upload_span(engine, patch_dim_, batch * num_patches_, Precision::F32,
-                                        std::span(all_patches));
-        EX_TRY_CHECK(ap_t);
-
-        // Step 2: 投影 → (d_model, batch * num_patches) — 已是 batch-major，无需重排
-        return projection_.forward(*ap_t);
+        EX_TRY(x, engine.rearrange_3d(src, img_size_ * img_size_, batch, 1, /*inverse=*/false));
+        EX_TRY(col, engine.im2col(*x, batch, img_size_, img_size_, patch_size_, patch_size_, 0,
+                                  grid_size_, grid_size_));
+        EX_TRY(ap, engine.rearrange_3d(*col, patch_dim_, batch, num_patches_, /*inverse=*/true));
+        return projection_->forward(*ap);
     }
 
     [[nodiscard]] exstl::Result<Tensor> backward(const Tensor& grad_output) override
@@ -531,34 +561,26 @@ public:
         // grad_output: (d_model, batch * num_patches) — batch-major
         const std::size_t batch = grad_output.cols() / num_patches_;
 
-        // Step 1: 投影层反向 → (patch_dim, batch * num_patches) — batch-major
-        EX_TRY(bp, projection_.backward(grad_output));
+        // Step 1: 投影层反向 → (patch_dim, batch*num_patches) — batch-major
+        EX_TRY(bp, projection_->backward(grad_output));
 
-        // Step 2: 散射梯度回输入 → (img_size², batch)
-        auto gp_v = nn::download_vector(engine, *bp);   // 宿主桥（17 §3 D11）
-        EX_TRY_CHECK(gp_v);
-        const std::size_t gp_cols = bp->cols();
-
-        std::vector<Scalar> grad_input(img_size_ * img_size_ * batch);
-        for (std::size_t b = 0; b < batch; ++b)
+        // Step 2: 散射梯度回输入 —— forward 的逆序：
+        //   rearrange_3d → (batch*patch_dim, num_patches) → col2im（伴随后向）
+        //   → (batch*img², 1) → rearrange_3d(inverse) → (img_size², batch)
+        // 不重叠窗口下每个输入像素只有一个 tap 贡献，col2im 内是"0 + 该值"，
+        // 与原宿主循环的逐像素累加（初值 0 + 单次贡献）逐位相同。
+        Tensor src = *bp;
+        Tensor cast_in;
+        if (bp->precision() != Precision::F32)
         {
-            for (std::size_t p = 0; p < num_patches_; ++p)
-            {
-                const std::size_t gr = (p / grid_size_) * patch_size_;
-                const std::size_t gc = (p % grid_size_) * patch_size_;
-                const std::size_t col_idx = b * num_patches_ + p;  // batch-major
-                for (std::size_t pr = 0; pr < patch_size_; ++pr)
-                    for (std::size_t pc = 0; pc < patch_size_; ++pc)
-                    {
-                        const std::size_t flat = pr * patch_size_ + pc;
-                        const std::size_t pix = (gr + pr) * img_size_ + (gc + pc);
-                        const std::size_t gi = pix * batch + b;
-                        grad_input[gi] = grad_input[gi] + (*gp_v)[flat * gp_cols + col_idx];
-                    }
-            }
+            EX_TRY(c, engine.cast(*bp, Precision::F32));
+            cast_in = std::move(*c);
+            src = cast_in;
         }
-        return nn::upload_span(engine, img_size_ * img_size_, batch, Precision::F32,
-                                   std::span(grad_input));
+        EX_TRY(gcol, engine.rearrange_3d(src, patch_dim_, batch, num_patches_, /*inverse=*/false));
+        EX_TRY(gx, engine.col2im(*gcol, batch, img_size_, img_size_, patch_size_, patch_size_, 0,
+                                 grid_size_, grid_size_));
+        return engine.rearrange_3d(*gx, img_size_ * img_size_, batch, 1, /*inverse=*/true);
     }
 };
 

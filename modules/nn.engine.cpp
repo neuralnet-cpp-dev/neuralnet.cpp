@@ -3,7 +3,7 @@
 // 导出 = `export namespace nn { … }` 逐符号（D7 命名空间级导出已证伪）。
 // ⚠ 嵌套名（nn::cli::X / nn::dsl::X / nn::detail::X）必须**镜像原命名空间**
 // 导出——`using nn::cli::X;` 写在 nn 块里会被 clang 扁平引入为 nn::X，原限定
-// 路径不可见（实测）。宏不可导出（消费方 include <nn_error_macros.hpp>）。
+// 路径不可见（实测）。宏不可导出（消费方 include <exstl/error_macros.hpp>）。
 module;
 #include <neuralnet.cpp/compute_engine.hpp>
 #include <neuralnet.cpp/algebra_matrix.hpp>
@@ -58,28 +58,13 @@ export namespace nn {
         using nn::fused::kernel_cache_path_from_env;
     }
     namespace i8_pack {
-        using nn::i8_pack::pack_row;
-        using nn::i8_pack::quantize;
-        using nn::i8_pack::words_per_row;
-    }
-    namespace i8_pack {
         using nn::i8_pack::at;
         using nn::i8_pack::pack_row;
+        using nn::i8_pack::quantize;
         using nn::i8_pack::words_per_row;
     }
     namespace prof {
         using nn::prof::dump;
         using nn::prof::enabled;
-    }
-    namespace trit_pack {
-        using nn::trit_pack::at_base3;
-        using nn::trit_pack::base3_bytes_per_row;
-        using nn::trit_pack::bytes_per_row;
-        using nn::trit_pack::latent_row_scale;
-        using nn::trit_pack::pack_row;
-        using nn::trit_pack::pack_row_base3;
-        using nn::trit_pack::unpack_row_base3;
-        using nn::trit_pack::value_of;
-        using nn::trit_pack::words_per_row;
     }
 }

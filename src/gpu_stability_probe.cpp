@@ -156,8 +156,9 @@ exstl::Result<RunResult> run_once(bool gpu, std::size_t steps)
 
     EX_TRY(r, fix_weights(e, model));
     EX_TRY(r2, model.zero_grad());
-    auto opt =
-        nn::create_optimizer("adamw", e, model.parameters(), model.param_gradients(), 1e-3, 0.0);
+    EX_TRY(opt_r, nn::create_optimizer("adamw", e, model.parameters(), model.param_gradients(),
+                                       1e-3, 0.0));
+    std::unique_ptr<nn::Optimizer>& opt = *opt_r;
     nn::CrossEntropyLoss ce;
 
     nn::Matrix x_m(seq, batch);

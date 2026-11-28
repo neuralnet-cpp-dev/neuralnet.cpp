@@ -63,13 +63,16 @@ void test_f16_matmul_vs_f32()
     CHECK(t_a16_r.has_value(), "cast A to f16");
     auto t_b16_r = engine.cast(t_b32, nn::Precision::F16);
     CHECK(t_b16_r.has_value(), "cast B to f16");
+    if (!t_a16_r || !t_b16_r) return;
 
     auto t_c16_r = engine.matmul(*t_a16_r, *t_b16_r, false, false, nn::Precision::F16);
     CHECK(t_c16_r.has_value(), "f16 matmul");
+    if (!t_c16_r) return;
 
     // cast 结果回 f32 比较
     auto t_c32_r = engine.cast(*t_c16_r, nn::Precision::F32);
     CHECK(t_c32_r.has_value(), "cast result to f32");
+    if (!t_c32_r) return;
     const auto c32 = download(engine, *t_c32_r);
 
     // 比较：f16 matmul 结果与 f32 参考的相对误差
@@ -109,8 +112,10 @@ void test_cast_roundtrip()
     // f32 → f16 → f32
     auto t16_r = engine.cast(t32, nn::Precision::F16);
     CHECK(t16_r.has_value(), "cast to f16");
+    if (!t16_r) return;
     auto t32_back_r = engine.cast(*t16_r, nn::Precision::F32);
     CHECK(t32_back_r.has_value(), "cast back to f32");
+    if (!t32_back_r) return;
 
     const auto result = download(engine, *t32_back_r);
     float max_err = 0.0f;
@@ -177,28 +182,35 @@ void test_f16_linear_training()
         auto t_x16 = engine.cast(upload(engine, x_data), nn::Precision::F16);
         auto t_w16 = engine.cast(upload(engine, w), nn::Precision::F16);
         auto t_y32 = upload(engine, y_data);
+        CHECK(t_x16.has_value() && t_w16.has_value(), "cast inputs to f16");
+        if (!t_x16 || !t_w16) return;
 
         // forward: pred = X @ w  (f16 matmul)
         auto t_pred_r = engine.matmul(*t_x16, *t_w16, true, false, nn::Precision::F16);
         CHECK(t_pred_r.has_value(), "f16 matmul forward");
+        if (!t_pred_r) return;
 
         // 边界 cast：f16 → f32 进入融合世界（§11.1 Phase 1 策略）
         auto t_pred32_r = engine.cast(*t_pred_r, nn::Precision::F32);
         CHECK(t_pred32_r.has_value(), "cast pred to f32");
-        CHECK(t_pred32_r->precision() == nn::Precision::F32, "cast result is F32");
-        CHECK(t_pred32_r->is_cpu(), "cast result is CPU");
+        CHECK(t_pred32_r && t_pred32_r->precision() == nn::Precision::F32, "cast result is F32");
+        CHECK(t_pred32_r && t_pred32_r->is_cpu(), "cast result is CPU");
+        if (!t_pred32_r) return;
 
         // loss = mean((pred - y)^2) — 在 f32 融合世界中计算
         auto t_diff_r = nn::dsl::compute(engine, nn::dsl::leaf(*t_pred32_r) - nn::dsl::leaf(t_y32),
                                          t_pred32_r->rows(), t_pred32_r->cols());
         CHECK(t_diff_r.has_value(), "sub");
+        if (!t_diff_r) return;
         auto t_loss_r =
             nn::dsl::compute(engine, nn::dsl::leaf(*t_diff_r) * nn::dsl::leaf(*t_diff_r),
                              t_diff_r->rows(), t_diff_r->cols());
         CHECK(t_loss_r.has_value(), "sqr");
+        if (!t_loss_r) return;
         // 简化：取所有元素的平均作为 loss（通过 to_matrix 读回 CPU）
         auto loss_mat = engine.to_matrix(*t_loss_r);
         CHECK(loss_mat.has_value(), "to_matrix for loss");
+        if (!loss_mat) return;
         float loss = 0.0f;
         for (auto& v : loss_mat->span())
             loss += v;
@@ -210,17 +222,22 @@ void test_f16_linear_training()
             engine, nn::dsl::leaf(*t_diff_r) * nn::dsl::rparam(2.0f / static_cast<float>(N)),
             t_diff_r->rows(), t_diff_r->cols());
         CHECK(t_scale_r.has_value(), "scale grad");
+        if (!t_scale_r) return;
         // grad_w = X @ scaled_diff: X(D,N)^T * scaled_diff(N,1) = (D,1)
         auto t_scale16_r = engine.cast(*t_scale_r, nn::Precision::F16);
         CHECK(t_scale16_r.has_value(), "cast scale to f16");
+        if (!t_scale16_r) return;
         auto t_grad_r = engine.matmul(*t_x16, *t_scale16_r, false, false, nn::Precision::F16);
         CHECK(t_grad_r.has_value(), "f16 matmul backward");
+        if (!t_grad_r) return;
 
         // cast grad 回 f32 更新权重
         auto t_grad32_r = engine.cast(*t_grad_r, nn::Precision::F32);
         CHECK(t_grad32_r.has_value(), "cast grad to f32");
+        if (!t_grad32_r) return;
         auto grad_mat = engine.to_matrix(*t_grad32_r);
         CHECK(grad_mat.has_value(), "to_matrix for grad");
+        if (!grad_mat) return;
 
         // w -= lr * grad
         for (std::size_t d = 0; d < D; ++d)
@@ -268,14 +285,17 @@ void test_f16_batched_matmul()
     CHECK(t_a16.has_value(), "cast A to f16");
     auto t_b16 = engine.cast(t_b32, nn::Precision::F16);
     CHECK(t_b16.has_value(), "cast B to f16");
+    if (!t_c32_ref_r || !t_a16 || !t_b16) return;
 
     auto t_c16_r =
         engine.batched_matmul(*t_a16, *t_b16, batch, false, false, 1.0f, nn::Precision::F16);
     CHECK(t_c16_r.has_value(), "f16 batched_matmul");
+    if (!t_c16_r) return;
 
     // cast 回 f32 比较
     auto t_c32_r = engine.cast(*t_c16_r, nn::Precision::F32);
     CHECK(t_c32_r.has_value(), "cast result to f32");
+    if (!t_c32_r) return;
 
     const auto c32 = download(engine, *t_c32_r);
     const auto c32_ref = download(engine, *t_c32_ref_r);

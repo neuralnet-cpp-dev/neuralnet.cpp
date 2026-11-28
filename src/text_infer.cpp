@@ -100,7 +100,9 @@ struct InferConfig
     std::string gpu_device;      // --gpu 的可选设备选择子（空 = 自动选卡）
 };
 
-InferConfig parse_args(int argc, char* argv[])
+// 参数解析层：错误经 Result 上抛，由 main 转退出码（只有 --help 在此直接 exit(0)，
+// 与 mnist_infer 的解析层形态一致 ⇒ 解析逻辑可单测）。
+exstl::Result<InferConfig> parse_args(int argc, char* argv[])
 {
     InferConfig cfg;
     for (int i = 1; i < argc; ++i)
@@ -127,11 +129,7 @@ InferConfig parse_args(int argc, char* argv[])
             const auto sep = val.find(':');
             const std::string role = (sep == std::string::npos) ? val : val.substr(0, sep);
             if (sep == std::string::npos || (role != "user" && role != "assistant"))
-            {
-                std::cerr << "--turn 需要 <role>:<text> 形式，role = user|assistant\n"
-                          << "  收到: " << val << "\n";
-                std::exit(1);
-            }
+                EX_FAIL("--turn 需要 <role>:<text> 形式，role = user|assistant\n  收到: " + val);
             nn::Tokenizer::ChatTurn t;
             t.user = (role == "user");
             t.text = val.substr(sep + 1);
@@ -141,66 +139,40 @@ InferConfig parse_args(int argc, char* argv[])
         else if (arg == "--max-tokens" && i + 1 < argc)
         {
             auto v = exstl::parse_number<int>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --max-tokens\n";
-                std::exit(1);
-            }
-            if (*v < 1)
-            {
-                std::cerr << "--max-tokens 必须 >= 1\n";
-                std::exit(1);
-            }
+            if (!v) EX_FAIL("无效 --max-tokens");
+            if (*v < 1) EX_FAIL("--max-tokens 必须 >= 1");
             cfg.max_tokens = *v;
         }
         else if (arg == "--temperature" && i + 1 < argc)
         {
             auto v = exstl::parse_number<double>(argv[++i]);
-            if (!v)
-            {
-                std::cerr << "无效 --temperature\n";
-                std::exit(1);
-            }
+            if (!v) EX_FAIL("无效 --temperature");
+            // 负温度会让 softmax 的 1/T 反号（概率分布倒置），0 才是贪心
+            if (*v < 0.0) EX_FAIL("--temperature 必须 >= 0（0 = 贪心）");
             cfg.temperature = *v;
         }
         else if (arg == "--top-k" && i + 1 < argc)
         {
             auto v = exstl::parse_number<int>(argv[++i]);
-            if (!v || *v < 0)
-            {
-                std::cerr << "--top-k 必须 >= 0\n";
-                std::exit(1);
-            }
+            if (!v || *v < 0) EX_FAIL("--top-k 必须 >= 0");
             cfg.top_k = static_cast<std::size_t>(*v);
         }
         else if (arg == "--top-p" && i + 1 < argc)
         {
             auto v = exstl::parse_number<double>(argv[++i]);
-            if (!v || *v <= 0.0 || *v > 1.0)
-            {
-                std::cerr << "--top-p 必须在 (0, 1] 区间\n";
-                std::exit(1);
-            }
+            if (!v || *v <= 0.0 || *v > 1.0) EX_FAIL("--top-p 必须在 (0, 1] 区间");
             cfg.top_p = *v;
         }
         else if (arg == "--repeat-penalty" && i + 1 < argc)
         {
             auto v = exstl::parse_number<double>(argv[++i]);
-            if (!v || *v <= 0.0)
-            {
-                std::cerr << "--repeat-penalty 必须 > 0（1.0 = 关闭）\n";
-                std::exit(1);
-            }
+            if (!v || *v <= 0.0) EX_FAIL("--repeat-penalty 必须 > 0（1.0 = 关闭）");
             cfg.repeat_penalty = *v;
         }
         else if (arg == "--repeat-window" && i + 1 < argc)
         {
             auto v = exstl::parse_number<int>(argv[++i]);
-            if (!v || *v < 0)
-            {
-                std::cerr << "--repeat-window 必须 >= 0（0 = 全部上下文）\n";
-                std::exit(1);
-            }
+            if (!v || *v < 0) EX_FAIL("--repeat-window 必须 >= 0（0 = 全部上下文）");
             cfg.repeat_window = static_cast<std::size_t>(*v);
         }
         else if (arg == "--no-warmup")
@@ -210,11 +182,7 @@ InferConfig parse_args(int argc, char* argv[])
         else if (arg == "--seed" && i + 1 < argc)
         {
             auto v = exstl::parse_number<long long>(argv[++i]);
-            if (!v || *v < 0)
-            {
-                std::cerr << "--seed 必须 >= 0\n";
-                std::exit(1);
-            }
+            if (!v || *v < 0) EX_FAIL("--seed 必须 >= 0");
             cfg.seed = static_cast<std::uint64_t>(*v);
             cfg.has_seed = true;
         }
@@ -231,8 +199,7 @@ InferConfig parse_args(int argc, char* argv[])
         }
         else
         {
-            std::cerr << "未知参数: " << arg << "\n使用 --help 查看用法\n";
-            std::exit(1);
+            EX_FAIL("未知参数: " + arg + "\n使用 --help 查看用法");
         }
     }
 
@@ -240,41 +207,24 @@ InferConfig parse_args(int argc, char* argv[])
     if (!cfg.turns.empty())
     {
         if (cfg.prompt_given)
-        {
-            std::cerr << "--turn 与 --prompt 互斥：多轮模式下末条 --turn user:<text> "
-                         "就是要回答的那一轮\n";
-            std::exit(1);
-        }
+            EX_FAIL("--turn 与 --prompt 互斥：多轮模式下末条 --turn user:<text> "
+                    "就是要回答的那一轮");
         if (cfg.interactive)
-        {
-            std::cerr << "--turn 与 --interactive 互斥（交互模式自己在进程内累积历史）\n";
-            std::exit(1);
-        }
-        if (!cfg.turns.front().user)
-        {
-            std::cerr << "--turn 第一条必须是 user:<text>（历史以用户轮起头）\n";
-            std::exit(1);
-        }
+            EX_FAIL("--turn 与 --interactive 互斥（交互模式自己在进程内累积历史）");
+        if (!cfg.turns.front().user) EX_FAIL("--turn 第一条必须是 user:<text>（历史以用户轮起头）");
         for (std::size_t i = 0; i < cfg.turns.size(); ++i)
         {
             const bool expect_user = (i % 2 == 0);
             if (cfg.turns[i].user != expect_user)
-            {
-                std::cerr << "--turn 角色必须 user/assistant 交替（第 " << (i + 1) << " 条应为 "
-                          << (expect_user ? "user" : "assistant") << "）\n";
-                std::exit(1);
-            }
+                EX_FAIL("--turn 角色必须 user/assistant 交替（第 " + std::to_string(i + 1) +
+                        " 条应为 " + (expect_user ? "user" : "assistant") + "）");
         }
         if (!cfg.turns.back().user)
-        {
-            std::cerr << "--turn 最后一条必须是 user:<text>（模型回答的就是这一轮）\n";
-            std::exit(1);
-        }
+            EX_FAIL("--turn 最后一条必须是 user:<text>（模型回答的就是这一轮）");
     }
     else if (!cfg.reply_out.empty())
     {
-        std::cerr << "--reply-out 只在多轮模式（--turn）下有效\n";
-        std::exit(1);
+        EX_FAIL("--reply-out 只在多轮模式（--turn）下有效");
     }
     return cfg;
 }
@@ -292,6 +242,42 @@ nn::SamplingConfig sampling_config(const InferConfig& cfg)
     sc.seed = cfg.seed;
     sc.has_seed = cfg.has_seed;
     return sc;
+}
+
+// ==================== 输出助手（交互 / 多轮 / 单次共用）=================
+// token ID 列表（逗号分隔，**不含括号**：三种模式的括号与标签位置各不相同，
+// 由调用点保留各自的排印）。打印格式是 CLI 契约，改动会波及日志解析方。
+void print_id_list(const std::vector<std::size_t>& ids)
+{
+    for (std::size_t i = 0; i < ids.size(); ++i)
+    {
+        if (i > 0) std::cout << ", ";
+        std::cout << ids[i];
+    }
+}
+
+// 吞吐统计（多轮 / 单次逐字节相同）：耗时 1 位小数，tokens/s 取整
+void print_throughput(std::size_t tokens, Scalar sec)
+{
+    std::cout << "\n----------------------------------------" << std::endl;
+    std::cout << "生成 " << tokens << " tokens, 耗时 " << std::fixed << std::setprecision(1) << sec
+              << "s (" << std::setprecision(0) << (sec > 0 ? tokens / sec : 0) << " tokens/s)"
+              << std::endl;
+}
+
+// 对话模板：回复在 assistant 结束标记处截断（标记本身不写进回复）。
+// 返回原样副本 = 无对话标记 / 标记未出现。
+std::vector<std::size_t> drop_assistant_end(const nn::Tokenizer& tokenizer,
+                                            const std::vector<std::size_t>& generated)
+{
+    if (!tokenizer.has_dialogue_markers()) return generated;
+    const std::size_t end_asst = tokenizer.end_assistant_marker_id();
+    if (end_asst == nn::Tokenizer::npos) return generated;
+    for (std::size_t i = 0; i < generated.size(); ++i)
+        if (generated[i] == end_asst)
+            return std::vector<std::size_t>(generated.begin(),
+                                            generated.begin() + static_cast<std::ptrdiff_t>(i));
+    return generated;
 }
 
 exstl::Result<std::vector<std::size_t>> generate_text(nn::Model& model, nn::ComputeEngine& engine,
@@ -359,35 +345,16 @@ void interactive_mode(nn::Model& model, nn::ComputeEngine& engine, const nn::Tok
         }
         auto generated = std::move(*gen_result);
 
-        // 对话模式：按 assistant 结束标记 ID 截断（不显示标记本身）
-        std::vector<std::size_t> shown = generated;
-        if (has_dialogue)
-        {
-            const std::size_t end_asst = tokenizer.end_assistant_marker_id();
-            if (end_asst != nn::Tokenizer::npos)
-                for (std::size_t i = 0; i < shown.size(); ++i)
-                    if (shown[i] == end_asst)
-                    {
-                        shown.resize(i);
-                        break;
-                    }
-        }
+        // 对话模式：按 assistant 结束标记截断（不显示标记本身）
+        std::vector<std::size_t> shown = drop_assistant_end(tokenizer, generated);
         std::cout << "\n" << tokenizer.decode(shown) << "\n\n";
 
         if (cfg.show_tokens)
         {
             std::cout << "Prompt tokens: [";
-            for (std::size_t i = 0; i < prompt_tokens.size(); ++i)
-            {
-                if (i > 0) std::cout << ", ";
-                std::cout << prompt_tokens[i];
-            }
+            print_id_list(prompt_tokens);
             std::cout << "]\nGenerated tokens: [";
-            for (std::size_t i = 0; i < generated.size(); ++i)
-            {
-                if (i > 0) std::cout << ", ";
-                std::cout << generated[i];
-            }
+            print_id_list(generated);
             std::cout << "]\n\n";
         }
 
@@ -399,7 +366,15 @@ void interactive_mode(nn::Model& model, nn::ComputeEngine& engine, const nn::Tok
 // ==================== 主函数 ====================
 int main(int argc, char* argv[])
 {
-    InferConfig cfg = parse_args(argc, argv);
+    // 解析层错误按 CLI 语义原样打到 stderr 并返回 1：不套 EX_EXIT 的
+    // "[exstl] … (表达式) at file:line" 装饰——这些是面向用户的参数文案。
+    auto cfg_result = parse_args(argc, argv);
+    if (!cfg_result)
+    {
+        std::cerr << cfg_result.error().message << '\n';
+        return 1;
+    }
+    InferConfig cfg = std::move(*cfg_result);
 
     // ── 从模型文件读取规格（v5/v6/v7 同一 magic，自动按版本分流）──────────
     auto spec_result = nn::peek_any_model_spec(cfg.model_path);
@@ -560,43 +535,20 @@ int main(int argc, char* argv[])
         auto generated = std::move(*gen_result);
 
         // 对话模板：去掉末尾的 assistant 结束标记（不把标记写进回复）
-        std::vector<std::size_t> shown = generated;
-        if (tokenizer->has_dialogue_markers())
-        {
-            const std::size_t end_asst = tokenizer->end_assistant_marker_id();
-            if (end_asst != nn::Tokenizer::npos)
-                for (std::size_t i = 0; i < shown.size(); ++i)
-                    if (shown[i] == end_asst)
-                    {
-                        shown.resize(i);
-                        break;
-                    }
-        }
+        std::vector<std::size_t> shown = drop_assistant_end(*tokenizer, generated);
         const std::string reply = tokenizer->decode(shown);
         std::cout << reply << std::endl;
 
         if (cfg.show_tokens)
         {
             std::cout << "\n[Prompt tokens: ";
-            for (std::size_t i = 0; i < prompt_tokens.size(); ++i)
-            {
-                if (i > 0) std::cout << ", ";
-                std::cout << prompt_tokens[i];
-            }
+            print_id_list(prompt_tokens);
             std::cout << "]\n[Generated tokens: ";
-            for (std::size_t i = 0; i < generated.size(); ++i)
-            {
-                if (i > 0) std::cout << ", ";
-                std::cout << generated[i];
-            }
+            print_id_list(generated);
             std::cout << "]\n";
         }
 
-        std::cout << "\n----------------------------------------" << std::endl;
-        std::cout << "生成 " << generated.size() << " tokens, 耗时 " << std::fixed
-                  << std::setprecision(1) << gen_sec << "s"
-                  << " (" << std::setprecision(0) << (gen_sec > 0 ? generated.size() / gen_sec : 0)
-                  << " tokens/s)" << std::endl;
+        print_throughput(generated.size(), gen_sec);
 
         // GUI 取回复的唯一通道（日志可能被其他行插花，不做解析）
         if (!cfg.reply_out.empty())
@@ -647,19 +599,11 @@ int main(int argc, char* argv[])
     if (cfg.show_tokens)
     {
         std::cout << "\n[Generated tokens: ";
-        for (std::size_t i = 0; i < generated.size(); ++i)
-        {
-            if (i > 0) std::cout << ", ";
-            std::cout << generated[i];
-        }
+        print_id_list(generated);
         std::cout << "]\n";
     }
 
-    std::cout << "\n----------------------------------------" << std::endl;
-    std::cout << "生成 " << generated.size() << " tokens, 耗时 " << std::fixed
-              << std::setprecision(1) << gen_sec << "s"
-              << " (" << std::setprecision(0) << (gen_sec > 0 ? generated.size() / gen_sec : 0)
-              << " tokens/s)" << std::endl;
+    print_throughput(generated.size(), gen_sec);
 
     return 0;
 }

@@ -140,7 +140,7 @@ bool train_mlp(nn::ComputeEngine& eng, const char* opt_name, int steps, nn::Scal
     auto os = nn::create_optimizer(opt_name, eng, model.parameters(), model.param_gradients(),
                                    0.02f, 0.0f, prof);
     if (!os) return false;
-    std::unique_ptr<nn::Optimizer> opt = std::move(os);
+    std::unique_ptr<nn::Optimizer> opt = std::move(*os);
 
     // 固定小数据集（合成）
     const std::size_t in_dim = nn::MNIST_LAYER_DIMS.front();

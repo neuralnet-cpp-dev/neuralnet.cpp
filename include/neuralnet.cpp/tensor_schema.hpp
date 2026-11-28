@@ -346,6 +346,14 @@ inline void schema_put_string(std::string& out, std::string_view s)
 }
 } // namespace detail
 
+// ── encode 侧的错误口径：上限不可达 ⇒ 终止，而非错误通道 ────────────────
+// encode 返回裸 `std::string`（纯函数形态：调用方都是"拼进文件载荷"的路径，
+// 没有可返回的错误位），因此仅有的两个上界检查——单个字符串长度与字段数超过
+// u32——用 EX_UNWRAP 终止。两者都要求单个 schema 的文本/字段数达到 4G 量级，
+// 现实不可达（字段数另有 kMaxTensorSchemaFields = 65536 的**构造期**上界，
+// 见 TensorSchema::create），故这里不引入错误通道。
+// 反向的 decode 面对的是不可信输入，全程 `Result` + 逐项校验——两侧不对称是
+// 因为**可信编码 / 不可信解码**的信任边界不同，不是风格不一致。
 [[nodiscard]] inline std::string encode_tensor_schema(const TensorSchema& schema)
 {
     std::string out("NNS1", 4);
@@ -425,6 +433,7 @@ inline void schema_put_string(std::string& out, std::string_view s)
 }
 
 // ── 名称列表（output packing 等纯结构元数据）──────────────────────────
+// 上限口径与 encode_tensor_schema 相同（u32 计数量级不可达 ⇒ 终止）。
 [[nodiscard]] inline std::string encode_tensor_name_list(const std::vector<std::string>& names)
 {
     std::string out("NNL1", 4);

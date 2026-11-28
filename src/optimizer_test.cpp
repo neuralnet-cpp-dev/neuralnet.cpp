@@ -4,7 +4,7 @@
 //
 //  [1] RV-04 元数据表 ↔ 工厂一致：nn::optimizer_table() 是名单的**唯一真源**
 //      （CLI 校验/帮助、mem_probe 状态账、GUI 选项全部查表）。
-//      断言：表内每个 name 都能被 create_optimizer 构造；未知 name → nullptr；
+//      断言：表内每个 name 都能被 create_optimizer 构造；未知 name → Result 错误；
 //      名单文本与表一致（帮助文本正是由它拼出来的）。
 //
 //  [2] RV-03 同目标写序：AdamW 的 `p = (1−lr·wd)·p` 与 `p += delta` 是**同一目标
@@ -26,10 +26,10 @@
 #include <memory>
 #include <cmath>
 #include <cstdio>
-#include <span>
 #include <string>
 #include <vector>
 
+#include "test_common.hpp"
 import nn.cli;
 import nn.core;
 import nn.dataset;
@@ -48,50 +48,10 @@ using nn::expr::input;
 using nn::Linear;
 using nn::Scalar;
 
+int g_fail = 0;   // CHECK 计数器（test_common.hpp 约定）
 
 namespace
 {
-
-int g_fail = 0;
-#define CHECK(cond, msg)                                                  \
-    do                                                                    \
-    {                                                                     \
-        if (!(cond))                                                      \
-        {                                                                 \
-            std::printf("[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
-            ++g_fail;                                                     \
-        }                                                                 \
-    } while (0)
-
-// ── 引擎侧工具（M1：Tensor 一律经引擎创建/读写）────────────────────────────
-nn::Tensor make_tensor(nn::ComputeEngine& eng, std::size_t rows, std::size_t cols, float base,
-                       float step)
-{
-    nn::Tensor t = eng.create_tensor(rows, cols);
-    std::vector<Scalar> buf(rows * cols);
-    for (std::size_t i = 0; i < buf.size(); ++i)
-        buf[i] = base + static_cast<float>(i) * step;
-    auto w = eng.write(t, std::span<Scalar>(buf));
-    if (!w)
-    {
-        std::printf("[FAIL] write 失败: %s\n", w.error().message.c_str());
-        ++g_fail;
-    }
-    return t;
-}
-
-std::vector<Scalar> read_back(nn::ComputeEngine& eng, const nn::Tensor& t)
-{
-    auto m = eng.to_matrix(t);
-    if (!m)
-    {
-        std::printf("[FAIL] to_matrix 失败: %s\n", m.error().message.c_str());
-        ++g_fail;
-        return {};
-    }
-    const auto sp = m->span();
-    return std::vector<Scalar>(sp.begin(), sp.end());
-}
 
 // ── 逐元素 spec（与 expr_graph_test 同构的最小构造器）──────────────────────
 nn::ExprSpec make_unary_const(nn::ExprOp op, Scalar c)
@@ -144,7 +104,7 @@ void test_optimizer_table()
         auto opt = nn::create_optimizer(m.name, eng, std::vector<nn::TensorRef>{p},
                                         std::vector<nn::TensorRef>{g},
                                         /*lr=*/Scalar{1e-3f}, /*wd=*/Scalar{0.01f});
-        CHECK(opt != nullptr, (std::string("工厂可构造: ") + std::string(m.name)).c_str());
+        CHECK(opt.has_value(), (std::string("工厂可构造: ") + std::string(m.name)).c_str());
         // ② 查表与工厂口径一致
         const nn::OptimizerMeta* hit = nn::find_optimizer(m.name);
         CHECK(hit == &m, (std::string("find_optimizer 命中: ") + std::string(m.name)).c_str());
@@ -288,34 +248,9 @@ void test_dst_order_hazard()
 // ── [4] P1-5：训练冒烟 + 权重变化检测（防"loss 不动"类静默冻结）──────────
 // 与 f16_writeback_probe 的"8 步 Adam 参数必须移动"同一思想，但跑纯 CPU f32，
 // 因而在没有 Vulkan 的 MSVC Debug job 里也会执行（不会 77 跳过）。
-double l1_move(const std::vector<Scalar>& before, const std::vector<Scalar>& after)
-{
-    if (before.size() != after.size()) return -1.0;
-    double sum = 0.0;
-    for (std::size_t i = 0; i < before.size(); ++i)
-        sum += std::fabs(static_cast<double>(after[i]) - static_cast<double>(before[i]));
-    return sum;
-}
-
+// snapshot_params / l1_move 收敛于 test_common.hpp。
 bool detect_movement(const std::vector<Scalar>& before, const std::vector<Scalar>& after)
 { return l1_move(before, after) > 1e-3; }
-
-std::vector<Scalar> snapshot_params(nn::ComputeEngine& eng, nn::Model& model)
-{
-    std::vector<Scalar> out;
-    for (auto& t : model.parameters())
-    {
-        auto m = eng.to_matrix(t.get(), nn::Precision::F32);
-        if (!m)
-        {
-            std::printf("[FAIL] 参数快照: %s\n", m.error().message.c_str());
-            ++g_fail;
-            return {};
-        }
-        out.insert(out.end(), m->span().begin(), m->span().end());
-    }
-    return out;
-}
 
 void test_weight_movement_smoke()
 {
@@ -327,10 +262,11 @@ void test_weight_movement_smoke()
     if (!m_r) return;
     nn::Model& model = *m_r;
 
-    auto opt = nn::create_optimizer("adam", eng, model.parameters(), model.param_gradients(),
-                                    Scalar{0.02f}, Scalar{0.0f}, prof);
-    CHECK(opt != nullptr, "训练冒烟：create_optimizer(adam)");
-    if (!opt) return;
+    auto opt_r = nn::create_optimizer("adam", eng, model.parameters(), model.param_gradients(),
+                                      Scalar{0.02f}, Scalar{0.0f}, prof);
+    CHECK(opt_r.has_value(), "训练冒烟：create_optimizer(adam)");
+    if (!opt_r) return;
+    std::unique_ptr<nn::Optimizer>& opt = *opt_r;
 
     const std::size_t in_dim = nn::MNIST_LAYER_DIMS.front();
     constexpr std::size_t B = 8, C = 10;

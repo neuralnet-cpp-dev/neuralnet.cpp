@@ -4,9 +4,9 @@
 //  验证内容：
 //   1. CPU 编译期模板求值正确性（eval_cpu 与手写参考逐元素对照）
 //   2. to_expr_spec 折叠结构正确（指令/寄存器/视图/输入数量与算子序列）
-//   3. forward / backward spec 可区分（AOT 匹配的前提）
+//   3. forward / backward spec 可区分（结构 key 的前提）
 //   4. 规范 key 确定性：同表达式同 key、不同表达式/不同参数 key 不同
-//      （key = 构建期 scan 去重与运行时匹配的依据）
+//      （key = 运行期 JIT 的 `.nnk` 缓存查找依据）
 //   5. 标量广播、比较 + select（relu）正确性
 //
 //  编译（本机性能差，用单 TU 快速验证）：
@@ -106,7 +106,7 @@ void test_rope()
         CHECK(spec.instrs[2].op == static_cast<uint8_t>(nn::ExprOp::Add), "instr2=Add(r0+r1)");
         CHECK(spec.instrs[2].dst == 2, "输出寄存器 = 2");
 
-        // 规范 key：同表达式折叠两次 key 相同（AOT 匹配前提）
+        // 规范 key：同表达式折叠两次 key 相同（缓存查找前提）
         const std::string k1 = nn::expr_spec_key(spec);
         const std::string k2 =
             nn::expr_spec_key(to_expr_spec(rope_expr<false>(q, cos, sin, DK)).first);

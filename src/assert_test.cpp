@@ -14,15 +14,11 @@
 #include <cstdlib>
 #include <string>
 
-#ifndef _WIN32
-#include <sys/wait.h>
-#endif
-
 #include <exstl/error_macros.hpp>
 
 int g_fail = 0;
 
-#include "test_common.hpp"
+#include "test_common.hpp"   // 子进程夹具：child_cmd/run_child/normalize_system_rc/read_file_contents
 import nn.cli;
 import nn.core;
 import nn.dataset;
@@ -40,7 +36,7 @@ import nn.train;
 namespace
 {
 
-constexpr int kSkip = -1;   // std::system 无法启动子进程
+constexpr int kSkip = kTestSkipSystem;   // std::system 无法启动子进程
 
 std::string g_self;         // argv[0]：子进程自举用
 
@@ -49,55 +45,16 @@ exstl::Result<int> require_ok()
 exstl::Result<int> require_bad()
 { EX_FAIL("require failed"); }
 
-int run_self(const char* args)
-{
-    // MSVC 的 std::system → cmd /c：命令串以引号开头会触发 cmd 的
-    // "首尾成对剥除"规则（剥掉首引号 → 内层引号失衡 → 整串被当命令名，
-    // 子进程不执行）。加 cmd /c 前缀让字符串不以引号开头 → 引号按字面解析
-    //（发布门禁 MSVC 矩阵实测，2026-11）。
-#ifdef _WIN32
-    const std::string cmd = "cmd /c \"" + g_self + "\" " + args;
-#else
-    const std::string cmd = "\"" + g_self + "\" " + args;
-#endif
-    const int rc = std::system(cmd.c_str());
-    if (rc == -1)
-    {
-        std::printf("[SKIP] 无法启动子进程（system 返回 -1）\n");
-        return kSkip;
-    }
-    return rc;
-}
-
-int normalize_rc(int rc)
-{
-#ifdef _WIN32
-    return rc;
-#else
-    if (WIFEXITED(rc)) return WEXITSTATUS(rc);
-    if (WIFSIGNALED(rc)) return 128 + WTERMSIG(rc);
-    return rc;
-#endif
-}
+// run_self / normalize_rc / cmd /c / fopen_s 收敛于 test_common.hpp
+//（child_cmd / run_child / normalize_system_rc / read_file_contents）。
 
 // 子进程 stderr 是否含全部给定子串（经 shell 重定向到临时文件后扫描）
 bool child_stderr_contains(const char* args, const std::string& needle)
 {
     const std::string err_path = "assert_test_child_stderr.txt";
-#ifdef _WIN32
-    const std::string cmd = "cmd /c \"" + g_self + "\" " + args + " 2> \"" + err_path + "\"";
-#else
-    const std::string cmd = "\"" + g_self + "\" " + args + " 2> \"" + err_path + "\"";
-#endif
-    if (std::system(cmd.c_str()) == -1) return false;
-    std::FILE* f = std::fopen(err_path.c_str(), "rb");
-    if (!f) return false;
-    std::string content;
-    char buf[4096];
-    std::size_t n = 0;
-    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
-        content.append(buf, n);
-    std::fclose(f);
+    const int rc = run_child(g_self, args, err_path.c_str());
+    if (rc == kSkip) return false;
+    const std::string content = read_file_contents(err_path.c_str());
     std::remove(err_path.c_str());
     return content.find(needle) != std::string::npos;
 }
@@ -108,7 +65,7 @@ void test_assert_always_semantics()
     EX_ASSERT_ALWAYS(2 + 2 == 4, "条件成立不终止");
     CHECK(true, "EX_ASSERT_ALWAYS 条件成立时不终止");
     // 失败路径（子进程）：非零退出 + stderr 带完整位置信息
-    const int rc = normalize_rc(run_self("--expect-assert-always"));
+    const int rc = normalize_system_rc(run_child(g_self, "--expect-assert-always"));
     if (rc != kSkip) CHECK(rc != 0, "EX_ASSERT_ALWAYS 失败 → 非零退出");
     CHECK(child_stderr_contains("--expect-assert-always", "EX_ASSERT_ALWAYS failed at"),
           "stderr 含 tag");
@@ -119,7 +76,7 @@ void test_assert_always_semantics()
 void test_fatal_semantics()
 {
     std::printf("EX_FATAL 语义:\n");
-    const int rc = normalize_rc(run_self("--expect-fatal"));
+    const int rc = normalize_system_rc(run_child(g_self, "--expect-fatal"));
     if (rc != kSkip) CHECK(rc != 0, "EX_FATAL → 非零退出");
     CHECK(child_stderr_contains("--expect-fatal", "EX_FATAL failed at"), "stderr 含 NNFATAL tag");
     CHECK(child_stderr_contains("--expect-fatal", "boom fatal"), "stderr 含消息");
@@ -139,7 +96,7 @@ void test_assert_debug_semantics()
     CHECK(true, "EX_ASSERT 真条件不终止");
 #ifndef NDEBUG
     // Debug：失败即 abort（abort 可能表现为信号或非零退出，统一 != 0）
-    const int rc = normalize_rc(run_self("--expect-assert"));
+    const int rc = normalize_system_rc(run_child(g_self, "--expect-assert"));
     if (rc != kSkip) CHECK(rc != 0, "Debug 下 EX_ASSERT 失败 → 非零退出/信号");
 #endif
 }

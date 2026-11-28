@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <cstddef>
@@ -40,35 +41,121 @@ using kvrec::KeyValueRecord;
 // ═══════════════════════════════════════════════════════════════════════════
 //  控制台进度条共享构件（tokenizer 训练 / 逐 doc 并行 encode 共用）
 // ═══════════════════════════════════════════════════════════════════════════
-// 使用 \r 原地刷新当前行。
+// 使用 \r 原地刷新当前行。输出流由调用方给定（Tokenizer 侧为可注入的
+// progress_stream_），不在构件内硬编码全局流。
 // render_progress_bar 渲染进度；finish_progress_bar 结束并换行。
 namespace detail
 {
 
 // 渲染进度条：\r[label] [####----] 45% tail
-inline void render_progress_bar(std::string_view label, std::size_t cur, std::size_t total,
-                                std::string_view tail = {})
+inline void render_progress_bar(std::ostream& os, std::string_view label, std::size_t cur,
+                                std::size_t total, std::string_view tail = {})
 {
     constexpr std::size_t BAR_W = 40;
     const auto denom = std::max<std::size_t>(total, 1);
     const std::size_t filled = (total == 0) ? BAR_W : std::min(BAR_W, cur * BAR_W / denom);
-    std::cout << '\r' << label << " [";
+    os << '\r' << label << " [";
     for (std::size_t i = 0; i < BAR_W; ++i)
-        std::cout << (i < filled ? '#' : '-');
+        os << (i < filled ? '#' : '-');
     const int pct =
         (total == 0) ? 100 : static_cast<int>(std::min<std::size_t>(100, cur * 100 / denom));
-    std::cout << "] " << pct << "% " << tail << std::flush;
+    os << "] " << pct << "% " << tail << std::flush;
 }
 
 // 结束进度条：覆盖为 "[label] 完成" 并换行
-inline void finish_progress_bar(std::string_view label)
-{ std::cout << '\r' << label << " 完成" << std::string(48, ' ') << '\n' << std::flush; }
+inline void finish_progress_bar(std::ostream& os, std::string_view label)
+{ os << '\r' << label << " 完成" << std::string(48, ' ') << '\n' << std::flush; }
+
+// ── 旧 JSON 词表的 vocab 段解析（只读迁移路径；JSON 写出已废弃）─────────────
+// parse_vocab_json 按 "vocab_size" 定长、再按 "vocab" 对象的 key 回填条目；
+// decode_entry(raw, id) 负责单条目解码（默认 hex，CharBPE 前 4 个特殊 token
+// 用纯文本）。手工扫描而非引入 JSON 库：词表是超大扁平对象，只需这两个字段。
+[[nodiscard]] inline std::vector<std::string>
+parse_vocab_json(const std::string& content,
+                 const std::function<std::string(const std::string&, std::size_t)>& decode_entry)
+{
+    std::vector<std::string> vocab;
+    if (auto p = content.find("\"vocab_size\""); p != std::string::npos)
+        if (auto c = content.find(':', p); c != std::string::npos)
+        {
+            ++c;
+            while (c < content.size() && content[c] == ' ')
+                ++c;
+            std::size_t v = 0;
+            if (auto [ptr, ec] =
+                    std::from_chars(content.data() + c, content.data() + content.size(), v);
+                ec == std::errc{})
+                vocab.resize(v);
+        }
+
+    auto vp = content.find("\"vocab\"");
+    if (vp == std::string::npos) return vocab;
+    auto br = content.find('{', vp);
+    if (br == std::string::npos) return vocab;
+
+    std::size_t pos = br + 1;
+    while (pos < content.size())
+    {
+        while (pos < content.size() &&
+               (content[pos] == ' ' || content[pos] == '\n' || content[pos] == '\r' ||
+                content[pos] == '\t' || content[pos] == ','))
+            ++pos;
+        if (pos >= content.size() || content[pos] == '}') break;
+        if (content[pos] != '"')
+        {
+            ++pos;
+            continue;
+        }
+        ++pos;
+        std::string key;
+        while (pos < content.size() && content[pos] != '"')
+            key += content[pos++];
+        ++pos;
+        while (pos < content.size() && (content[pos] == ' ' || content[pos] == ':'))
+            ++pos;
+        if (pos < content.size() && content[pos] == '"')
+        {
+            ++pos;
+            std::string raw;
+            while (pos < content.size() && content[pos] != '"')
+            {
+                if (content[pos] == '\\' && pos + 1 < content.size()) ++pos;
+                raw += content[pos++];
+            }
+            ++pos;
+            std::size_t id = 0;
+            std::from_chars(key.data(), key.data() + key.size(), id);
+            std::string tok = decode_entry(raw, id);
+            if (id >= vocab.size()) vocab.resize(id + 1);
+            vocab[id] = std::move(tok);
+        }
+    }
+    return vocab;
+}
 
 } // namespace detail
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Tokenizer — 抽象基类
 // ═══════════════════════════════════════════════════════════════════════════
+
+// 对话标记串与保留 token 串的单一真源：词表追加顺序、kvrec "markers" 数组顺序、
+// try_match_marker 的最长匹配表、decode 的标记还原表全部由此展开，改标记串只改这里。
+// 返回 constexpr 值而非具名全局表：函数内 static/inline 变量在多模块文本包含下
+// 可能被发射成多份（见 domain_tokenizer_bpe.hpp 预分词表的同族说明），
+// 逐处折叠常量可规避。
+[[nodiscard]] constexpr std::array<std::string_view, 8> dialogue_marker_strings() noexcept
+{
+    return {"<|system|>",    "<|end_of_system|>",    "<|user|>", "<|end_of_user|>",
+            "<|assistant|>", "<|end_of_assistant|>", "<think>",  "</think>"};
+}
+
+// 追加保留特殊 token（SFT / 工具 / 多模态 / 文件 / SEP）——同上，单一真源
+[[nodiscard]] constexpr std::array<std::string_view, 8> reserved_extra_tokens() noexcept
+{
+    return {"<|end_of_turn|>", "<|sep|>",   "<|tool|>", "<|tool_result|>",
+            "<|image|>",       "<|audio|>", "<|video|>", "<|file|>"};
+}
 
 class Tokenizer
 {
@@ -82,7 +169,7 @@ public:
 
     // ── .nnvocab（kvrec v2）词表序列化 ────────────────────────────────
     // 词表文件 = [label "NNVC"][词表 kvrec v2]（设计见
-    // docs/todo/19-unified-dataset.md §4.2）。字段：
+    // docs/internal/19-unified-dataset.md §4.2）。字段：
     //   "type"    := Str   "bpe" | "char_bpe"（工厂判别依据）
     //   "vocab"   := Str   词表 blob（dataset_format.hpp，token 原样字节）
     //   "merges"  := UIntArray 展平三元组 (id_a, id_b, new_id) × n
@@ -99,13 +186,7 @@ public:
         rec.set("type", std::string(kvrec_type_str()));
         rec.set("vocab", encode_vocab_blob(vocab()));
         std::vector<std::uint64_t> flat;
-        flat.reserve(merges_.size() * 3);
-        for (const auto& m : merges_)
-        {
-            flat.push_back(static_cast<std::uint64_t>(m.id_a));
-            flat.push_back(static_cast<std::uint64_t>(m.id_b));
-            flat.push_back(static_cast<std::uint64_t>(m.new_id));
-        }
+        serialize_merges_(flat);
         rec.set("merges", flat);
         // markers 顺序 = restore_dialogue_markers 的标记串顺序：
         // system, end_of_system, user, end_of_user, assistant,
@@ -135,15 +216,8 @@ public:
         EX_TRY(v, decode_vocab_blob(blob));
 
         std::vector<std::uint64_t> flat;
-        if (rec.get("merges", flat) && flat.size() % 3 != 0)
-            EX_FAIL("词表 kvrec merges 长度错误（须为三元组展平）");
-        merges_.clear();
-        merges_.reserve(flat.size() / 3);
-        for (std::size_t i = 0; i + 2 < flat.size(); i += 3)
-            merges_.push_back({static_cast<std::size_t>(flat[i]),
-                               static_cast<std::size_t>(flat[i + 1]),
-                               static_cast<std::size_t>(flat[i + 2])});
-        rebuild_merge_map_();
+        (void)rec.get("merges", flat);
+        EX_TRY_CHECK(deserialize_merges_(flat));
 
         std::vector<std::uint64_t> markers;
         if (rec.get("markers", markers) && markers.size() == 8)
@@ -212,6 +286,12 @@ public:
     //   全部只读、合并暂存为 thread_local）。
     void set_encode_threads(std::size_t n) noexcept { encode_threads_ = n; }
     [[nodiscard]] std::size_t encode_threads() const noexcept { return encode_threads_; }
+
+    // ── 进度输出流（训练进度条 / 逐 doc encode 进度）─────────────────────
+    // 默认 std::cout；库外调用方（测试、GUI 后端、服务化宿主）可重定向到自己的
+    // ostringstream 或日志流。nullptr = 不输出进度。
+    void set_progress_stream(std::ostream* os) noexcept { progress_stream_ = os; }
+    [[nodiscard]] std::ostream* progress_stream() const noexcept { return progress_stream_; }
 
     // ── 对话标记集合（基类持有，子类直接复用，无需各自重定义） ──────
     struct DialogueMarkers
@@ -364,17 +444,15 @@ public:
     // 若不存在则追加到词表末尾。随后追加额外保留特殊 token。
     void restore_dialogue_markers(std::vector<std::string>& vocab)
     {
-        static constexpr std::string_view marker_strs[] = {
-            "<|system|>",    "<|end_of_system|>",    "<|user|>", "<|end_of_user|>",
-            "<|assistant|>", "<|end_of_assistant|>", "<think>",  "</think>"};
-        std::size_t ids[8];
+        constexpr auto strs = dialogue_marker_strings();
+        std::size_t ids[strs.size()];
         bool all_found = true;
-        for (int i = 0; i < 8; ++i)
+        for (std::size_t i = 0; i < strs.size(); ++i)
         {
             ids[i] = npos;
             for (std::size_t j = 0; j < vocab.size(); ++j)
             {
-                if (vocab[j] == marker_strs[i])
+                if (vocab[j] == strs[i])
                 {
                     ids[i] = j;
                     break;
@@ -385,12 +463,12 @@ public:
         if (!all_found)
         {
             // 部分标记缺失，追加全部（保持连续 ID）
-            for (int i = 0; i < 8; ++i)
+            for (std::size_t i = 0; i < strs.size(); ++i)
             {
                 if (ids[i] == npos)
                 {
                     ids[i] = vocab.size();
-                    vocab.emplace_back(marker_strs[i]);
+                    vocab.emplace_back(strs[i]);
                 }
             }
         }
@@ -404,12 +482,44 @@ protected:
     // 对话标记 ID 集合（子类直接读取，无需各自定义 6 个字段）
     DialogueMarkers markers_;
 
+    // 对话标记 ID（顺序与 dialogue_marker_strings() 一致）
+    [[nodiscard]] std::array<std::size_t, 8> dialogue_marker_ids_() const noexcept
+    {
+        return {markers_.system,      markers_.system_end,   markers_.user,
+                markers_.user_end,    markers_.assistant,    markers_.assistant_end,
+                markers_.start_think, markers_.end_think};
+    }
+
+    // id → 标记串（decode 时把标记 ID 还原成原文；非标记 id 返回空串）
+    [[nodiscard]] std::string_view dialogue_marker_text_(std::size_t id) const noexcept
+    {
+        constexpr auto strs = dialogue_marker_strings();
+        const auto ids = dialogue_marker_ids_();
+        for (std::size_t i = 0; i < strs.size(); ++i)
+            if (ids[i] != npos && ids[i] == id) return strs[i];
+        return {};
+    }
+
+    // ── 词表 kvrec 的 merges 段（BPE 家族经 BpeTokenizerBase 覆写）─────────
+    // Tokenizer 契约本身不持有合并规则；非 BPE 词表的 merges 段必须为空。
+    virtual void serialize_merges_(std::vector<std::uint64_t>& flat) const { (void)flat; }
+    [[nodiscard]] virtual exstl::Result<void>
+    deserialize_merges_(const std::vector<std::uint64_t>& flat)
+    {
+        if (!flat.empty())
+            EX_FAIL("该分词器类型不携带合并规则（词表 kvrec 的 merges 段应为空）");
+        return {};
+    }
+
     // ── 子类词表存储接管（load_from_kvrec 经此写入解码后的词表）──────
     // 子类把词表落到自己的 vocab_ 并重建内部索引（如 CharBPE 的 char_to_id_）。
     virtual void set_vocab_(std::vector<std::string> vocab) = 0;
 
     // encode 并行度（0=自动，1=顺序，>1=指定；见 set_encode_threads）
     std::size_t encode_threads_ = 0;
+
+    // 进度输出流（见 set_progress_stream；默认标准输出）
+    std::ostream* progress_stream_ = &std::cout;
 
     // 额外保留 token → id 查找表（按字符串长度降序，供 try_match_marker 最长匹配）
     std::vector<std::pair<std::string, std::size_t>> reserved_ids_;
@@ -433,22 +543,20 @@ protected:
     // 添加 8 个对话标记到词表末尾，并绑定 ID 到 markers_；随后追加额外保留 token
     void add_dialogue_markers_to_vocab_(std::vector<std::string>& vocab)
     {
-        markers_.system = vocab.size();
-        vocab.emplace_back("<|system|>");
-        markers_.system_end = vocab.size();
-        vocab.emplace_back("<|end_of_system|>");
-        markers_.user = vocab.size();
-        vocab.emplace_back("<|user|>");
-        markers_.user_end = vocab.size();
-        vocab.emplace_back("<|end_of_user|>");
-        markers_.assistant = vocab.size();
-        vocab.emplace_back("<|assistant|>");
-        markers_.assistant_end = vocab.size();
-        vocab.emplace_back("<|end_of_assistant|>");
-        markers_.start_think = vocab.size();
-        vocab.emplace_back("<think>");
-        markers_.end_think = vocab.size();
-        vocab.emplace_back("</think>");
+        constexpr auto strs = dialogue_marker_strings();
+        const auto append = [&vocab](std::string_view s)
+        {
+            vocab.emplace_back(s);
+            return vocab.size() - 1;
+        };
+        markers_.system = append(strs[0]);
+        markers_.system_end = append(strs[1]);
+        markers_.user = append(strs[2]);
+        markers_.user_end = append(strs[3]);
+        markers_.assistant = append(strs[4]);
+        markers_.assistant_end = append(strs[5]);
+        markers_.start_think = append(strs[6]);
+        markers_.end_think = append(strs[7]);
         append_reserved_extras_(vocab);
     }
 
@@ -457,9 +565,7 @@ protected:
     // 幂等（已存在则不重复追加）。
     void append_reserved_extras_(std::vector<std::string>& vocab)
     {
-        static constexpr std::string_view extras[] = {"<|end_of_turn|>", "<|sep|>",   "<|tool|>",
-                                                      "<|tool_result|>", "<|image|>", "<|audio|>",
-                                                      "<|video|>",       "<|file|>"};
+        constexpr auto extras = reserved_extra_tokens();
         reserved_ids_.clear();
         for (const auto ex : extras)
         {
@@ -491,24 +597,13 @@ protected:
         // 避免对每个普通字符做线性扫描与 substr 分配。
         if (pos >= text.size() || text[pos] != '<') return {npos, 0};
 
-        static constexpr std::string_view markers[] = {
-            "<|system|>",    "<|end_of_system|>",    "<|user|>", "<|end_of_user|>",
-            "<|assistant|>", "<|end_of_assistant|>", "<think>",  "</think>"};
-        for (const auto& m : markers)
+        constexpr auto strs = dialogue_marker_strings();
+        const auto ids = dialogue_marker_ids_();
+        for (std::size_t i = 0; i < strs.size(); ++i)
         {
+            const std::string_view m = strs[i];
             if (pos + m.size() <= text.size() && text.compare(pos, m.size(), m) == 0)
-            {
-                std::size_t id = npos;
-                if (m == "<|system|>") id = markers_.system;
-                else if (m == "<|end_of_system|>") id = markers_.system_end;
-                else if (m == "<|user|>") id = markers_.user;
-                else if (m == "<|end_of_user|>") id = markers_.user_end;
-                else if (m == "<|assistant|>") id = markers_.assistant;
-                else if (m == "<|end_of_assistant|>") id = markers_.assistant_end;
-                else if (m == "<think>") id = markers_.start_think;
-                else if (m == "</think>") id = markers_.end_think;
-                if (id != npos) return {id, m.size()};
-            }
+                if (ids[i] != npos) return {ids[i], m.size()};
         }
         // 额外保留 token：reserved_ids_ 已按长度降序，首个命中即最长匹配
         for (const auto& [tok, id] : reserved_ids_)
@@ -521,281 +616,24 @@ protected:
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  BPE 共享构件（供 BPETokenizer / CharBPETokenizer 复用）
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    // BPE 合并规则（基类共享，子类直接复用，无需各自定义）
-    struct MergeRule
-    { std::size_t id_a, id_b, new_id; };
-
-    // 64 位编码 pair：(a, b) → 单个 uint64_t，消除自定义 hash 开销
-    // 要求 a, b < 2^32（词表大小不会超过此限制）
-    [[nodiscard]] static constexpr std::uint64_t pair_key(std::size_t a, std::size_t b) noexcept
-    { return (static_cast<std::uint64_t>(a) << 32) | static_cast<std::uint64_t>(b); }
-
-    // 共享 BPE 训练：在已初始化的词表和 ID 序列上执行合并循环。
-    // vocab 由子类传入（子类的 vocab_），merges_ / merge_map_ 为基类成员。
-    // 训练结束后由调用方负责 rebuild_merge_map() 和 add_dialogue_markers_to_vocab_()。
-    //
-    // 优化：
-    //   1. 输入已去重（chunk + weight 对），调用方负责去重（见各 tokenizer train）
-    //   2. 增量 pair 频次更新：只更新 merge 邻域 pair（最多 5 个）
-    //   3. 每轮线性扫描 pair_freq 找 max + 扫描 dedup chunks 找 affected
-    void bpe_train_impl_(std::vector<std::string>& vocab,
-                         std::vector<std::pair<std::vector<std::size_t>, std::size_t>>& chunks,
-                         std::size_t target_merges, std::uint32_t min_freq,
-                         const std::function<void(std::string_view)>& log,
-                         bool show_progress = false)
-    {
-        const std::size_t num_dedup = chunks.size();
-        log("  去重后 chunk 数: " + std::to_string(num_dedup));
-
-        // ── pair 频次表 ───────────────────────────────────────
-        std::unordered_map<std::uint64_t, std::size_t> pair_freq;
-        for (const auto& [chunk, w] : chunks)
-            for (std::size_t i = 0; i + 1 < chunk.size(); ++i)
-                pair_freq[pair_key(chunk[i], chunk[i + 1])] += w;
-
-        // ── 合并循环 ───────────────────────────────────────────
-        std::size_t last_pct = static_cast<std::size_t>(-1);
-        for (std::size_t round = 0; round < target_merges; ++round)
-        {
-            // 进度条：每变化 1% 刷新一次
-            if (show_progress)
-            {
-                const auto pct = round * 100 / std::max<std::size_t>(target_merges, 1);
-                if (pct != last_pct)
-                {
-                    last_pct = pct;
-                    render_progress_("合并", round, target_merges,
-                                     "词表 " + std::to_string(vocab.size()));
-                }
-            }
-
-            // 线性扫描找最优 pair。
-            // 频次相同时按 pair_key 打破平局（与 unordered_map 迭代顺序无关），
-            // 保证顺序执行与并行预分词训练结果完全一致。
-            std::uint64_t best_key = 0;
-            std::size_t best_freq = 0;
-            for (const auto& [key, freq] : pair_freq)
-                if (freq > best_freq || (freq == best_freq && key < best_key))
-                {
-                    best_freq = freq;
-                    best_key = key;
-                }
-
-            if (best_freq < min_freq)
-            {
-                log("  无更多高频 pair，提前停止于第 " + std::to_string(round) + " 轮");
-                break;
-            }
-
-            const std::size_t id_a = static_cast<std::size_t>(best_key >> 32);
-            const std::size_t id_b = static_cast<std::size_t>(best_key & 0xFFFFFFFF);
-            const std::size_t new_id = vocab.size();
-            vocab.push_back(vocab[id_a] + vocab[id_b]);
-            merges_.push_back({id_a, id_b, new_id});
-
-            // 扫描去重 chunk，处理包含目标 pair 的 chunk
-            for (auto& [chunk, weight] : chunks)
-            {
-                bool has_merge = false;
-                for (std::size_t i = 0; i + 1 < chunk.size(); ++i)
-                    if (chunk[i] == id_a && chunk[i + 1] == id_b)
-                    {
-                        has_merge = true;
-                        break;
-                    }
-                if (!has_merge) continue;
-
-                // 增量更新：原地压缩 + 更新 pair_freq
-                std::size_t write = 0;
-                std::size_t read = 0;
-                while (read < chunk.size())
-                {
-                    bool is_match =
-                        (read + 1 < chunk.size() && chunk[read] == id_a && chunk[read + 1] == id_b);
-                    if (is_match)
-                    {
-                        auto w = static_cast<std::ptrdiff_t>(weight);
-                        auto dec = [&](std::uint64_t k)
-                        {
-                            auto it = pair_freq.find(k);
-                            if (it != pair_freq.end())
-                            {
-                                if (it->second <= static_cast<std::size_t>(w)) pair_freq.erase(it);
-                                else it->second -= static_cast<std::size_t>(w);
-                            }
-                        };
-                        auto inc = [&](std::uint64_t k)
-                        { pair_freq[k] += static_cast<std::size_t>(w); };
-
-                        dec(pair_key(chunk[read], chunk[read + 1]));
-                        if (write > 0)
-                        {
-                            dec(pair_key(chunk[write - 1], chunk[read]));
-                            inc(pair_key(chunk[write - 1], new_id));
-                        }
-                        if (read + 2 < chunk.size())
-                        {
-                            dec(pair_key(chunk[read + 1], chunk[read + 2]));
-                            inc(pair_key(new_id, chunk[read + 2]));
-                        }
-                        chunk[write] = new_id;
-                        ++write;
-                        read += 2;
-                    }
-                    else
-                    {
-                        if (read != write) chunk[write] = chunk[read];
-                        ++write;
-                        ++read;
-                    }
-                }
-                chunk.resize(write);
-            }
-        }
-
-        if (show_progress) finish_progress_("合并");
-    }
-
-    // ── 合并暂存（thread_local）─────────────────────────────────────────
-    // encode 可被多线程并发调用（text_train 的行级并行），故暂存必须 per-thread。
-    // 复用容量使每个 chunk 的合并**零堆分配**（原实现每 chunk 4 次分配：
-    // ll_prev / ll_next / alive / 优先队列内部 vector）。
-    struct BpeMergeScratch
-    {
-        std::vector<std::size_t> ids;       // 调用方填充的输入（合并时原地改写）
-        std::vector<std::size_t> ll_prev;
-        std::vector<std::size_t> ll_next;
-        std::vector<std::uint8_t> alive;
-        std::vector<std::pair<std::size_t, std::size_t>> heap;
-    };
-
-    [[nodiscard]] static BpeMergeScratch& bpe_merge_scratch_()
-    {
-        thread_local BpeMergeScratch s;
-        return s;
-    }
-
-    // 共享 BPE 合并：对 ids 应用合并规则（优先队列驱动，O(n log n)），
-    // 结果**追加**到 out（不预清空，由调用方负责）。ids 被原地改写，
-    // 调用方可用 bpe_merge_scratch_().ids 作输入缓冲以复用容量。
-    // 使用基类的 merges_ 与 merge_priority_；堆用 std::push_heap/pop_heap
-    // 手工维护（与 std::priority_queue 同一算法，弹出顺序逐位相同）。
-    void bpe_merge_impl_(std::vector<std::size_t>& ids, std::vector<std::size_t>& out) const
-    {
-        const std::size_t n = ids.size();
-        if (n == 0) return;
-        if (n == 1)
-        {
-            out.push_back(ids[0]);
-            return;
-        }
-
-        auto& scratch = bpe_merge_scratch_();
-        auto& ll_prev = scratch.ll_prev;
-        auto& ll_next = scratch.ll_next;
-        auto& alive = scratch.alive;
-        auto& heap = scratch.heap;
-
-        ll_prev.resize(n);
-        ll_next.resize(n);
-        alive.assign(n, 1);
-        heap.clear();
-
-        for (std::size_t j = 0; j < n; ++j)
-        {
-            ll_prev[j] = (j == 0) ? n : j - 1;
-            ll_next[j] = (j + 1 == n) ? n : j + 1;
-        }
-
-        using HeapEntry = std::pair<std::size_t, std::size_t>;
-        const auto heap_cmp = std::greater<HeapEntry>{};
-        auto push_entry = [&](HeapEntry e)
-        {
-            heap.push_back(e);
-            std::push_heap(heap.begin(), heap.end(), heap_cmp);
-        };
-        auto pop_entry = [&]()
-        {
-            std::pop_heap(heap.begin(), heap.end(), heap_cmp);
-            const HeapEntry e = heap.back();
-            heap.pop_back();
-            return e;
-        };
-
-        auto push_pair = [&](std::size_t pos)
-        {
-            const std::size_t nxt = ll_next[pos];
-            if (nxt < n && alive[pos] && alive[nxt])
-            {
-                const std::size_t prio = merge_priority_(ids[pos], ids[nxt]);
-                if (prio < merges_.size()) push_entry({prio, pos});
-            }
-        };
-
-        for (std::size_t j = 0; j + 1 < n; ++j)
-            push_pair(j);
-
-        while (!heap.empty())
-        {
-            const auto [prio, pos] = pop_entry();
-
-            if (!alive[pos]) continue;
-            const std::size_t nxt = ll_next[pos];
-            if (nxt >= n || !alive[nxt]) continue;
-            if (merge_priority_(ids[pos], ids[nxt]) != prio) continue;
-
-            ids[pos] = merges_[prio].new_id;
-            alive[nxt] = 0;
-
-            const std::size_t prev = ll_prev[pos];
-            const std::size_t after = ll_next[nxt];
-            ll_next[pos] = after;
-            if (after < n) ll_prev[after] = pos;
-
-            if (prev < n && alive[prev]) push_pair(prev);
-            push_pair(pos);
-        }
-
-        // 按链表顺序收集结果（位置 0 永不被合并吃掉，可作链表头）
-        for (std::size_t cur = 0; cur < n; cur = ll_next[cur])
-            out.push_back(ids[cur]);
-    }
-
-    // BPE 子类共享的合并规则表与查找表（BPE/CharBPE 使用，其他子类不访问）
-    std::vector<MergeRule> merges_;
-    std::unordered_map<std::uint64_t, std::size_t> merge_map_;
-
-    // 重建 merge_map_，需要在 merges_ 改变后调用
-    void rebuild_merge_map_()
-    {
-        merge_map_.clear();
-        merge_map_.reserve(merges_.size());
-        for (std::size_t i = 0; i < merges_.size(); ++i)
-            merge_map_[pair_key(merges_[i].id_a, merges_[i].id_b)] = i;
-    }
-
-    // O(1) 查找：(a, b) → 优先级（merges_ 中的索引），不存在返回 merges_.size()
-    [[nodiscard]] std::size_t merge_priority_(std::size_t a, std::size_t b) const noexcept
-    {
-        auto it = merge_map_.find(pair_key(a, b));
-        return it != merge_map_.end() ? it->second : merges_.size();
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
     //  控制台进度条（构件实现在 nn::detail::render_progress_bar，此处薄委托）
     // ═══════════════════════════════════════════════════════════════════════════
+    // 输出流 = progress_stream_（可注入；nullptr = 不输出）。
     // render_progress_ 渲染进度；finish_progress_ 结束并换行。
 
     // 渲染进度条：\r[label] [####----] 45% tail
-    static void render_progress_(std::string_view label, std::size_t cur, std::size_t total,
-                                 std::string_view tail = {})
-    { detail::render_progress_bar(label, cur, total, tail); }
+    void render_progress_(std::string_view label, std::size_t cur, std::size_t total,
+                          std::string_view tail = {}) const
+    {
+        if (progress_stream_ != nullptr)
+            detail::render_progress_bar(*progress_stream_, label, cur, total, tail);
+    }
 
     // 结束进度条：覆盖为 "[label] 完成" 并换行
-    static void finish_progress_(std::string_view label) { detail::finish_progress_bar(label); }
+    void finish_progress_(std::string_view label) const
+    {
+        if (progress_stream_ != nullptr) detail::finish_progress_bar(*progress_stream_, label);
+    }
 
     // ═══════════════════════════════════════════════════════════════════════════
     //  JSON 读取共享构件（JSON 写出已废弃——词表落盘一律 .nnvocab；
@@ -803,66 +641,13 @@ protected:
     // ═══════════════════════════════════════════════════════════════════════════
 
     // 从 JSON 内容解析 vocab 段，返回按 ID 索引的词表向量。
-    // 调用 decode_vocab_entry_(raw, tid) 解码每个条目（默认 hex，CharBPE 重写）。
+    // 手工扫描在 nn::detail::parse_vocab_json；条目解码回调到 decode_vocab_entry_
+    // （默认 hex，CharBPE 重写）。
     std::vector<std::string> parse_vocab_json_(const std::string& content) const
     {
-        std::vector<std::string> vocab;
-        if (auto p = content.find("\"vocab_size\""); p != std::string::npos)
-            if (auto c = content.find(':', p); c != std::string::npos)
-            {
-                ++c;
-                while (c < content.size() && content[c] == ' ')
-                    ++c;
-                std::size_t v = 0;
-                if (auto [ptr, ec] =
-                        std::from_chars(content.data() + c, content.data() + content.size(), v);
-                    ec == std::errc{})
-                    vocab.resize(v);
-            }
-
-        auto vp = content.find("\"vocab\"");
-        if (vp == std::string::npos) return vocab;
-        auto br = content.find('{', vp);
-        if (br == std::string::npos) return vocab;
-
-        std::size_t pos = br + 1;
-        while (pos < content.size())
-        {
-            while (pos < content.size() &&
-                   (content[pos] == ' ' || content[pos] == '\n' || content[pos] == '\r' ||
-                    content[pos] == '\t' || content[pos] == ','))
-                ++pos;
-            if (pos >= content.size() || content[pos] == '}') break;
-            if (content[pos] != '"')
-            {
-                ++pos;
-                continue;
-            }
-            ++pos;
-            std::string key;
-            while (pos < content.size() && content[pos] != '"')
-                key += content[pos++];
-            ++pos;
-            while (pos < content.size() && (content[pos] == ' ' || content[pos] == ':'))
-                ++pos;
-            if (pos < content.size() && content[pos] == '"')
-            {
-                ++pos;
-                std::string raw;
-                while (pos < content.size() && content[pos] != '"')
-                {
-                    if (content[pos] == '\\' && pos + 1 < content.size()) ++pos;
-                    raw += content[pos++];
-                }
-                ++pos;
-                std::size_t id = 0;
-                std::from_chars(key.data(), key.data() + key.size(), id);
-                std::string tok = decode_vocab_entry_(raw, id);
-                if (id >= vocab.size()) vocab.resize(id + 1);
-                vocab[id] = std::move(tok);
-            }
-        }
-        return vocab;
+        return detail::parse_vocab_json(
+            content, [this](const std::string& raw, std::size_t id)
+            { return decode_vocab_entry_(raw, id); });
     }
 
     // 钩子：默认将 hex 字符串解码为字节序列。
@@ -1011,13 +796,13 @@ protected:
     //     将 chunk 频次累加到 local；progress(pos) 可周期报告已处理偏移。
     //   threads: 0=自动(线程池全部核心), 1=顺序, >1=指定并行度（上限=线程池大小）。
     //   找不到安全切分点时自动回退顺序执行，结果与并行完全一致。
-    //   返回合并后的全局频次表。
-    static std::unordered_map<std::string, std::size_t>
+    //   返回合并后的全局频次表。进度写 progress_stream_（可注入）。
+    std::unordered_map<std::string, std::size_t>
     parallel_pretokenize(const std::string& text, std::size_t threads, std::string_view label,
                          bool show_progress,
                          const std::function<void(std::size_t, std::size_t,
                                                   std::unordered_map<std::string, std::size_t>&,
-                                                  const std::function<void(std::size_t)>&)>& worker)
+                                                  const std::function<void(std::size_t)>&)>& worker) const
     {
         std::unordered_map<std::string, std::size_t> global;
 
@@ -1112,12 +897,313 @@ protected:
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
+//  BpeTokenizerBase — BPE 家族共享构件（供 BPETokenizer / CharBPETokenizer 复用）
+// ═══════════════════════════════════════════════════════════════════════════
+// 只有 BPE 家族继承本类：Tokenizer 契约（词表 I/O / 对话标记 / prompt 构建 /
+// 并行 encode 框架）不含合并规则状态，非 BPE 分词器不再被迫继承 merges_ /
+// merge_map_ 与训练、合并算法。词表 kvrec 的 merges 段经 Tokenizer 的
+// serialize_merges_ / deserialize_merges_ 两个虚钩子与本类对接。
+class BpeTokenizerBase : public Tokenizer
+{
+protected:
+
+    // BPE 合并规则（基类共享，子类直接复用，无需各自定义）
+    struct MergeRule
+    { std::size_t id_a, id_b, new_id; };
+
+    // 64 位编码 pair：(a, b) → 单个 uint64_t，消除自定义 hash 开销
+    // 要求 a, b < 2^32（词表大小不会超过此限制）
+    [[nodiscard]] static constexpr std::uint64_t pair_key(std::size_t a, std::size_t b) noexcept
+    { return (static_cast<std::uint64_t>(a) << 32) | static_cast<std::uint64_t>(b); }
+
+    // 共享 BPE 训练：在已初始化的词表和 ID 序列上执行合并循环。
+    // vocab 由子类传入（子类的 vocab_），merges_ / merge_map_ 为本类成员。
+    // 训练结束后由调用方负责 rebuild_merge_map() 和 add_dialogue_markers_to_vocab_()。
+    //
+    // 优化：
+    //   1. 输入已去重（chunk + weight 对），调用方负责去重（见各 tokenizer train）
+    //   2. 增量 pair 频次更新：只更新 merge 邻域 pair（最多 5 个）
+    //   3. 每轮线性扫描 pair_freq 找 max + 扫描 dedup chunks 找 affected
+    void bpe_train_impl_(std::vector<std::string>& vocab,
+                         std::vector<std::pair<std::vector<std::size_t>, std::size_t>>& chunks,
+                         std::size_t target_merges, std::uint32_t min_freq,
+                         const std::function<void(std::string_view)>& log,
+                         bool show_progress = false)
+    {
+        const std::size_t num_dedup = chunks.size();
+        log("  去重后 chunk 数: " + std::to_string(num_dedup));
+
+        // ── pair 频次表 ───────────────────────────────────────
+        std::unordered_map<std::uint64_t, std::size_t> pair_freq;
+        for (const auto& [chunk, w] : chunks)
+            for (std::size_t i = 0; i + 1 < chunk.size(); ++i)
+                pair_freq[pair_key(chunk[i], chunk[i + 1])] += w;
+
+        // ── 合并循环 ───────────────────────────────────────────
+        std::size_t last_pct = static_cast<std::size_t>(-1);
+        for (std::size_t round = 0; round < target_merges; ++round)
+        {
+            // 进度条：每变化 1% 刷新一次
+            if (show_progress)
+            {
+                const auto pct = round * 100 / std::max<std::size_t>(target_merges, 1);
+                if (pct != last_pct)
+                {
+                    last_pct = pct;
+                    render_progress_("合并", round, target_merges,
+                                     "词表 " + std::to_string(vocab.size()));
+                }
+            }
+
+            // 线性扫描找最优 pair。
+            // 频次相同时按 pair_key 打破平局（与 unordered_map 迭代顺序无关），
+            // 保证顺序执行与并行预分词训练结果完全一致。
+            std::uint64_t best_key = 0;
+            std::size_t best_freq = 0;
+            for (const auto& [key, freq] : pair_freq)
+                if (freq > best_freq || (freq == best_freq && key < best_key))
+                {
+                    best_freq = freq;
+                    best_key = key;
+                }
+
+            if (best_freq < min_freq)
+            {
+                log("  无更多高频 pair，提前停止于第 " + std::to_string(round) + " 轮");
+                break;
+            }
+
+            const std::size_t id_a = static_cast<std::size_t>(best_key >> 32);
+            const std::size_t id_b = static_cast<std::size_t>(best_key & 0xFFFFFFFF);
+            const std::size_t new_id = vocab.size();
+            vocab.push_back(vocab[id_a] + vocab[id_b]);
+            merges_.push_back({id_a, id_b, new_id});
+
+            // 扫描去重 chunk，处理包含目标 pair 的 chunk
+            for (auto& [chunk, weight] : chunks)
+            {
+                bool has_merge = false;
+                for (std::size_t i = 0; i + 1 < chunk.size(); ++i)
+                    if (chunk[i] == id_a && chunk[i + 1] == id_b)
+                    {
+                        has_merge = true;
+                        break;
+                    }
+                if (!has_merge) continue;
+
+                // 增量更新：原地压缩 + 更新 pair_freq
+                std::size_t write = 0;
+                std::size_t read = 0;
+                while (read < chunk.size())
+                {
+                    bool is_match =
+                        (read + 1 < chunk.size() && chunk[read] == id_a && chunk[read + 1] == id_b);
+                    if (is_match)
+                    {
+                        auto w = static_cast<std::ptrdiff_t>(weight);
+                        auto dec = [&](std::uint64_t k)
+                        {
+                            auto it = pair_freq.find(k);
+                            if (it != pair_freq.end())
+                            {
+                                if (it->second <= static_cast<std::size_t>(w)) pair_freq.erase(it);
+                                else it->second -= static_cast<std::size_t>(w);
+                            }
+                        };
+                        auto inc = [&](std::uint64_t k)
+                        { pair_freq[k] += static_cast<std::size_t>(w); };
+
+                        dec(pair_key(chunk[read], chunk[read + 1]));
+                        if (write > 0)
+                        {
+                            dec(pair_key(chunk[write - 1], chunk[read]));
+                            inc(pair_key(chunk[write - 1], new_id));
+                        }
+                        if (read + 2 < chunk.size())
+                        {
+                            dec(pair_key(chunk[read + 1], chunk[read + 2]));
+                            inc(pair_key(new_id, chunk[read + 2]));
+                        }
+                        chunk[write] = new_id;
+                        ++write;
+                        read += 2;
+                    }
+                    else
+                    {
+                        if (read != write) chunk[write] = chunk[read];
+                        ++write;
+                        ++read;
+                    }
+                }
+                chunk.resize(write);
+            }
+        }
+
+        if (show_progress) finish_progress_("合并");
+    }
+
+    // ── 合并暂存（thread_local）─────────────────────────────────────────
+    // encode 可被多线程并发调用（text_train 的行级并行），故暂存必须 per-thread。
+    // 复用容量使每个 chunk 的合并**零堆分配**（原实现每 chunk 4 次分配：
+    // ll_prev / ll_next / alive / 优先队列内部 vector）。
+    struct BpeMergeScratch
+    {
+        std::vector<std::size_t> ids;       // 调用方填充的输入（合并时原地改写）
+        std::vector<std::size_t> ll_prev;
+        std::vector<std::size_t> ll_next;
+        std::vector<std::uint8_t> alive;
+        std::vector<std::pair<std::size_t, std::size_t>> heap;
+    };
+
+    [[nodiscard]] static BpeMergeScratch& bpe_merge_scratch_()
+    {
+        thread_local BpeMergeScratch s;
+        return s;
+    }
+
+    // 共享 BPE 合并：对 ids 应用合并规则（优先队列驱动，O(n log n)），
+    // 结果**追加**到 out（不预清空，由调用方负责）。ids 被原地改写，
+    // 调用方可用 bpe_merge_scratch_().ids 作输入缓冲以复用容量。
+    // 使用本类的 merges_ 与 merge_priority_；堆用 std::push_heap/pop_heap
+    // 手工维护（与 std::priority_queue 同一算法，弹出顺序逐位相同）。
+    void bpe_merge_impl_(std::vector<std::size_t>& ids, std::vector<std::size_t>& out) const
+    {
+        const std::size_t n = ids.size();
+        if (n == 0) return;
+        if (n == 1)
+        {
+            out.push_back(ids[0]);
+            return;
+        }
+
+        auto& scratch = bpe_merge_scratch_();
+        auto& ll_prev = scratch.ll_prev;
+        auto& ll_next = scratch.ll_next;
+        auto& alive = scratch.alive;
+        auto& heap = scratch.heap;
+
+        ll_prev.resize(n);
+        ll_next.resize(n);
+        alive.assign(n, 1);
+        heap.clear();
+
+        for (std::size_t j = 0; j < n; ++j)
+        {
+            ll_prev[j] = (j == 0) ? n : j - 1;
+            ll_next[j] = (j + 1 == n) ? n : j + 1;
+        }
+
+        using HeapEntry = std::pair<std::size_t, std::size_t>;
+        const auto heap_cmp = std::greater<HeapEntry>{};
+        auto push_entry = [&](HeapEntry e)
+        {
+            heap.push_back(e);
+            std::push_heap(heap.begin(), heap.end(), heap_cmp);
+        };
+        auto pop_entry = [&]()
+        {
+            std::pop_heap(heap.begin(), heap.end(), heap_cmp);
+            const HeapEntry e = heap.back();
+            heap.pop_back();
+            return e;
+        };
+
+        auto push_pair = [&](std::size_t pos)
+        {
+            const std::size_t nxt = ll_next[pos];
+            if (nxt < n && alive[pos] && alive[nxt])
+            {
+                const std::size_t prio = merge_priority_(ids[pos], ids[nxt]);
+                if (prio < merges_.size()) push_entry({prio, pos});
+            }
+        };
+
+        for (std::size_t j = 0; j + 1 < n; ++j)
+            push_pair(j);
+
+        while (!heap.empty())
+        {
+            const auto [prio, pos] = pop_entry();
+
+            if (!alive[pos]) continue;
+            const std::size_t nxt = ll_next[pos];
+            if (nxt >= n || !alive[nxt]) continue;
+            if (merge_priority_(ids[pos], ids[nxt]) != prio) continue;
+
+            ids[pos] = merges_[prio].new_id;
+            alive[nxt] = 0;
+
+            const std::size_t prev = ll_prev[pos];
+            const std::size_t after = ll_next[nxt];
+            ll_next[pos] = after;
+            if (after < n) ll_prev[after] = pos;
+
+            if (prev < n && alive[prev]) push_pair(prev);
+            push_pair(pos);
+        }
+
+        // 按链表顺序收集结果（位置 0 永不被合并吃掉，可作链表头）
+        for (std::size_t cur = 0; cur < n; cur = ll_next[cur])
+            out.push_back(ids[cur]);
+    }
+
+    // BPE 子类共享的合并规则表与查找表（BPE/CharBPE 使用，其他子类不访问）
+    std::vector<MergeRule> merges_;
+    std::unordered_map<std::uint64_t, std::size_t> merge_map_;
+
+    // 重建 merge_map_，需要在 merges_ 改变后调用
+    void rebuild_merge_map_()
+    {
+        merge_map_.clear();
+        merge_map_.reserve(merges_.size());
+        for (std::size_t i = 0; i < merges_.size(); ++i)
+            merge_map_[pair_key(merges_[i].id_a, merges_[i].id_b)] = i;
+    }
+
+    // O(1) 查找：(a, b) → 优先级（merges_ 中的索引），不存在返回 merges_.size()
+    [[nodiscard]] std::size_t merge_priority_(std::size_t a, std::size_t b) const noexcept
+    {
+        auto it = merge_map_.find(pair_key(a, b));
+        return it != merge_map_.end() ? it->second : merges_.size();
+    }
+
+
+    // ── 词表 kvrec merges 段：与 Tokenizer::to_kvrec / load_from_kvrec 往返 ──
+    void serialize_merges_(std::vector<std::uint64_t>& flat) const override
+    {
+        flat.reserve(merges_.size() * 3);
+        for (const auto& m : merges_)
+        {
+            flat.push_back(static_cast<std::uint64_t>(m.id_a));
+            flat.push_back(static_cast<std::uint64_t>(m.id_b));
+            flat.push_back(static_cast<std::uint64_t>(m.new_id));
+        }
+    }
+
+    [[nodiscard]] exstl::Result<void>
+    deserialize_merges_(const std::vector<std::uint64_t>& flat) override
+    {
+        if (!flat.empty() && flat.size() % 3 != 0)
+            EX_FAIL("词表 kvrec merges 长度错误（须为三元组展平）");
+        merges_.clear();
+        merges_.reserve(flat.size() / 3);
+        for (std::size_t i = 0; i + 2 < flat.size(); i += 3)
+            merges_.push_back({static_cast<std::size_t>(flat[i]),
+                               static_cast<std::size_t>(flat[i + 1]),
+                               static_cast<std::size_t>(flat[i + 2])});
+        rebuild_merge_map_();
+        return {};
+    }
+};
+
+// ═══════════════════════════════════════════════════════════════════════════
 //  逐 doc 并行 encode（dataset_gen 用；19 号设计 §4.3.2 硬约束 2 = 保序）
 // ═══════════════════════════════════════════════════════════════════════════
 // 与原 text_train `parallel_tokenize` 同口径：每 doc 独立 encode（含空 token
 // doc——不丢行号），分块并行、结果按 doc 下标归位 ⇒ 任意并行度与顺序执行
 // 逐字节一致（铁律 #8）。doc 下标即 doc_id - 1，序号语义不变。
 // show_progress 时渲染控制台进度条（按完成 doc 数推进；输出不进任何字节锚）。
+// 进度写 tokenizer 的 progress_stream（见 Tokenizer::set_progress_stream）。
 [[nodiscard]] inline std::vector<std::vector<std::size_t>>
 encode_docs_parallel(const Tokenizer& tokenizer, const std::vector<std::string>& docs,
                      bool show_progress = false, std::string_view label = "Tokenize")
@@ -1127,6 +1213,7 @@ encode_docs_parallel(const Tokenizer& tokenizer, const std::vector<std::string>&
     const std::size_t n_threads = std::max<std::size_t>(hw, 1u);
     const std::size_t total = docs.size();
     if (total == 0) return out;
+    std::ostream* const progress_os = tokenizer.progress_stream();
 
     // 进度条：完成数原子累加 + 锁内按 1% 节流渲染（多线程并发完成也只刷百
     // 分比变化的整数档，\r 行不被并发写撕裂）
@@ -1142,7 +1229,7 @@ encode_docs_parallel(const Tokenizer& tokenizer, const std::vector<std::string>&
         if (pct != last_pct)
         {
             last_pct = pct;
-            detail::render_progress_bar(label, d, total);
+            if (progress_os != nullptr) detail::render_progress_bar(*progress_os, label, d, total);
         }
     };
 
@@ -1171,7 +1258,7 @@ encode_docs_parallel(const Tokenizer& tokenizer, const std::vector<std::string>&
                                  }
                              });
     }
-    if (show_progress) detail::finish_progress_bar(label);
+    if (show_progress && progress_os != nullptr) detail::finish_progress_bar(*progress_os, label);
     return out;
 }
 

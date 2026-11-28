@@ -34,30 +34,10 @@ import nn.train;
 
 int g_fail = 0;
 
+// snapshot_params / l1_move 收敛于 test_common.hpp。
+
 namespace
 {
-
-std::vector<nn::Scalar> snapshot_params(nn::ComputeEngine& eng, nn::Model& model)
-{
-    std::vector<nn::Scalar> out;
-    for (auto& t : model.parameters())
-    {
-        auto m = eng.to_matrix(t.get(), nn::Precision::F32);
-        EX_ASSERT_ALWAYS(m, "snapshot_params: to_matrix failed");
-        for (auto v : m->span())
-            out.push_back(v);
-    }
-    return out;
-}
-
-double l1_move(const std::vector<nn::Scalar>& a, const std::vector<nn::Scalar>& b)
-{
-    double s = 0;
-    const std::size_t n = std::min(a.size(), b.size());
-    for (std::size_t i = 0; i < n; ++i)
-        s += std::fabs(static_cast<double>(a[i] - b[i]));
-    return s;
-}
 
 void test_create_and_train()
 {

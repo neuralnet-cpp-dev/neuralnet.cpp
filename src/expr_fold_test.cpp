@@ -1,8 +1,8 @@
-﻿// ───────────────────────────────────────────────────────────────────────────
+// ───────────────────────────────────────────────────────────────────────────
 //  expr_fold_test.cpp — 分块状态归约（FoldSpec）CPU 语义对拍
 //
 //  覆盖（通用样例走共享构造 expr_fold.hpp、注意力样例走
-//  compute_layer_attention.hpp —— 结构与 JIT 现编同源（AOT 收集链已删，P3），
+//  compute_layer_attention.hpp —— 结构在运行期 JIT 侧按同一 key 现编，
 //  保证 key/结构一致）：
 //    1. rowmax fold        vs 独立逐行 max 参考
 //    2. rowsum fold        vs 独立逐行 sum 参考
@@ -14,10 +14,10 @@
 //    6. validate 负例：状态吃元素源 / fold+matmul / finalize 读输入 /
 //       尾链读 body 临时·块归约 dst·元素寄存器、尾链归约指令、尾链归约视图
 //       —— 违规必须被拒绝（静态拒而非静默错算）
-//    7. 注册表去重 + key 契约（原 bin 序列化 roundtrip 的接替者：bin 已删除）：
+//    7. 结构 key 契约（key 唯一 + tri_skip 进 key）：
 //       同结构重复 add 只留一条；tri_skip（只翻该字段）与掩码 body 差异均进 key
-//    8. 锚点代表值契约：注意力 fold 自登记（P4-4 ①）只登记一组代表形状，故
-//       同一组合跨形状 key 必须相同；10 个组合（掩码 × 偏置 × {MHA,GQA}）互不相同
+//    8. 形状无关契约：注意力 fold 的 key 只描述结构（与 seq/dk/bh/kv_ratio 无关），
+//       故同一组合跨形状 key 必须相同；10 个组合（掩码 × 偏置 × {MHA,GQA}）互不相同
 //    9. 行并行门控：越过 65536 门控的并行结果与逐行串行逐位一致（#T1）
 //   10. tri_skip 开/关逐位对拍 + 上三角毒化（整块与元素级，证明死区不被读，#T3）
 //   11. P10-③ fold 后逐元素尾链：rowsum+尾链 vs 独立参考（validate 正例 +
@@ -591,9 +591,8 @@ int test_expr_fold()
         }
     }
 
-    // ── 7) 注册表去重 + key 契约（原 bin 序列化 roundtrip 的接替者）────────
-    // 原先这里验证 write_registry/read_registry 往返不丢 tri_skip 位。bin 序列化
-    // 与其后的 AOT 收集链均已删除（P3，35 号 D4），改验结构 key 的两条不变量：
+    // ── 7) 结构 key 契约 ─────────────────────────────────────────────────
+    // ExprRegistry 按 key 去重（GPU 侧 .nnk 缓存查找与之一致），故验两条不变量：
     // ① 同结构重复构造 key 唯一；② tri_skip 进 key。
     {
         nn::fused::ExprRegistry reg;
@@ -626,17 +625,16 @@ int test_expr_fold()
         bool saw_skip = false;
         for (const auto& s : reg.specs)
             if (s.fold && s.fold->tri_skip) saw_skip = true;
-        check(saw_skip, "fold Causal → tri_skip=true 登记保留");
+        check(saw_skip, "fold Causal → tri_skip=true 保留在 spec 中");
     }
 
-    // ── 8) 锚点代表值契约（P4-4 ①）───────────────────────────────────────
-    // 注意力 fold 的结构自登记（`compute_layer_attention.hpp` 的
-    // `attn_fold_anchor`）只登记**一组代表形状**（seq=64/dk=2/bh=2，kv_ratio
-    // 取 1 与 2）——它能覆盖所有真实调用点的前提 = "这些量都不进 key"。本段把
-    // 该前提锁成契约（违反 → 注册表对真实形状 miss，走 JIT 兜底）：
+    // ── 8) 形状无关契约 ──────────────────────────────────────────────────
+    // GPU 侧一个结构只现编一次并落 .nnk 缓存，前提 = "seq/dk/bh/kv_ratio 都不进
+    // key"（任意真实形状共用同一条 kernel）。本段把该前提锁成契约（违反 →
+    // 每个新形状各现编一条 kernel，缓存失效）：
     //   ① 同一组合在任意形状下 key 相同（含 GQA 比：2 ≡ 4，任意 n_rep 共用）；
     //   ② 10 个组合（掩码清单 × {无偏置, 位置偏置} −"Plain+偏置"，× {MHA,GQA}）
-    //      两两不同（登记少一条 = GPU 硬报错）。
+    //      两两不同（撞 key = 两条结构误共用一条 kernel）。
     {
         const auto key_of = [](nn::expr::AttnMaskKind m, bool sb, std::uint32_t kv_ratio,
                                std::uint32_t seq, std::uint32_t dk, std::uint32_t bh)
@@ -660,7 +658,7 @@ int test_expr_fold()
             for (const bool sb : {false, true})
             {
                 if (m == nn::expr::AttnMaskKind::Plain && sb)
-                    continue; // 本仓不构造该组合（与自登记表同规则）
+                    continue; // 本仓不构造该组合（Plain 不叠位置偏置）
                 for (const std::uint32_t kv_ratio : {1u, 2u})
                 {
                     const std::string k = key_of(m, sb, kv_ratio, 64, 2, 2);

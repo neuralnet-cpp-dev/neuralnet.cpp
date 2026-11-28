@@ -2,11 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <iostream>
 #include <limits>
 #include <memory>
-#include <random>
 #include <vector>
 
 #include "compute_layer_base.hpp"
@@ -244,7 +241,8 @@ public:
         EX_TRY_CHECK(r2);
 
         // 4) gcol = W^T × gZ → (C_in*k*k, P*B) ；5) grad_x = col2im(gcol)
-        //    纯 matmul 段由 dsl::compute 直写（scan 的 Conv2D backward dry-run 自动登记）
+        //    纯 matmul 段由 dsl::compute 直写（GPU 首次执行时按结构 key 现编并写
+        //    `.nnk` 缓存）
         auto gcol = dsl::compute(engine, dsl::matmul(w_, *gZ, true, false), w_.cols(), gZ->cols(),
                                  p_.compute);
         EX_TRY_CHECK(gcol);

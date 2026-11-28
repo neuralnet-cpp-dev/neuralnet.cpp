@@ -67,10 +67,6 @@ void test_domain_model()
     static_assert(nn::kHostDomain != 0, "宿主域非零（0 保留给空张量）");
     static_assert(!std::is_default_constructible_v<nn::ComputeEngine>,
                   "ComputeEngine 不允许栈上构造（必须用工厂 create_*_engine()）");
-#ifdef NN_GPU_ENGINE
-    static_assert(!std::is_default_constructible_v<nn::ComputeEngine>,
-                  "ComputeEngine 不允许栈上构造（必须用工厂 create_*_engine()）");
-#endif
 
     auto e1 = nn::create_cpu_engine();
     auto e2 = nn::create_cpu_engine();
@@ -163,8 +159,10 @@ void test_optimizer_keeps_engine_alive()
         engine->create_tensor(2, 2, nn::Precision::F32, nn::InitSpec::constant(nn::Scalar{0.5}));
     std::vector<nn::TensorRef> params{std::ref(p)};
     std::vector<nn::TensorRef> grads{std::ref(g)};
-    auto opt = nn::create_optimizer("sgd", *engine, params, grads, 0.1f, 0.0f);
-    CHECK(opt != nullptr, "create_optimizer");
+    auto opt_r = nn::create_optimizer("sgd", *engine, params, grads, 0.1f, 0.0f);
+    CHECK(opt_r.has_value(), "create_optimizer");
+    if (!opt_r) return;
+    std::unique_ptr<nn::Optimizer>& opt = *opt_r;
 
     // 丢掉外部强引用；Optimizer 内部 keepalive 必须让 step 继续安全。
     engine.reset();

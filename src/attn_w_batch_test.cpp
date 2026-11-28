@@ -51,9 +51,15 @@ int main(int argc, char** argv)
     std::size_t batch = 0, heads = 0, seq = 5;
     if (argc >= 4)
     {
-        batch = std::stoul(argv[1]);
-        heads = std::stoul(argv[2]);
-        seq = std::stoul(argv[3]);
+        auto pb = exstl::parse_number<std::size_t>(argv[1]);
+        EX_EXIT(pb, 2, "无效 batch 参数\n");
+        batch = *pb;
+        auto ph = exstl::parse_number<std::size_t>(argv[2]);
+        EX_EXIT(ph, 2, "无效 heads 参数\n");
+        heads = *ph;
+        auto ps = exstl::parse_number<std::size_t>(argv[3]);
+        EX_EXIT(ps, 2, "无效 seq 参数\n");
+        seq = *ps;
     }
 
     std::mt19937_64 rng(123);

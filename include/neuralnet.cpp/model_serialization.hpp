@@ -1,7 +1,7 @@
 #pragma once
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  model_io.hpp — 模型二进制序列化
+//  model_serialization.hpp — 模型二进制序列化
 //
 //  职责：将 Model + ModelSpec 保存为二进制文件，或从文件加载参数。
 //  设计：
@@ -109,7 +109,10 @@ namespace detail
 {
 
 // ── 安全二进制 I/O 辅助（转发 L0 收敛点 core_file.hpp::write_pod/read_pod）
-// 字节级 reinterpret_cast 只出现在 core_file.hpp。
+// 整型/算术标量的字节视图一律经上面两个原语；本文件另有若干处 stream 直接
+// read/write 已是字节容器的缓冲（ParamBlob 的 aux/payload、文件尾摘要），
+// 以及把 f16/f32 span 视作字节序列的 cast——那些是宿主字节编解码本身的落点，
+// 不在 POD 原语能表达的范围内。
 
 template <typename T>
     requires std::is_trivially_copyable_v<T>
@@ -485,11 +488,12 @@ inline constexpr std::size_t kMaxSerializedStringBytes = 64u * 1024u * 1024u;
 
 // ── 训练状态段读取（v8）：长度前缀 + KeyValueRecord → TrainState ─────────
 // `state_len == 0` = 无该段（Model 角色，或断点由未接线路径写出）⇒ 默认值，
-// 续训路径按"冷启动语义"处理。
+// 续训路径按"冷启动语义"处理。默认态经 train_state.hpp 的工厂派生（空记录 =
+// 全部默认值，kind 缺键回落 text），序列化层不硬编码具体状态子类。
 [[nodiscard]] inline exstl::Result<std::unique_ptr<TrainState>>
 read_train_state_section(std::ifstream& ifs, std::uint64_t state_len)
 {
-    if (state_len == 0) return std::unique_ptr<TrainState>(std::make_unique<TextTrainState>());
+    if (state_len == 0) return train_state_from_kv(KeyValueRecord{});
     if (state_len > kMaxSerializedStringBytes)
         EX_FAIL("训练状态段长度越界（超过 64 MiB），文件可能损坏或恶意");
     std::string bytes(static_cast<std::size_t>(state_len), '\0');

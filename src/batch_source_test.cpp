@@ -23,12 +23,16 @@
 import nn.train;
 
 static int g_fail = 0;
+// 本文件只 `import nn.train`（BatchSource 是纯域回调/调度契约，与引擎无关），
+// 故不引入 test_common.hpp（它会拖入全部 12 个模块）。CHECK 因此是本地副本，
+// 但输出格式与 test_common.hpp 的同名宏保持一致（file:line + 消息 + 条件原文）。
 #define CHECK(cond, msg)                                                    \
     do                                                                      \
     {                                                                       \
         if (!(cond))                                                        \
         {                                                                   \
-            std::cout << "    [FAIL] " << (msg) << "  (" << #cond << ")\n"; \
+            std::cout << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " << (msg) \
+                      << "  (" << #cond << ")\n";                           \
             ++g_fail;                                                       \
         }                                                                   \
     } while (0)
