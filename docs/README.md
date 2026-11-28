@@ -27,7 +27,7 @@
 ### 1.1 `development/` 的定位
 
 **给调用者**——"拿着这个库去开发自己东西"的人：写自定义层、扩展引擎原语、接入 GPU 融合、
-选精度策略。编号 = 阅读顺序（01→09，连续不留洞）。
+选精度策略。编号 = 阅读顺序（01→10，连续不留洞）。
 
 ### 1.2 `contributors/` 的定位
 
@@ -79,6 +79,7 @@
 | [`07-engine-ownership.md`](development/07-engine-ownership.md) | **生命周期 v3 唯一真源**：设备域模型、入口域检查、backend/GpuBuffer 生命周期、失败语义、迁移清单 |
 | [`08-rapt-algorithm.md`](development/08-rapt-algorithm.md) | 线性注意力（RLA → RAPT → RLA-2）算法 + 扫描原语落地；定义基线见 [`../research/rla/`](../research/rla/README.md) |
 | [`09-custom-layer-ergonomics.md`](development/09-custom-layer-ergonomics.md) | 写自定义层的**实测报告**：接入契约与 7 个摩擦点（库外使用者视角） |
+| [`10-kvrecord-format-spec.md`](development/10-kvrecord-format-spec.md) | **KVRecord 二进制格式契约**（`.nnvocab` 等容器）：v1/v2 字节布局、地址连续性约定、版本自举 |
 
 ### contributors/（给贡献者 / 维护者 / agent）
 
@@ -102,7 +103,7 @@
 - `internal/12` / `17` / `19` / `21` / `22` / `23` — 现行设计/盘点。
 - `internal/28` / `29` / `30` — 生命周期 v3 / Session 层 / TrainingSession 单步协议（已随 `v1.10.0`/`v1.11.0` 发布）。
 - `internal/02` / `03` / `04` / `26` — 融合/IR/显存/f16 提速计划。
-- `internal/33-kernel-cache-and-engine-decouple.md` — **ComputeEngine 解耦与可移植算子缓存（`kernels.nnk`）**：AOT 融合注册表解耦为可移植数据文件，引擎运行期加载，C++/Python 共用数据契约（Phase 1 实施中）。
+- `internal/33-kernel-cache-and-engine-decouple.md` — **运行期 JIT 算子缓存与引擎解耦**：`.nnk`（KVRecord v2）缓存 + 版本化生成器 `.so` miss 现编 + `model_warmup()` 预热；无构建期注册、无闭合世界。
 - `internal/14` / `24` — 已修故障报告 / f16 训练缺陷台账。
 
 ### 总档
@@ -117,7 +118,7 @@
 | [`benchmarks/2026-09-25-vulkan-vs-cuda.md`](benchmarks/2026-09-25-vulkan-vs-cuda.md) | Vulkan 后端 vs CUDA（torch）基准 |
 | [`benchmarks/2026-10-06-vulkan-vs-torch.md`](benchmarks/2026-10-06-vulkan-vs-torch.md) | 第二轮复测 |
 | [`benchmarks/2026-11-12-vulkan-vs-torch.md`](benchmarks/2026-11-12-vulkan-vs-torch.md) | 第三轮复测 |
-| `release-notes/v1.5.0.md` … `v1.13.0.md` | 版本变更说明，覆盖 v1.5.0 → v1.13.0 的全部 tag（**大版本发布要求**见 [`contributors/release-requirements.md`](contributors/release-requirements.md)） |
+| `release-notes/v1.5.0.md` … 最新一册（以 `git tag` 为准） | 版本变更说明，覆盖全部 tag（**大版本发布要求**见 [`contributors/release-requirements.md`](contributors/release-requirements.md)） |
 
 > 历次文档整理的记录（2026-10-11 两轮、2026-11 第三轮）统一在
 > [`history/history.md`](history/history.md)；文档规范正文见

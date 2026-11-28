@@ -1,8 +1,8 @@
 # 快速上手：构建自己的模型
 
 > **读者**：要用本库跑训练/推理的调用者。总索引见 [`../README.md`](../README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：`ComputeEngine` + `Layer` + `Model` 三件套即可从零建模型——先建引擎，再 `add<T>` 加层（`Result<void>` 必须解掉），最后 `Model::forward`；每一步都可能失败，一律用 `EX_UNWRAP` / `EX_TRY` 检查，绝不裸解引用 `Result`。
 > **状态**：现行。
-**本教程教你如何使用 `ComputeEngine` + `Layer` + `Model` 三件套从零构建神经网络模型。**
 
 ---
 
@@ -18,9 +18,9 @@ Model          — 层容器，管理 Layer 的 forward/backward 链
 
 ```cpp
 nn::Model model(engine);              // Model 绑定一个 Engine
-model.add<nn::Linear>(784, 128);      // 添加 Layer（add<T>(args...) 返回 Result<void>，
-model.add<nn::ReLU>();                //   构造后自动 init(engine)）
-model.add<nn::Linear>(128, 10);
+EX_UNWRAP(model.add<nn::Linear>(784, 128));  // 添加 Layer（add<T>(args...) 返回 Result<void>，
+EX_UNWRAP(model.add<nn::ReLU>());            //   构造后自动 init(engine)；返回值必须解掉）
+EX_UNWRAP(model.add<nn::Linear>(128, 10));
 
 auto result = model.forward(input);   // engine 在 Model 内部自动传递
 ```
@@ -55,12 +55,12 @@ auto result = model.forward(input);   // engine 在 Model 内部自动传递
 #include <neuralnet.cpp/nn.hpp>
 
 // CPU 引擎（默认，无需额外依赖）
-auto engine_owner = nn::CpuEngine::create();
-nn::CpuEngine& engine = *engine_owner;
+auto engine_owner = nn::create_cpu_engine();
+nn::ComputeEngine& engine = *engine_owner;
 
-// GPU 引擎（需要 Vulkan SDK，条件编译 NN_HAS_VULKAN）
-// auto gpu_backend = nn::GpuBackend::shared();
-// auto gpu_engine = nn::GpuEngine::create(gpu_backend);
+// GPU 引擎（需要 Vulkan，条件编译 NN_HAS_VULKAN）
+// auto gpu_engine = nn::create_gpu_engine("850M");  // 设备名子串；空串 = 自动选卡
+// if (!gpu_engine) { /* nn::last_error() 说明无可用 Vulkan 设备 */ }
 ```
 
 ---
@@ -73,31 +73,31 @@ nn::CpuEngine& engine = *engine_owner;
 nn::Model model(engine);
 
 // add 返回 Result<void>（[[nodiscard]]）——直接丢弃在 -Werror 下编译失败，
-// 用 NN_UNWRAP 解掉：失败时打印 message + file:line 后终止
-NN_UNWRAP(model.add<nn::Linear>(784, 256));   // 输入层: 784 → 256
-NN_UNWRAP(model.add<nn::ReLU>());             // 激活函数
-NN_UNWRAP(model.add<nn::Linear>(256, 128));   // 隐藏层: 256 → 128
-NN_UNWRAP(model.add<nn::ReLU>());
-NN_UNWRAP(model.add<nn::Linear>(128, 10));    // 输出层: 128 → 10
+// 用 EX_UNWRAP 解掉：失败时打印 message + file:line 后终止
+EX_UNWRAP(model.add<nn::Linear>(784, 256));   // 输入层: 784 → 256
+EX_UNWRAP(model.add<nn::ReLU>());             // 激活函数
+EX_UNWRAP(model.add<nn::Linear>(256, 128));   // 隐藏层: 256 → 128
+EX_UNWRAP(model.add<nn::ReLU>());
+EX_UNWRAP(model.add<nn::Linear>(128, 10));    // 输出层: 128 → 10
 ```
 
 > `add<LayerType>(args...)` 返回 `Result<void>`（层构造后自动调用 `Layer::init(engine)`，
-> 失败经 Result 上抛）；它不返回 `*this`，**不能点链调用**——逐行添加并 `NN_UNWRAP(...)`
-> 解掉；要把错误往上传（函数本身返回 `Result`）则用 `NN_TRY(r, ...)`。
+> 失败经 Result 上抛）；它不返回 `*this`，**不能点链调用**——逐行添加并 `EX_UNWRAP(...)`
+> 解掉；要把错误往上传（函数本身返回 `Result`）则用 `EX_TRY(r, ...)`。
 
 ### 方式二：使用工厂函数（MNIST/GPT 预设）
 
 ```cpp
 // MNIST MLP：784 → 512 → 256 → 128 → 64 → 10
-nn::Model model = NN_UNWRAP(nn::build_mnist_mlp_model(engine));
+nn::Model model = EX_UNWRAP(nn::build_mnist_mlp_model(engine));
 
 // MNIST Transformer (ViT)：28×28 图像，patch_size=7
 // 默认含编码器末端 final norm（NormPlace::Final，原版 ViT 的 ln_f）；
 // 块内 pre-norm 默认 LayerNorm，可用 NormType 参数换 RMSNorm/BatchNorm
-nn::Model vit = NN_UNWRAP(nn::build_mnist_transformer_model(engine));
+nn::Model vit = EX_UNWRAP(nn::build_mnist_transformer_model(engine));
 
 // GPT 语言模型
-nn::Model gpt = NN_UNWRAP(nn::build_gpt_model(
+nn::Model gpt = EX_UNWRAP(nn::build_gpt_model(
     engine,
     10000,  // vocab_size
     128,    // d_model
@@ -109,20 +109,20 @@ nn::Model gpt = NN_UNWRAP(nn::build_gpt_model(
 ```
 
 > ⚠ 不要写 `std::move(*model_result)` 而不先判断——失败态解引用是未定义行为。
-> `NN_UNWRAP(...)` 把"检查 + 解值"合成一步。
+> `EX_UNWRAP(...)` 把"检查 + 解值"合成一步。
 
 ### 方式三：添加其他内置层
 
 ```cpp
 nn::Model model(engine);
-NN_UNWRAP(model.add<nn::GeLU>());                  // QuickGeLU 激活
-NN_UNWRAP(model.add<nn::LayerNorm>(256));          // 层归一化
-NN_UNWRAP(model.add<nn::Softmax>());               // Softmax
-NN_UNWRAP(model.add<nn::PositionalEncoding>(128, 1024)); // 位置编码
-NN_UNWRAP(model.add<nn::FeedForward>(128, 512));   // FFN
-NN_UNWRAP(model.add<nn::TransformerEncoderLayer>(128, 4, 512, 256)); // Transformer 编码器层
-NN_UNWRAP(model.add<nn::CausalSelfAttention>(128, 4, 1024));  // 因果自注意力
-NN_UNWRAP(model.add<nn::GPTBlock>(128, 4, 512, 1024));        // GPT 块
+EX_UNWRAP(model.add<nn::GeLU>());                  // QuickGeLU 激活
+EX_UNWRAP(model.add<nn::LayerNorm>(256));          // 层归一化
+EX_UNWRAP(model.add<nn::Softmax>());               // Softmax
+EX_UNWRAP(model.add<nn::PositionalEncoding>(128, 1024)); // 位置编码
+EX_UNWRAP(model.add<nn::FeedForward>(128, 512));   // FFN
+EX_UNWRAP(model.add<nn::TransformerEncoderLayer>(128, 4, 512, 256)); // Transformer 编码器层
+EX_UNWRAP(model.add<nn::CausalSelfAttention>(128, 4, 1024));  // 因果自注意力
+EX_UNWRAP(model.add<nn::GPTBlock>(128, 4, 512, 1024));        // GPT 块
 ```
 
 ---
@@ -149,12 +149,10 @@ nn::Tensor t_b = engine.create_tensor(10, 1, nn::Precision::F32,
 
 // 从 Matrix 上传（Matrix = 宿主 I/O 载体）
 nn::Matrix m(784, 32);
-auto t_result = engine.from_matrix(m);
-nn::Tensor t2 = std::move(*t_result);
+nn::Tensor t2 = EX_UNWRAP(engine.from_matrix(m));
 
 // 转换为 Matrix（GPU 张量会先等待在飞命令完成，再下载回 CPU）
-auto m_result = engine.to_matrix(t3);
-nn::Matrix m2 = std::move(*m_result);
+nn::Matrix m2 = EX_UNWRAP(engine.to_matrix(t3));
 ```
 
 **张量布局（重要！）：**
@@ -177,26 +175,26 @@ Matrix/Tensor 行主序:  (rows, cols)
 #include <neuralnet.cpp/nn.hpp>
 
 int main() {
-    auto engine_owner = nn::CpuEngine::create();
-    nn::CpuEngine& engine = *engine_owner;
+    auto engine_owner = nn::create_cpu_engine();
+    nn::ComputeEngine& engine = *engine_owner;
 
     // 1. 构建模型（add 返回 Result<void>，[[nodiscard]] 不能直接丢弃；
-    //    NN_UNWRAP = 失败时打印 message + file:line 后终止）
+    //    EX_UNWRAP = 失败时打印 message + file:line 后终止）
     nn::Model model(engine);
-    NN_UNWRAP(model.add<nn::Linear>(784, 256));
-    NN_UNWRAP(model.add<nn::ReLU>());
-    NN_UNWRAP(model.add<nn::Linear>(256, 10));
+    EX_UNWRAP(model.add<nn::Linear>(784, 256));
+    EX_UNWRAP(model.add<nn::ReLU>());
+    EX_UNWRAP(model.add<nn::Linear>(256, 10));
 
     // 2. 准备输入 (784 像素, 32 样本)
     nn::Tensor input = engine.create_tensor(784, 32);
     // ... 填充数据 ...
 
-    // 3. 前向传播：NN_UNWRAP 直接解出值，免写 if (!r) { …; return 1; }
-    nn::Tensor output = NN_UNWRAP(model.forward(input));
+    // 3. 前向传播：EX_UNWRAP 直接解出值，免写 if (!r) { …; return 1; }
+    nn::Tensor output = EX_UNWRAP(model.forward(input));
     // output: (10, 32) — 每列一个样本的 10 类 logits
 
     // 4. 下载到 CPU 做 argmax
-    nn::Matrix m = NN_UNWRAP(engine.to_matrix(output));
+    nn::Matrix m = EX_UNWRAP(engine.to_matrix(output));
     for (std::size_t b = 0; b < 32; ++b) {
         std::size_t best = 0;
         for (std::size_t c = 1; c < 10; ++c) {
@@ -209,11 +207,11 @@ int main() {
 ```
 
 > **三种错误处理语义怎么选**（完整定义见 `exstl/errors.hpp` 宏注释 / AGENTS.md 铁律 #1）：
-> - 函数**返回 `Result<T>`** 要往上传 → `NN_TRY(decl, expr)`（展开与手写逐字等价）；
->   要把调用点语境也带上去 → `NN_TRY_MSG(decl, "语境", expr)`；
-> - **任意上下文**（`main` / `void` / 测试）解包并继续，失败即终止 → `NN_UNWRAP(expr[, "语境"])`
->   （别名 `NN_UNWRAP_1`；也接受 `bool` 条件，等于"始终启用的断言"）；
-> - **CLI/参数错误**要保住退出码 → `NN_EXIT(expr, code[, "语境"])`。
+> - 函数**返回 `Result<T>`** 要往上传 → `EX_TRY(decl, expr)`（展开与手写逐字等价）；
+>   要把调用点语境也带上去 → `EX_TRY_MSG(decl, "语境", expr)`；
+> - **任意上下文**（`main` / `void` / 测试）解包并继续，失败即终止 → `EX_UNWRAP(expr[, "语境"])`
+>   （别名 `EX_UNWRAP_1`；也接受 `bool` 条件，等于"始终启用的断言"）；
+> - **CLI/参数错误**要保住退出码 → `EX_EXIT(expr, code[, "语境"])`。
 
 ---
 
@@ -244,12 +242,12 @@ public:
         weight_ = engine.create_tensor(out_dim_, in_dim_, nn::Precision::F32,
                                        nn::InitSpec::uniform(-limit, limit, nn::kInitSeed));
         if (!weight_.valid())
-            NN_FAIL("MyLayer: 权重初始化失败");
+            EX_FAIL("MyLayer: 权重初始化失败");
 
         grad_weight_ = engine.create_tensor(out_dim_, in_dim_, nn::Precision::F32,
                                             nn::InitSpec::zero());
         if (!grad_weight_.valid())
-            NN_FAIL("MyLayer: 梯度缓冲初始化失败");
+            EX_FAIL("MyLayer: 梯度缓冲初始化失败");
         return {};
     }
 
@@ -277,28 +275,28 @@ public:
         nn::ComputeEngine& engine = engine_ref();
 
         // grad_input = weight^T × grad_output
-        NN_TRY(grad_input, engine.matmul(weight_, grad_output, /*transA=*/true));
+        EX_TRY(grad_input, engine.matmul(weight_, grad_output, /*transA=*/true));
 
-        // grad_weight += grad_output × input^T（NN_TRY = 声明 + 检查 + 传播）
-        NN_TRY(gw, engine.matmul(grad_output, input_cache_, /*transA=*/false, /*transB=*/true));
-        NN_TRY(r, engine.add_inplace(grad_weight_, *gw));
+        // grad_weight += grad_output × input^T（EX_TRY = 声明 + 检查 + 传播）
+        EX_TRY(gw, engine.matmul(grad_output, input_cache_, /*transA=*/false, /*transB=*/true));
+        EX_TRY(r, engine.add_inplace(grad_weight_, *gw));
 
         return grad_input;
     }
 };
 ```
 
-> 错误写法对照：`NN_TRY(decl, expr)` 只用于**声明**表达式结果（内部求值一次）；
-> `NN_TRY_CHECK(x)` 只用于**已声明**的变量——它在失败分支会再取一次 `x.error()`，
-> 对带副作用的表达式写成 `NN_TRY_CHECK(engine.foo())` 会重复执行 `foo()`。
+> 错误写法对照：`EX_TRY(decl, expr)` 只用于**声明**表达式结果（内部求值一次）；
+> `EX_TRY_CHECK(x)` 只用于**已声明**的变量——它在失败分支会再取一次 `x.error()`，
+> 对带副作用的表达式写成 `EX_TRY_CHECK(engine.foo())` 会重复执行 `foo()`。
 
 **添加到 Model：**
 
 ```cpp
 nn::Model model(engine);
-model.add<MyLayer>(784, 256);
-model.add<nn::ReLU>();
-model.add<MyLayer>(256, 10);
+EX_UNWRAP(model.add<MyLayer>(784, 256));
+EX_UNWRAP(model.add<nn::ReLU>());
+EX_UNWRAP(model.add<MyLayer>(256, 10));
 ```
 
 ---
@@ -320,21 +318,20 @@ nn::Tensor input = engine.create_tensor(784, 32);
 ```cpp
 // ❌ 错误：Model 未绑定 Engine
 nn::Model model;                    // 默认构造
-model.add<nn::Linear>(784, 10);     // NN_ASSERT(engine_, "Model: engine not bound") 断言失败
+EX_UNWRAP(model.add<nn::Linear>(784, 10));  // 未绑定引擎 → EX_ASSERT_ALWAYS 终止（打印 file:line）
 
 // ✅ 正确
-auto engine_owner = nn::CpuEngine::create();
-nn::CpuEngine& engine = *engine_owner;
+auto engine_owner = nn::create_cpu_engine();
+nn::ComputeEngine& engine = *engine_owner;
 nn::Model model(engine);
-model.add<nn::Linear>(784, 10);
+EX_UNWRAP(model.add<nn::Linear>(784, 10));
 ```
 
 ### 3. 跨设备操作绕过 Engine
 
 ```cpp
 // ❌ 错误：直接摸 GPU 张量的 CPU 存储（M1 起存储访问器已私有 → 这行编译不过）
-auto gpu_backend = nn::GpuBackend::shared();             // 需 NN_HAS_VULKAN
-auto gpu_engine = nn::GpuEngine::create(gpu_backend);
+auto gpu_engine = nn::create_gpu_engine("850M");         // 设备名子串；空串 = 自动选卡（需 Vulkan）
 nn::Tensor t = gpu_engine->create_tensor(10, 10);
 auto& m = t.cpu_matrix();                   // 编译错误：cpu_matrix 是私有成员
 
@@ -346,19 +343,19 @@ auto m_result = gpu_engine->to_matrix(t);
 
 ```cpp
 // ❌ 错误：忘记清零梯度
-auto out = model.forward(input);
-auto loss = loss_fn.forward(engine, *out, target);
-auto grad = loss_fn.backward();
-model.backward(*grad);
-optimizer->step();  // 梯度累积！
+nn::Tensor out = EX_UNWRAP(model.forward(input));
+nn::Scalar loss = EX_UNWRAP(loss_fn.forward(engine, out, target));
+nn::Tensor grad = EX_UNWRAP(loss_fn.backward());
+EX_UNWRAP(model.backward(grad));
+EX_UNWRAP(optimizer->step());  // 梯度累积！
 
 // ✅ 正确：每步清零
-optimizer->zero_grad();   // 或 model.zero_grad()（两者都不带 engine 参数）
-auto out = model.forward(input);
-auto loss = loss_fn.forward(engine, *out, target);
-auto grad = loss_fn.backward();
-model.backward(*grad);
-optimizer->step();
+EX_UNWRAP(optimizer->zero_grad());   // 或 model.zero_grad()（两者都不带 engine 参数）
+nn::Tensor out = EX_UNWRAP(model.forward(input));
+nn::Scalar loss = EX_UNWRAP(loss_fn.forward(engine, out, target));
+nn::Tensor grad = EX_UNWRAP(loss_fn.backward());
+EX_UNWRAP(model.backward(grad));
+EX_UNWRAP(optimizer->step());
 ```
 
 ---

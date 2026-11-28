@@ -1,6 +1,6 @@
 # BitNet b1.58 2B4T 的结构对齐：SubLN / GQA / Tied Embedding
 
-> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history.md`](../history/history.md)。
+> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
 
 > **状态**：现行（**S1/S2/S3/S4 + P2 全部实施完成**）。
 > 已落地：SubLN、GQA、tied embedding（S1–S3）、**FFN 激活 ReLU²**（S4，官方 `hidden_act`）、
@@ -30,7 +30,7 @@
 | 4 | SubLN 是不是新的 `NormType` | **不是**。`NormType` = "哪种归一化"（LayerNorm/RMSNorm/BatchNorm），SubLN 用的就是 RMSNorm；它属于"**挂载位置**"这一轴 |
 | 5 | SubLN 的归一化类型 | **跟随模型的 `norm_type`**（2B4T = RMSNorm）；经 `make_norm_layer(width, norm_type)` 构造，零新代码 |
 | 6 | GQA 的头映射约定 | **`kv_head = h / (n_head / n_head_kv)`**（块映射）。llama.cpp 的 FA 内核 `ik2 = iq2 / rk2` 与 HF `repeat_kv` 的 `reshape(n_kv*n_rep)` 一致 |
-| 7 | GQA 的实现形态 | **显式展开 K/V 头**（`gather_rows` 前向 / `scatter_add_rows` 反向），fold 注意力与 AOT 注册表**零改动**；in-kernel 版留 P2 |
+| 7 | GQA 的实现形态 | **显式展开 K/V 头**（`gather_rows` 前向 / `scatter_add_rows` 反向），fold 注意力与 `.nnk` 缓存结构**零改动**；in-kernel 版留 P2 |
 | 8 | Tied embedding 的实现形态 | `GPTModel` 内一个开关（`tie_embeddings`）：head 复用 `token_emb_`，梯度累加进 `grad_token_emb_`（与 `scatter_add_rows` 的嵌入梯度**共存累加**） |
 | 9 | CLI 预设 | **不加**。不引入 `--model bitnet`；三个开关先只到库 API + `ModelSpec`（GUI 预设留待以后） |
 | 10 | ReLU² 激活 | **已落地（S4）**：`ActivationType::ReLU2 = 2` + 新层 `ReLU2GLU`（门控平方 ReLU：`out = relu²(gate)·up`，与 SwiGLU 同接线、单表达式全融合）；CLI `--activation relu2`。llama.cpp 对 gated squared relu 明确 `GGML_ABORT`（`llama-graph.cpp:2293`）→ 无 llama.cpp 可对拍，验收改为**与宿主解析式对拍** |
@@ -161,7 +161,7 @@ S2 的展开方案有实打实的代价：`n_rep` 倍物化（两个全尺寸缓
 - **为什么是"视图参数"而不是"算子结构字段"**：`views[].param` 被
   `expr_view_has_runtime_param` 判定为**运行期形状数据** → 不进 `expr_spec_key`、
   经既有 push constant `vp` 槽填充。若做成 `MatmulSpec` 的字段并进 key，
-  **每个 n_rep 各要一份 shader**，注册表对未登记的 n_rep 必然 miss（走 JIT 兜底）。
+  **每个 n_rep 各要一份 shader**（结构随 n_rep 变 ⇒ 每换一个都触发一次 JIT 现编，冷启动成本线性增长）。
 - **单一真源** `nn::gqa_ratio_of(spec, view_idx)`：GPU 生成器与 CPU 参考都从这里取，
   避免两侧口径漂移。
 - 覆盖三处：fold 的 mm 段 A/B 两侧、fold 的 vecacc（`V_t`）、独立 bmm 的 A/B 两侧
@@ -252,8 +252,8 @@ GPT 家族分支**逐字段比对**（漏比 = 允许把不匹配的权重加载
 |---|---|---|
 | **S1 ✅** SubLN | `AttentionBase`/`FeedForward` 加可选 sub-norm（§3.1）；`GPTBlock`/`GPTModel`/`GptConfig` 透传；`ModelSpec.subln` | ① 参数增量 = `layers×(d_model+d_ff)`（RMSNorm；实测 288 = 3×(32+64)）；LayerNorm 翻倍 576 ✅；② 子层 norm 参数梯度非零 ✅；③ 同权重消融 on≠off（最大差 0.388）✅；④ 规格往返逐位一致 ✅；⑤ 端到端 loss 592→3e-6 ✅；⑥ ctest 30/30 ✅ |
 | **S2 ✅** GQA | `AttentionBase` 加 `n_head_kv_` + 展开表（§3.2）；`CausalSelfAttention`/`GPTBlock`/`GPTModel`/`GptConfig` 透传；`ModelSpec.n_head_kv` | ① `n_head_kv == num_heads` 与 MHA 前向/输入梯度**逐位相同**（差 = 0）✅；② 与"把 K/V 权重按块映射复制成 MHA"对拍：前向差 **0**、输入梯度 1.19e-7、K/V 权重梯度 = 组内和 ✅（该用例**钉住块映射约定**）；③ 规格往返逐位一致 ✅；④ ctest 30/30 ✅ |
-| **S4 ✅** ReLU² | 官方 `hidden_act="relu2"`：`ActivationType::ReLU2 = 2` + 新层 `ReLU2GLU`（门控平方 ReLU）；CLI/GUI 同步；`scan_exprs` 模型 pass 补 `gpt_rope_relu2_rms` | ① `ReLU2GLU` 前向 vs 宿主 `relu²(gate)·up` 差 **0**、反向 vs 解析式 4.47e-8 ✅；② ReLU² 进 GPT（叠加 subln+GQA+tied）前向/反向跑通 ✅；③ 全量 ctest 30/30 ✅ |
-| **P2 ✅** GQA in-kernel | K/V 不展开（`HeadGroup` 视图 + 运行期 vp 比率）；fold/bmm/vecacc 三处行块号按比率取；`scan_exprs` 显式登记 attention fold 的 GQA 变体 | ① **测试与登记故意用不同配置**（heads=4/n_kv=2 vs heads=2/n_kv=1）仍命中同一 fold key → 证明"任意 n_rep 共用一份 shader" ✅；② CPU 与**真实 GPU** 双向对拍：与"按块映射复制成 MHA"前向差 **0**、输入梯度 1.19e-7 ✅；③ 全量 ctest 30/30 ✅ |
+| **S4 ✅** ReLU² | 官方 `hidden_act="relu2"`：`ActivationType::ReLU2 = 2` + 新层 `ReLU2GLU`（门控平方 ReLU）；CLI/GUI 同步 | ① `ReLU2GLU` 前向 vs 宿主 `relu²(gate)·up` 差 **0**、反向 vs 解析式 4.47e-8 ✅；② ReLU² 进 GPT（叠加 subln+GQA+tied）前向/反向跑通 ✅；③ 全量 ctest 30/30 ✅ |
+| **P2 ✅** GQA in-kernel | K/V 不展开（`HeadGroup` 视图 + 运行期 vp 比率）；fold/bmm/vecacc 三处行块号按比率取 | ① **测试与实测故意用不同配置**（heads=4/n_kv=2 vs heads=2/n_kv=1）仍命中同一 fold key → 证明"任意 n_rep 共用一份 shader" ✅；② CPU 与**真实 GPU** 双向对拍：与"按块映射复制成 MHA"前向差 **0**、输入梯度 1.19e-7 ✅；③ 全量 ctest 30/30 ✅ |
 | **S3 ✅** Tied embedding | `GPTModel` 开关（§3.3）；`ModelSpec.tie_embeddings` | ① 参数条数差 = `V·D + V`（实测 2112 = 64·32+64）✅；② 与"head 权重显式设为 `token_emb_`、bias=0"的等价构造对拍：前向差 **0** ✅；③ **梯度累加**：tied 的 `token_emb` 梯度 == 非 tied 的（嵌入梯度 + head 的 dW），差 **0** ✅；④ 规格往返逐位一致 ✅；⑤ ctest 30/30 ✅ |
 | **W1–W3 ✅** 权重侧（21 §4.8.3 的 P1.5） | `make_linear_layer` + `unique_ptr<Layer>`：`AttentionBase` 4 投影 / `FeedForward` fc1·fc2 / `GPTModel` LM head；`split_ternary_profile` 分流 + `effective_weight_quant` 唯一判据（§3.4） | ① 三值 GPT 参数张量形状与 f32 基线**逐一相同**、36/36 张量梯度非零 ✅；② **2B4T 形状端到端训练**（RoPE+ReLU²+RMSNorm+SubLN+GQA+tied+三值，CE+AdamW 200 步）：3.469→**0.018**（tied）/ 3.582→0.0064（BitLinear head）/ f32 基线 3.893→0.0045 ✅；③ CPU/GPU 末步 loss 差 **7.5e-4 < 1e-3** ✅；④ 既有 f16/f32 路径零回归 + ctest 30/30 ✅；⑤ RAPT/ViT 明确拒绝（不留半三值）✅ |
 
@@ -262,8 +262,8 @@ GPT 家族分支**逐字段比对**（漏比 = 允许把不匹配的权重加载
 1. 构建零告警（`-Werror`）；`ctest` 全绿（本机 28 项；`--gpu` 变体按既有脚本口径）。
 2. `bench/doc_inventory.ps1` 第 [4] 节 `L2-VIOLATIONS: 0`（SubLN 的 norm 经工厂、GQA 的索引经
    `upload_span`、tied head 经 `dsl::matmul`——都不引入 `Matrix`）。
-3. `scan_exprs` 结构数变化**必须可解释**：SubLN 引入新的 norm 组合、GQA 引入新的 reshape/gather
-   组合、tied head 引入新的 matmul trans 组合 → 逐条核对来源。
+3. **新表达式的 GPU 首跑必验**：SubLN 引入新的 norm 组合、GQA 引入新的 reshape/gather
+   组合、tied head 引入新的 matmul trans 组合 → 每条都在 GPU 上真实走一遍（运行期 JIT 现编 +`.nnk` 缓存）。
 4. **默认关闭**：三项全关时，`ModelSpec`/参数布局/数值路径与改动前逐位一致。
 
 ---
@@ -441,12 +441,10 @@ graph TB
 4. **tied head 不转置**：`token_emb_ (V,D)` **就是** head 的权重矩阵，`logits = W_emb·x`；
    只有 backward 的 `dX = W_embᵀ·g` 需要 `transA=true`。
 5. **attention fold 不在 `dsl::compute` 路径上**：层 forward 直调 `engine.eval_expr`，
-   dry-run/模型 pass 一条 fold 结构都产不出（结构由构造实参决定）——因此 fold 结构
-   一度**只能由 `scan_exprs` 的显式登记块产出**。P2 的 GQA fold 变体（K/V_t 走
-   `HeadGroup` 视图）最初只加在模型 pass 的用例里 → GPU 注册表 miss；补进显式块后
-   结构数 102 → **107**。**P4-4 ①（2026-10-15）起该显式块已删除**：注意力组合由
-   `compute_layer_attention.hpp` 的 `attn_fold_anchor` 经 `FoldAnchor` 在静态初始化期
-   自登记（掩码清单 X 宏 × {无偏置,位置偏置} × {MHA,GQA}）→ 新增组合无需改 `scan_exprs`。
+   fold 结构由构造实参（掩码/偏置/视图）决定，类型层面推不出来——因此每条组合都必须
+   在 GPU 上真实跑一遍才会被 JIT 现编（`AGENTS.md` §7：零登记、首跑现编）。P2 的 GQA fold
+   变体（K/V_t 走 `HeadGroup` 视图）在补上真实用例之前是"能编译但没跑过"的状态，
+   必须靠端到端用例覆盖，不能靠类型层推导代替。
 6. **头分组比必须做成"视图参数"而不是"算子字段"**：视图 `param` 是运行期形状数据
    （不进 key、经 push constant `vp` 槽），所以任意 `n_rep` 共用一份 shader。
    实测：测试用 heads=4/n_kv=2、登记用 heads=2/n_kv=1，两侧仍命中同一 fold key。
@@ -457,7 +455,6 @@ graph TB
    `GPTModel` 构造器里除了 `set_precision_profile(precision)`，还单独把 `precision`
    再注给 `ln_f_` 与**位置编码器**（历史写法，f16 时代无害）。三值模式下这两处会拿
    `T1_58` 去 `create_tensor`（RMSNorm 的 γ/β、Learned 编码表）→ 引擎拒绝"非存储精度"。
-   抓到它的不是运行时测试，而是 **`scan_exprs` 的模型 pass**（构建期）：`gpt_*_t1_58`
-   用例当场报 `LearnedPositionEncoder: 初始化失败` / `层 RMSNorm 不支持 param=t1_58`。
-   结论：**三值接线期间往 `scan_exprs` 的模型 pass 里加一条该组合的用例**，等于把"这条
-   组合能不能构造 + 跑一遍 fwd/bwd"变成构建期门禁（结构数不必变，这道门禁本身就值）。
+   抓到它的是三值 GPT 的端到端用例：`gpt_*_t1_58` 当场报 `LearnedPositionEncoder: 初始化失败` /
+   `层 RMSNorm 不支持 param=t1_58`。结论：**接线新的精度组合时必须同时落一条"构造 + 跑一遍
+   fwd/bwd"的端到端用例**，把"这条组合能不能装配"变成门禁（结构数不必变，这道门禁本身就值）。

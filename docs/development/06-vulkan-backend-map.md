@@ -1,9 +1,10 @@
 # Vulkan 后端结构地图（P2-7）
 
-> 面向"第一次读后端代码"的人：先建立调用链与所有权模型，再动手改。
-> 本文只描述**当前代码**与**已确定的重构方向**；每一步的提交信息（`git log`）
-> 是该刀的范围与验收记录。
-> **读者**：调用者（库使用者 / 扩展者）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **读者**：调用者（库使用者 / 扩展者）——先建立调用链与所有权模型，再动手改后端。
+> 本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：一次 GPU 原语 = `GpuEngine::*_impl`（形状/精度决策）→ `GpuBackend`（录制/提交）；
+> 所有权核心是共享 `VulkanDevice` + 双 MemoryPool + 帧环，加原语/加 pipeline 变体各有固定落点（§6/§7）。
+> 本文只描述**当前代码**与**已确定的重构方向**。
 > **状态**：现行。
 
 ## 1. 为什么需要这张图
@@ -48,7 +49,7 @@ Layer / DSL
   │
   └─ dsl::compute()                          (expr_dsl.hpp)
        └─ GpuEngine::eval_expr*_impl()
-            └─ GpuBackend::run_fused_gpu()  (AOT 融合 kernel)
+            └─ GpuBackend::run_fused_gpu()  (运行期 JIT 融合 kernel，按 expr_spec_key 命中 .nnk)
                  └─ fused_kernels_[key]     （一个 FusedKernel 记录）
 ```
 
@@ -94,14 +95,11 @@ L2  compute_engine ──► compute_gpu_engine ──► vk backend
 L3+ model / domain / cli / app
 ```
 
-**当前偏差**：`algebra_matrix.hpp` 为了 `GpuTensorT` 的声明直接
-`#include "backend/compute_vk_backend.hpp"`，于是所有包含 `Tensor` 的 TU 都
-被迫解析整个 Vulkan 后端（含 SPIR-V 嵌入头与融合注册表）。
-
-目标：把 `GpuBuffer` / `GpuTensorT<P>` 下沉到 `backend/compute_gpu_storage.hpp`
-（只依赖 `compute_memory_pool.hpp`），`algebra_matrix.hpp` 只包含该存储头；
-需要完整 `GpuBackend` 的 `from_matrix` / `to_matrix` 实现移到后端层的
-`compute_gpu_tensor_impl.hpp`，由 `compute_vk_backend.hpp` 末尾包含。
+**现状**：`algebra_matrix.hpp`（L1）只包含存储头 `backend/compute_gpu_storage.hpp`
+——该头是 **MIT 抽象层、零 Vulkan 依赖**（`GpuBuffer`/`GpuTensorT<P>` PIMPL 前向声明，
+Vulkan 类型不进消费方编译单元），不解析设备/pipeline/录制；完整 `GpuBackend`
+只在引擎实现层（`engine/engine/include/…`）被解析，`from_matrix` / `to_matrix`
+的实现位于 `compute_cpu_engine.hpp` / `compute_gpu_engine.hpp`（引擎实现侧）。
 
 ## 5. 后端内部的五块职责
 
@@ -135,7 +133,7 @@ L3+ model / domain / cli / app
 
 ## 6. 怎么加一个原语算子
 
-1. `engine/engine/shaders/<name>.comp` 写 kernel；在 `compute_vk_backend.hpp` 文件头加
+1. `engine/shaders/<name>.comp` 写 kernel；在 `compute_vk_backend.hpp` 文件头加
    `__has_include` 探测块，并把 token 加进 `NN_SPV_GETTER_LIST`（RV-08 单一
    注册表）。
 2. `compute_engine.hpp` 加 op-level 接口（NVI 入口 + 默认 "unsupported"）。
@@ -160,20 +158,23 @@ binding 数 / push 字节数 / 能力要求），算子侧用 `PipelineId` 选�
   `layer_bench --op matmul,matmul_q,matmul_q_bw,scan_prefix,scan_suffix --f16 --hash`、
   `rapt_test --gpu` / `--f16 --gpu`、`scan_bitwise_test`；
 - 表达式执行不变：`expr_gpu_test`（图融合端到端 + 运行期 JIT 求值）、`ce_fusion_test`（CPU+GPU 对拍）；
-- 默认构建**不引入 LTO**；头文件布局不因"想少编译几个 TU"而妥协。
+- 结构改动在 **LTO 关闭**（`-DNN_ENABLE_LTO=OFF`）时同样通过上述门槛——默认构建启用
+  Clang thin LTO（`NN_ENABLE_LTO` 默认 ON，需 clang + lld，可 `-DNN_ENABLE_LTO=OFF` 关闭），
+  但性能不得寄托在它上；头文件布局不因"想少编译几个 TU"而妥协。
 
-### 8.1 为什么不用 LTO 换结构
+### 8.1 为什么不拿 LTO 换结构
 
-本次重构的收益必须**在默认构建（无 LTO）下成立**。LTO 是单线程串行的
-链接期优化，成本远高于并行编译；把它当作"跨文件内联的补偿"会让库外消费者
-被迫接受一次不可并行的长尾。
+默认构建已启用 Clang thin LTO（`NN_ENABLE_LTO` 默认 ON；`-DNN_ENABLE_LTO=OFF` 可关，
+GCC/非 LLD 组合本就不生效），但结构拆分的收益**必须在关闭 LTO 时也成立**：LTO 是
+链接期优化、增加链接成本，把它当作"跨文件内联的补偿"会让关闭 LTO 的消费方
+（A/B 排障、GCC 构建）被迫承担结构代价。
 
 因此：
 
 - 头文件内的小访问器、转发函数保持 `inline` 定义（不产生跨 TU 调用）；
 - 算子边界（per-dispatch）允许一次普通调用——GPU 提交本身就是微秒级，
   多一层函数调用不改变可观测性能；
-- 任何"必须 LTO 才能回到原性能"的拆分方案直接否决。
+- 任何"必须开 LTO 才能回到原性能"的拆分方案直接否决。
 
 ### 8.2 当前会话的落地顺序
 

@@ -225,6 +225,10 @@
 - 语料/词表：`datasets/tinystories_bench40.txt`、`datasets/bench_bpe_8192.json`（C++ 8208）、`bench/raw/torch_bpe_8192.json`（torch 8192）
 
 **复现命令**（仓库根目录）：
+> **注**：nn 训练的两条命令按**采集时点** CLI 记录（txt 语料 + `--vocab`）；现行 `text_train`
+> 只接受 `.nndataset` 位置参数、`--vocab` 已移除——**nn 训练命令按现状不可直接执行**
+> （torch 侧命令与 `bench/*.ps1` 仍有效）。现行 nn 复现口径见
+> [`2026-10-06-vulkan-vs-torch.md`](2026-10-06-vulkan-vs-torch.md) §7。
 ```powershell
 # nn 训练 —— f32（主对比，健康收敛）
 .\build\text_train.exe datasets\tinystories_bench40.txt --vocab datasets\bench_bpe_8192.json `

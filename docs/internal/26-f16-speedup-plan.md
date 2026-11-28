@@ -409,7 +409,7 @@ f32 2037 ms（+0.9%，特化前 +10.6%）**、设备 kernel 1962 vs 1949 ms、**
 | `docs/development/05-mixed-precision.md` §12.5/§12.11 | 边界 cast 代价、op-level f16 GEMM 现状 |
 | [`18-roadmap.md`](18-roadmap.md) | P2-8（F16C）/ P2-9（step 内固定 I/O）/ **P2-10（原生 f16 算术用足）** |
 | `include/neuralnet.cpp/expr_spec.hpp` | `expr_prec_sig_native16`：native16 结构谓词（排除 fold/matmul/reduce/rparams） |
-| `build/<cfg>/generated/fused_registry.hpp` | 注册表头注释：`#x`（运行期精度分派）/ `#s`（全 f16 特化）/ `#xxxx`（扫描签名特化）/ `#a`（native16）等各变体 |
+| `include/neuralnet.cpp/expr_spec.hpp`（`expr_spec_key`） | 结构 key 只描述结构，精度不进 key（现行 = 运行期 JIT 按纯结构 key 现编，`AGENTS.md` §7） |
 
 ---
 

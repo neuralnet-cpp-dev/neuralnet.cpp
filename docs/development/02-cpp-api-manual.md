@@ -2,9 +2,8 @@
 
 > **读者**：调用者（库使用者）——要把 neuralnet.cpp 当成一个 C++ 库来用、写自己的程序。
 > 本分册定位见 [`README.md`](README.md)；只想跑现成 CLI / GUI 见 [`../usage/02-quickstart-train-infer.md`](../usage/02-quickstart-train-infer.md)。
->
-> **目标**：让你**不读源码**就能把库的全部能力接进自己的程序。本文所有签名都取自
-> `include/neuralnet.cpp/` 的实际声明（稳定入口），每节给出可粘贴的代码片段。
+> **一句话结论**：让你**不读源码**就能把库的全部能力接进自己的程序——错误处理走 `EX_*` 宏族、
+> 引擎经工厂拿、层/损失/优化器/训练逐节可粘贴；签名全部取自 `include/neuralnet.cpp/` 实际声明。
 > 引擎原语、张量 I/O、表达式 DSL 的**逐条细节**在
 > [`../usage/03-compute-engine-usage.md`](../usage/03-compute-engine-usage.md)（下称「引擎手册」），
 > 本文只做速查与交叉引用，不重复。
@@ -53,7 +52,7 @@
 也可按用途 include **薄转发头**（名字即用途，**不省编译时间**，只为可读）：
 
 ```cpp
-#include <neuralnet.cpp/engine.hpp>     // ComputeEngine / CpuEngine / GpuEngine
+#include <neuralnet.cpp/engine.hpp>     // ComputeEngine + create_cpu_engine/create_gpu_engine 工厂
 #include <neuralnet.cpp/layer.hpp>      // Layer 基类 + 全部内置层 + 位置编码
 #include <neuralnet.cpp/loss.hpp>       // Loss / MSELoss / CrossEntropyLoss
 #include <neuralnet.cpp/optimizer.hpp>  // Optimizer + create_optimizer
@@ -88,43 +87,42 @@ nn::Result<T>  = std::expected<T, nn::Error>;   // Error 含 .message
 
 | 宏 | 语义 | 用在哪 |
 |---|---|---|
-| `NN_TRY(decl, expr)` | 声明 + 检查 + 失败即**传播** `return std::unexpected(...)` | 函数返回 `Result<T>` |
-| `NN_TRY_MSG(decl, "语境", expr)` | 同上，失败时带上调用点语境 | 同上 |
-| `NN_TRY_CHECK(x)` | 检查**已声明**的变量（失败传播） | `Result` 已在手 |
-| `NN_UNWRAP(expr[, "语境"])` | **解包**：失败打印 `message + file:line` 后 `abort`；成功**返回解包后的值** | `main` / `void` / 测试 |
-| `NN_UNWRAP_1(x)` | `NN_UNWRAP` 的别名 | 同上 |
-| `NN_EXIT(expr, code[, "语境"])` | 解包，失败打印后 **`exit(code)`** | CLI，保住退出码 |
-| `NN_FAIL("msg")` | **源头**：返回 `std::unexpected(Error{"msg"})` | 函数返回 `Result` |
-| `NN_ASSERT_ALWAYS(cond, msg)` | 前置条件断言，**与构建类型无关**（NDEBUG 下同样终止） | 断言后还要用该对象 |
-| `NN_FATAL(msg)` | 无条件 fail-fast（打印后终止） | 不可恢复 |
+| `EX_TRY(decl, expr)` | 声明 + 检查 + 失败即**传播** `return std::unexpected(...)` | 函数返回 `Result<T>` |
+| `EX_TRY_MSG(decl, "语境", expr)` | 同上，失败时带上调用点语境 | 同上 |
+| `EX_TRY_CHECK(x)` | 检查**已声明**的变量（失败传播） | `Result` 已在手 |
+| `EX_UNWRAP(expr[, "语境"])` | **解包**：失败打印 `message + file:line` 后 `abort`；成功**返回解包后的值** | `main` / `void` / 测试 |
+| `EX_UNWRAP_1(x)` | `EX_UNWRAP` 的别名 | 同上 |
+| `EX_EXIT(expr, code[, "语境"])` | 解包，失败打印后 **`exit(code)`** | CLI，保住退出码 |
+| `EX_FAIL("msg")` | **源头**：返回 `std::unexpected(Error{"msg"})` | 函数返回 `Result` |
+| `EX_ASSERT_ALWAYS(cond, msg)` | 前置条件断言，**与构建类型无关**（NDEBUG 下同样终止） | 断言后还要用该对象 |
+| `EX_FATAL(msg)` | 无条件 fail-fast（打印后终止） | 不可恢复 |
 
-> ⚠ **`NN_UNWRAP` 名字叫 CHECK，其实是"解包"**，不是断言：
-> `auto x = NN_UNWRAP(engine.from_matrix(m));` 里 **`x` 已经是 `Tensor`**，再写 `*x` 会编译错误。
+> ⚠ **`EX_UNWRAP` 是"解包"，不是断言**（别名 `EX_CHECK` 也展开为同一语义）：
+> `auto x = EX_UNWRAP(engine.from_matrix(m));` 里 **`x` 已经是 `Tensor`**，再写 `*x` 会编译错误。
 > 返回 `Result<T>` 且 `T` 带 `[[nodiscard]]` 的入口（如 `Model::backward`）丢弃返回值要写
-> `(void)NN_UNWRAP(...)`。`NN_TRY_CHECK(x)` 对带副作用的表达式会**重复求值**，只能对已声明变量用。
+> `(void)EX_UNWRAP(...)`。`EX_TRY_CHECK(x)` 对带副作用的表达式会**重复求值**，只能对已声明变量用。
 
 ```cpp
 // 三种典型写法
 [[nodiscard]] nn::Result<nn::Tensor> step(nn::Model& model, const nn::Tensor& x)
 {
-    NN_TRY(out, model.forward(x));          // 传播
+    EX_TRY(out, model.forward(x));          // 传播
     return out;
 }
 
 int main()
 {
-    auto engine_owner = nn::CpuEngine::create();
-    nn::CpuEngine& engine = *engine_owner;
-    nn::Tensor t = engine.create_tensor(4, 4);          // 纯分配：查 .valid()
-    NN_UNWRAP(t.valid(), "oom");                         // bool 条件也可直接喂给 NN_UNWRAP
-    nn::Matrix m = NN_UNWRAP(engine.to_matrix(t));       // 解包 + 失败终止
+    std::shared_ptr<nn::ComputeEngine> engine = nn::create_cpu_engine();   // 工厂（实现链 libnn-cpu.so）
+    nn::Tensor t = engine->create_tensor(4, 4);          // 纯分配：查 .valid()
+    EX_UNWRAP(t.valid(), "oom");                         // bool 条件也可直接喂给 EX_UNWRAP
+    nn::Matrix m = EX_UNWRAP(engine->to_matrix(t));      // 解包 + 失败终止
     (void)m;
     return 0;
 }
 ```
 
-> 注意 `NN_FAIL(...)` 展开是 `return std::unexpected(...)`——只能出现在**返回 `Result`
-> 的函数**里。在 `main` / `void` / 测试里做检查用 `NN_UNWRAP(cond[, "msg"])` 或 `NN_FATAL("msg")`，
+> 注意 `EX_FAIL(...)` 展开是 `return std::unexpected(...)`——只能出现在**返回 `Result`
+> 的函数**里。在 `main` / `void` / 测试里做检查用 `EX_UNWRAP(cond[, "msg"])` 或 `EX_FATAL("msg")`，
 > 否则 `-Wreturn-mismatch` 直接编译失败。
 
 ---
@@ -142,8 +140,8 @@ target_link_libraries(my_app PRIVATE neuralnet::nn)
 #include <neuralnet.cpp/nn.hpp>
 int main()
 {
-    auto engine_owner = nn::CpuEngine::create();
-    nn::CpuEngine& engine = *engine_owner;
+    auto engine_owner = nn::create_cpu_engine();   // 工厂（实现编在 libnn-cpu.so，经工厂拿）
+    nn::ComputeEngine& engine = *engine_owner;
     /* ... */
 }
 ```
@@ -168,21 +166,19 @@ Tensor 的非拥有引用，**优化器必须先于 Model 销毁**（否则 `ste
 
 ```cpp
 // ① CPU（默认，无额外依赖）
-auto engine_owner = nn::CpuEngine::create();
-nn::CpuEngine& engine = *engine_owner;
+auto engine_owner = nn::create_cpu_engine();   // 工厂（实现编在 libnn-cpu.so，经工厂拿）
+nn::ComputeEngine& engine = *engine_owner;
 
 // ② GPU（需 Vulkan，编译期宏 NN_HAS_VULKAN）
 #ifdef NN_HAS_VULKAN
-auto backend = nn::GpuBackend::shared();                   // 进程共享，RAII 析构
-auto r = backend->initialize("40HX");                      // 空串 = 自动选卡；也可传枚举索引 "2"
-if (r)
+auto gpu_engine_owner = nn::create_gpu_engine("40HX");   // 设备名子串；空串 = 自动选卡
+if (gpu_engine_owner)
 {
-    auto gpu_engine_owner = nn::GpuEngine::create(backend);
-    nn::GpuEngine& gpu_engine = *gpu_engine_owner;
+    nn::ComputeEngine& gpu_engine = *gpu_engine_owner;
 }
 else
 {
-    std::fprintf(stderr, "%s\n", r.error().message.c_str());
+    std::fprintf(stderr, "%s\n", nn::last_error());      // 无可用 Vulkan 设备
 }
 #endif
 ```
@@ -196,7 +192,7 @@ nn::cli::EngineConfig cfg;
 cfg.use_gpu    = true;      // 启用 Vulkan
 cfg.gpu_device = "NVIDIA";  // 索引 "2" 或名称子串 "40HX"/"NVIDIA"；空 = 自动
 std::unique_ptr<nn::ComputeEngine> engine =
-    NN_UNWRAP(nn::cli::create_engine(cfg, std::cerr));
+    EX_UNWRAP(nn::cli::create_engine(cfg, std::cerr));
 ```
 
 ```cpp
@@ -220,7 +216,7 @@ shape_str / bound / engine`——**存储访问器与静态工厂已私有**（�
 ```cpp
 // 纯分配（3 参）：CPU 零填充，GPU 未初始化；失败返回**无效张量**（查 .valid()）
 nn::Tensor t = engine.create_tensor(784, 32);
-NN_UNWRAP(t.valid(), "create_tensor failed");
+EX_UNWRAP(t.valid(), "create_tensor failed");
 
 // 指定精度
 nn::Tensor h = engine.create_tensor(784, 32, nn::Precision::F16);
@@ -231,7 +227,7 @@ nn::Tensor w = engine.create_tensor(32, 10, nn::Precision::F32,
 nn::Tensor b = engine.create_tensor(10, 1, nn::Precision::F32, nn::InitSpec::zero());
 
 // 需要结构化错误（而非"无效张量"）时用 try_create_tensor：失败会说明原因
-nn::Tensor s = NN_UNWRAP(engine.try_create_tensor(10, 1, nn::Precision::F32,
+nn::Tensor s = EX_UNWRAP(engine.try_create_tensor(10, 1, nn::Precision::F32,
                                                  nn::InitSpec::normal(0.f, 0.02f, nn::kInitSeed)));
 ```
 
@@ -248,13 +244,13 @@ from_matrix / to_matrix / import / read / write / get_index / set_index
 ```cpp
 nn::Matrix m(784, 32);                                   // 宿主 I/O 载体（行主序）
 // ... 填 m ...
-nn::Tensor t   = NN_UNWRAP(engine.from_matrix(m));        // 上传
-nn::Matrix back = NN_UNWRAP(engine.to_matrix(t));         // 下载（GPU 会先等在飞命令）
+nn::Tensor t   = EX_UNWRAP(engine.from_matrix(m));        // 上传
+nn::Matrix back = EX_UNWRAP(engine.to_matrix(t));         // 下载（GPU 会先等在飞命令）
 
 // 大批量、免 Matrix 开销（性能敏感路径用它）：span 直读直写
 std::vector<nn::Scalar> host(t.size());
-NN_UNWRAP(engine.write(t, std::span(host)));              // 宿主 → 张量
-NN_UNWRAP(engine.read(t, std::span(host)));               // 张量 → 宿主
+EX_UNWRAP(engine.write(t, std::span(host)));              // 宿主 → 张量
+EX_UNWRAP(engine.read(t, std::span(host)));               // 张量 → 宿主
 ```
 
 `reshape` / `clone` / `cast` / `copy_from` 等语义见引擎手册 §4–§6。要点：
@@ -305,12 +301,12 @@ nn::profile_all_f16();           // Plan B 真 f16：四槽全 F16；F5 后可�
 // ① 模型级：在 add() 之前设默认 profile（权重按精度创建）
 nn::Model model(engine);
 model.set_default_precision_profile(nn::profile_f16());
-NN_UNWRAP(model.add<nn::Linear>(784, 256));
+EX_UNWRAP(model.add<nn::Linear>(784, 256));
 
 // ② 工厂直接传：build_* 的 precision 形参
 nn::GptConfig cfg;
 cfg.precision = nn::profile_t1_58();
-nn::Model gpt = NN_UNWRAP(nn::build_gpt_model(engine, cfg));
+nn::Model gpt = EX_UNWRAP(nn::build_gpt_model(engine, cfg));
 ```
 
 **唯一要记的口诀**：*f16 只改变"数据存哪儿"，不改变"算子怎么算"*——每个算子以 f32
@@ -332,16 +328,16 @@ DSL 是库内**所有**逐元素与归约运算的写法（层不写手工循环
 
 ```cpp
 // 输出一个**新张量**（默认 P = F32）。输出形状可省——由表达式推导：
-nn::Tensor y = NN_UNWRAP(nn::dsl::compute(engine, expr, nn::Precision::F32));
+nn::Tensor y = EX_UNWRAP(nn::dsl::compute(engine, expr, nn::Precision::F32));
 
 // 显式给形状：推导不出的网格（如裸广播向量）用这一形
-nn::Tensor y = NN_UNWRAP(nn::dsl::compute(engine, expr, rows, cols, nn::Precision::F32));
+nn::Tensor y = EX_UNWRAP(nn::dsl::compute(engine, expr, rows, cols, nn::Precision::F32));
 
 // 就地写进已有张量（只支持逐元素表达式，无归约）
-NN_UNWRAP(nn::dsl::compute_into(engine, expr, dst));
+EX_UNWRAP(nn::dsl::compute_into(engine, expr, dst));
 
 // 归约：输出归约向量（(rows,1) 或 (1,cols) 原生形状）；rows/cols 是**输入网格**，可省
-nn::Tensor r = NN_UNWRAP(nn::dsl::compute_reduce(engine, expr, P));
+nn::Tensor r = EX_UNWRAP(nn::dsl::compute_reduce(engine, expr, P));
 ```
 
 > **形状推导口径**（`expr_dsl.hpp` 的 `GridInfer`）：输出网格 =
@@ -372,7 +368,7 @@ t1 + t2, t1 - t2, t1 * t2, t1 / t2, -t    // 运算符重载
 
 ```cpp
 // 例：逐列减去列最大值（数值稳定 softmax 的一步）
-nn::Tensor z = NN_UNWRAP(nn::dsl::compute(engine,
+nn::Tensor z = EX_UNWRAP(nn::dsl::compute(engine,
     nn::dsl::leaf(x) - nn::dsl::col_broadcast(mx), x.rows(), x.cols(), P));
 ```
 
@@ -382,8 +378,8 @@ nn::Tensor z = NN_UNWRAP(nn::dsl::compute(engine,
 > 只能喂给 `select`；④ 传 `T1_58`/`BF16`/`F64` 作输出 P 会被拒绝。
 >
 > 一元函数（`exp`/`log`/`sqrt`/`tanh` 等 7 个 + 一元负号）、视图 / 广播 / 归约的**完整清单**
-> 与 5 个陷阱见引擎手册 §8。GPU 侧：库内层的融合 shader 构建期已生成；**自研表达式**
-> 需一行 CMake 注册（见 §2 / [`01-cmake-integration.md`](01-cmake-integration.md)），否则运行期硬报错。
+> 与 5 个陷阱见引擎手册 §8。GPU 侧：自研表达式与库内层**同一条运行期 JIT 路径**——首次
+> 执行按 `expr_spec_key` 现编并写 `.nnk` 缓存，**无需任何 CMake 注册**（见 §2 / 01-cmake-integration.md §6）。
 
 ---
 
@@ -395,20 +391,20 @@ nn::Tensor z = NN_UNWRAP(nn::dsl::compute(engine,
 nn::Model model(engine);                          // 必须绑定引擎（默认构造后使用时断言失败）
 
 // 添加层：add<T>(args...) 构造 + 自动 init(engine)，返回 Result<void>（不能链式调用）
-NN_UNWRAP(model.add<nn::Linear>(784, 256));
-NN_UNWRAP(model.add<nn::ReLU>());
-NN_UNWRAP(model.add<nn::Linear>(256, 10));
+EX_UNWRAP(model.add<nn::Linear>(784, 256));
+EX_UNWRAP(model.add<nn::ReLU>());
+EX_UNWRAP(model.add<nn::Linear>(256, 10));
 
 // 添加工厂构造的层（如按 NormType 建归一化层），可显式注入 profile
-NN_UNWRAP(model.add_layer(nn::make_norm_layer(256, nn::NormType::RMSNorm)));
-NN_UNWRAP(model.add_layer(nn::make_linear_layer(256, 10, nn::WeightQuant::T1_58), profile));
+EX_UNWRAP(model.add_layer(nn::make_norm_layer(256, nn::NormType::RMSNorm)));
+EX_UNWRAP(model.add_layer(nn::make_linear_layer(256, 10, nn::WeightQuant::T1_58), profile));
 
-nn::Tensor out = NN_UNWRAP(model.forward(input));       // (10, batch)
-nn::Tensor gin = NN_UNWRAP(model.backward(grad_out));   // 逐层反向
+nn::Tensor out = EX_UNWRAP(model.forward(input));       // (10, batch)
+nn::Tensor gin = EX_UNWRAP(model.backward(grad_out));   // 逐层反向
 
 std::vector<nn::TensorRef> ps = model.parameters();    // 供优化器
 std::vector<nn::TensorRef> gs = model.param_gradients();
-NN_UNWRAP(model.zero_grad());                           // 每步开头
+EX_UNWRAP(model.zero_grad());                           // 每步开头
 ```
 
 其它 `Model` 方法：
@@ -499,14 +495,14 @@ std::unique_ptr<nn::PositionEncoder> pe =
 
 ```cpp
 // MLP：784 → 512 → 256 → 128 → 64 → 10（默认层维度）
-nn::Model mlp = NN_UNWRAP(nn::build_mnist_mlp_model(engine));
+nn::Model mlp = EX_UNWRAP(nn::build_mnist_mlp_model(engine));
 
 // ViT：28×28 图像，patch=7（默认含末端 final norm）
-nn::Model vit = NN_UNWRAP(nn::build_mnist_transformer_model(engine));
+nn::Model vit = EX_UNWRAP(nn::build_mnist_transformer_model(engine));
 
 // 从 spec 还原（加载 .nnmodel 时用）
-nn::ModelSpec spec = NN_UNWRAP(nn::peek_any_model_spec("mnist_model.bin"));
-nn::Model m2 = NN_UNWRAP(nn::build_mnist_model_from_spec(engine, spec, nn::profile_f32()));
+nn::ModelSpec spec = EX_UNWRAP(nn::peek_any_model_spec("mnist_model.bin"));
+nn::Model m2 = EX_UNWRAP(nn::build_mnist_model_from_spec(engine, spec, nn::profile_f32()));
 ```
 
 签名（默认值节选）：
@@ -531,10 +527,10 @@ cfg.norm_type  = nn::NormType::RMSNorm;
 cfg.n_head_kv  = 0;                       // 0 = MHA；>0 = GQA 的 KV 头数
 cfg.tie_embeddings = false;               // true = head 复用 token embedding
 cfg.precision  = nn::profile_f16();
-nn::Model gpt = NN_UNWRAP(nn::build_gpt_model(engine, cfg));
+nn::Model gpt = EX_UNWRAP(nn::build_gpt_model(engine, cfg));
 
 // 位置参数版（等价的简写）
-nn::Model gpt2 = NN_UNWRAP(nn::build_gpt_model(engine, 10000, 128, 256, 4, 512, 4));
+nn::Model gpt2 = EX_UNWRAP(nn::build_gpt_model(engine, 10000, 128, 256, 4, 512, 4));
 ```
 
 ### 8.3 CNN 与 RAPT
@@ -542,12 +538,12 @@ nn::Model gpt2 = NN_UNWRAP(nn::build_gpt_model(engine, 10000, 128, 256, 4, 512, 
 ```cpp
 // CNN（LeNet 风格可自定义）
 nn::CnnConfig c;                          // in_channels / in_size / pool / convs / fc_dims ...
-nn::Model cnn = NN_UNWRAP(nn::build_cnn_model(engine, c));
+nn::Model cnn = EX_UNWRAP(nn::build_cnn_model(engine, c));
 nn::ModelSpec cspec = nn::make_cnn_spec(1, 28, 2, nn::MNIST_CNN_CONVS, nn::MNIST_CNN_FC);
 
 // RAPT（线性注意力 causal LM；默认 pos_enc = RoPE，RLA 约束）
 nn::RAPTConfig r;
-nn::Model rapt = NN_UNWRAP(nn::build_rapt_model(engine, r));
+nn::Model rapt = EX_UNWRAP(nn::build_rapt_model(engine, r));
 ```
 
 ### 8.4 spec 构造与还原（统一表）
@@ -584,8 +580,8 @@ public:
 
 ```cpp
 nn::MSELoss loss;
-nn::Scalar l    = NN_UNWRAP(loss.forward(engine, pred, target));   // pred/target 同形状
-nn::Tensor grad = NN_UNWRAP(loss.backward());                      // = (2/N)·(pred−target)
+nn::Scalar l    = EX_UNWRAP(loss.forward(engine, pred, target));   // pred/target 同形状
+nn::Tensor grad = EX_UNWRAP(loss.backward());                      // = (2/N)·(pred−target)
 ```
 
 ### 9.2 `nn::CrossEntropyLoss`（含 softmax）
@@ -593,8 +589,8 @@ nn::Tensor grad = NN_UNWRAP(loss.backward());                      // = (2/N)·(
 ```cpp
 // 稠密版：pred/target 都是 (classes, batch)
 nn::CrossEntropyLoss loss;
-nn::Scalar l    = NN_UNWRAP(loss.forward(engine, logits, one_hot_target));
-nn::Tensor grad = NN_UNWRAP(loss.backward());                      // (softmax − target)/batch
+nn::Scalar l    = EX_UNWRAP(loss.forward(engine, logits, one_hot_target));
+nn::Tensor grad = EX_UNWRAP(loss.backward());                      // (softmax − target)/batch
 ```
 
 大词表**禁止物化 one-hot**（铁律 #9）——用**稀疏标签**版：
@@ -604,11 +600,11 @@ std::vector<std::size_t> labels;   // 平坦标签，长度 = logits.cols()
 std::vector<nn::Scalar>  mask;     // 可选；空 = 全参与；>0.5 参与 loss
 
 // ① 同步版（测试 / 评估）：内部下载标量
-nn::Scalar l = NN_UNWRAP(loss.forward_sparse(engine, logits, labels, mask, vocab_size));
+nn::Scalar l = EX_UNWRAP(loss.forward_sparse(engine, logits, labels, mask, vocab_size));
 
 // ② 热路径版：设备端求和 + 异步标量回读（避免每 step 全流水线 drain）
 std::size_t num_valid = 0;
-nn::Tensor loss_sum = NN_UNWRAP(loss.forward_sparse_sum(engine, logits, labels, mask,
+nn::Tensor loss_sum = EX_UNWRAP(loss.forward_sparse_sum(engine, logits, labels, mask,
                                                        vocab_size, num_valid));
 // 训练热循环配合 engine.submit_scalar_readback(...) 异步取回
 ```
@@ -633,7 +629,7 @@ std::unique_ptr<nn::Optimizer> nn::create_optimizer(
 ```cpp
 auto opt = nn::create_optimizer("adamw", engine, model.parameters(),
                                 model.param_gradients(), 1e-3f, 0.01f, nn::profile_f16());
-NN_UNWRAP(opt != nullptr, "unknown optimizer");
+EX_UNWRAP(opt != nullptr, "unknown optimizer");
 ```
 
 可用名字（`nn::optimizer_names(", ")` 可打印）：`sgd` / `sgd_momentum` / `adam` /
@@ -646,10 +642,10 @@ NN_UNWRAP(opt != nullptr, "unknown optimizer");
 
 ```cpp
 opt->set_lr(lr);                      // 动态改学习率（调度器用）
-NN_UNWRAP(opt->zero_grad());           // 每步开头清零（或 model.zero_grad()；均 [[nodiscard]]）
+EX_UNWRAP(opt->zero_grad());           // 每步开头清零（或 model.zero_grad()；均 [[nodiscard]]）
 // ... forward / loss / backward ...
-NN_UNWRAP(opt->clip_grad_norm(1.0f));  // 全局 L2 范数裁剪（在 step 之前；<=0 或空则 no-op）
-NN_UNWRAP(opt->step());
+EX_UNWRAP(opt->clip_grad_norm(1.0f));  // 全局 L2 范数裁剪（在 step 之前；<=0 或空则 no-op）
+EX_UNWRAP(opt->step());
 ```
 
 其它：`opt->precision_profile()`、`opt->set_precision_profile(p)`。
@@ -669,11 +665,11 @@ Session 只接收 micro-batch，内部累积并按 global batch 有效单位归�
 #include <neuralnet.cpp/nn.hpp>
 #include <neuralnet.cpp/text_trainer.hpp>   // 训练工厂（L5；不在 nn.hpp 聚合头内）
 
-auto engine_owner = nn::CpuEngine::create();
-nn::CpuEngine& engine = *engine_owner;
+auto engine_owner = nn::create_cpu_engine();   // 工厂（实现编在 libnn-cpu.so，经工厂拿）
+nn::ComputeEngine& engine = *engine_owner;
 
 // 1. 模型（也可 build_gpt_model_from_spec）
-nn::Model model = NN_UNWRAP(nn::build_gpt_model(engine, /*vocab=*/10000,
+nn::Model model = EX_UNWRAP(nn::build_gpt_model(engine, /*vocab=*/10000,
                                                 /*d_model=*/128, /*seq_len=*/256,
                                                 /*heads=*/4, /*d_ff=*/512,
                                                 /*layers=*/4));
@@ -684,7 +680,7 @@ scfg.optimizer      = "adamw";
 scfg.lr             = 3e-4f;
 scfg.clip_grad_norm = 1.0f;               // 梯度裁剪（0 = 不裁剪）
 scfg.grad_accum_steps = 4;
-auto session = NN_UNWRAP(nn::TrainingSession::create(std::move(model), scfg));
+auto session = EX_UNWRAP(nn::TrainingSession::create(std::move(model), scfg));
 
 // 3. 训练配方：从 Session 派生（优化器/精度/lr 同源），再改数据网格与调度
 nn::TextTrainConfig recipe = nn::make_text_train_config(session);
@@ -695,9 +691,9 @@ recipe.epochs      = 2;
 recipe.lr_schedule = "cosine";
 
 // 4. 数据集直连训练工厂：内部建 TextSampleSet 并跑 epoch × step
-auto dataset = NN_UNWRAP(nn::Dataset::open("train.nndataset"));
-auto trainer = NN_UNWRAP(nn::TextTrainer::create(std::move(session), dataset, recipe));
-nn::TextTrainReport report = NN_UNWRAP(trainer.fit());
+auto dataset = EX_UNWRAP(nn::Dataset::open("train.nndataset"));
+auto trainer = EX_UNWRAP(nn::TextTrainer::create(std::move(session), dataset, recipe));
+nn::TextTrainReport report = EX_UNWRAP(trainer.fit());
 std::printf("steps=%zu samples=%zu final_lr=%.3e\n",
             report.steps_executed, report.samples_executed,
             static_cast<double>(report.final_lr));
@@ -727,17 +723,17 @@ std::printf("steps=%zu samples=%zu final_lr=%.3e\n",
 
 int main()
 {
-    auto engine_owner = nn::CpuEngine::create();
-    nn::CpuEngine& engine = *engine_owner;
+    auto engine_owner = nn::create_cpu_engine();   // 工厂（实现编在 libnn-cpu.so，经工厂拿）
+    nn::ComputeEngine& engine = *engine_owner;
 
     // 1. Model + Optimizer + Loss（Task Step 回调持有 Loss）
-    nn::Model model = NN_UNWRAP(nn::build_mnist_mlp_model(engine));
+    nn::Model model = EX_UNWRAP(nn::build_mnist_mlp_model(engine));
     nn::TrainingConfig cfg;
     cfg.optimizer = "adam";
     cfg.lr = 1e-3f;
     cfg.grad_accum_steps = 1;
     nn::TrainingSession session =
-        NN_UNWRAP(nn::TrainingSession::create(std::move(model), cfg));
+        EX_UNWRAP(nn::TrainingSession::create(std::move(model), cfg));
     nn::CrossEntropyLoss loss;
 
     const std::size_t batch = 64;
@@ -753,7 +749,7 @@ int main()
         opts.lr = 1e-3f;
         opts.clip_grad_norm = 1.0f;
         opts.normalization_units = batch;
-        auto report = NN_UNWRAP(session.train_step(
+        auto report = EX_UNWRAP(session.train_step(
             x, opts,
             [&](nn::Model& m, nn::ComputeEngine& e, const nn::Tensor& input)
                 -> nn::Result<nn::TrainingStepOutput> {
@@ -788,25 +784,25 @@ int main()
 
 ```cpp
 // 保存：role 默认 Model（.nnmodel）；断点传 ModelRole::Checkpoint
-NN_UNWRAP(nn::save_model("gpt.nnmodel", model, spec));
-NN_UNWRAP(nn::save_model("gpt_ckpt.nnckpt", model, spec, /*tokenizer_data=*/{},
+EX_UNWRAP(nn::save_model("gpt.nnmodel", model, spec));
+EX_UNWRAP(nn::save_model("gpt_ckpt.nnckpt", model, spec, /*tokenizer_data=*/{},
                         nn::ModelRole::Checkpoint));
 
 // 只读头：拿架构 spec / 文件角色（不读参数，用于先建对模型）
-nn::ModelSpec s1    = NN_UNWRAP(nn::peek_any_model_spec("gpt.nnmodel"));
-nn::ModelSpec s2    = NN_UNWRAP(nn::peek_model_spec("gpt.nnmodel"));
-nn::ModelRole role  = NN_UNWRAP(nn::peek_model_role("gpt_ckpt.nnckpt"));
+nn::ModelSpec s1    = EX_UNWRAP(nn::peek_any_model_spec("gpt.nnmodel"));
+nn::ModelSpec s2    = EX_UNWRAP(nn::peek_model_spec("gpt.nnmodel"));
+nn::ModelRole role  = EX_UNWRAP(nn::peek_model_role("gpt_ckpt.nnckpt"));
 std::cout << nn::model_role_name(role) << "\n";
 
 // 加载：先用 spec 建同构模型，再灌参数（tokenizer_out 取内嵌词表）
-nn::Model model = NN_UNWRAP(nn::build_gpt_model_from_spec(engine, s1));
+nn::Model model = EX_UNWRAP(nn::build_gpt_model_from_spec(engine, s1));
 std::string embedded_tok;
-NN_UNWRAP(nn::load_any_model("gpt.nnmodel", model, &embedded_tok));
+EX_UNWRAP(nn::load_any_model("gpt.nnmodel", model, &embedded_tok));
 
 // 载入意图（P1-7）：推理用默认 Inference（三值层进部署只读态，0.25 B/权重）；
 // 训练侧（三值模型的 SFT / QAT 续训）传 Trainable —— 打包权重按文件 τ 反量化成
 // f32 latent，首次 forward 与文件里的模型逐位一致、可反向、可更新。
-NN_UNWRAP(nn::load_model("ternary.nnmodel", model2, nullptr, nullptr,
+EX_UNWRAP(nn::load_model("ternary.nnmodel", model2, nullptr, nullptr,
                          nn::WeightLoadIntent::Trainable));
 ```
 
@@ -849,14 +845,14 @@ NN_UNWRAP(nn::load_model("ternary.nnmodel", model2, nullptr, nullptr,
 ```cpp
 #include <neuralnet.cpp/dataset.hpp>
 
-nn::Dataset ds = NN_UNWRAP(nn::Dataset::open("llm.nndataset"));   // 也接受 .nnvocab（词表独立场景）
+nn::Dataset ds = EX_UNWRAP(nn::Dataset::open("llm.nndataset"));   // 也接受 .nnvocab（词表独立场景）
 const nn::DatasetInfo& info = ds.info();    // kind / num_docs / test_docs / loss_scope / source_*
 
-nn::TextCorpus train = NN_UNWRAP(ds.load_text(nn::DatasetSubset::Train));  // train 子集
-nn::TextCorpus test  = NN_UNWRAP(ds.load_text(nn::DatasetSubset::Test));   // test 子集（无则报错）
+nn::TextCorpus train = EX_UNWRAP(ds.load_text(nn::DatasetSubset::Train));  // train 子集
+nn::TextCorpus test  = EX_UNWRAP(ds.load_text(nn::DatasetSubset::Test));   // test 子集（无则报错）
 
 std::uint64_t n_docs = ds.doc_count(nn::DatasetSubset::Train);   // 存储单位 = doc
-nn::TextDoc doc0 = NN_UNWRAP(ds.text_doc(nn::DatasetSubset::Train, 0));  // 单 doc（检查/调试）
+nn::TextDoc doc0 = EX_UNWRAP(ds.text_doc(nn::DatasetSubset::Train, 0));  // 单 doc（检查/调试）
 
 const kvrec::KeyValueRecord& vocab = ds.vocab_kvrec();      // 词表（模型 v6 内嵌词表来源）
 ```
@@ -879,7 +875,7 @@ win.stride  = 128;          // 0 = 不重叠（stride = seq_len）
 win.pad_id  = 0;            // 末窗不足 seq_len 时的填充 id（通常 = tokenizer.pad_id()）
 
 nn::TextSampleSet samples =
-    NN_UNWRAP(nn::TextSampleSet::create(ds, nn::DatasetSubset::Train, win));
+    EX_UNWRAP(nn::TextSampleSet::create(ds, nn::DatasetSubset::Train, win));
 
 std::size_t n_samples = samples.sample_count();                    // 训练样本数
 std::size_t n_steps   = samples.steps_per_epoch(/*global_batch_size=*/8); // update step 数
@@ -888,7 +884,7 @@ nn::TextSample s0     = samples.sample(0);   // tokens/doc_ids/loss_mask/valid_l
 // 按样本下标装配一个 batch（末批可不满）：
 nn::TextSampleBatch batch;
 std::vector<std::size_t> indices = {0, 1, 2, 3, 4, 5, 6, 7};
-std::size_t valid_tokens = NN_UNWRAP(samples.make_batch(indices, batch));
+std::size_t valid_tokens = EX_UNWRAP(samples.make_batch(indices, batch));
 // batch.input = (seq_len, batch)；batch.flat_targets / flat_mask / doc_ids 是 batch-major
 // （i = b·seq_len + t）；valid_tokens = Σ 参与 loss 的位置数
 ```
@@ -927,8 +923,8 @@ cfg.vocab_size    = 10000;
 cfg.min_freq      = 2;
 cfg.show_progress = true;
 cfg.threads       = 0;               // 预分词并行度：0=自动 / 1=顺序 / >1=指定
-NN_UNWRAP(tok.train(text, cfg));
-NN_UNWRAP(tok.save("my_bpe.nnvocab"));        // .nnvocab（kvrec v2 自描述格式）
+EX_UNWRAP(tok.train(text, cfg));
+EX_UNWRAP(tok.save("my_bpe.nnvocab"));        // .nnvocab（kvrec v2 自描述格式）
 
 // 编码 / 解码
 std::vector<std::size_t> ids = tok.encode("Hello world");
@@ -940,10 +936,10 @@ std::string s = tok.decode(ids);
 **从文件 / 模型内嵌词表加载**：
 
 ```cpp
-std::unique_ptr<nn::Tokenizer> t1 = NN_UNWRAP(nn::load_tokenizer_from_file("my_bpe.nnvocab"));
-std::unique_ptr<nn::Tokenizer> t2 = NN_UNWRAP(nn::load_tokenizer_from_model_blob(embedded_tok, model_version));
-std::unique_ptr<nn::Tokenizer> t3 = NN_UNWRAP(nn::load_tokenizer_from_bytes(bytes));  // 按内容嗅探
-std::unique_ptr<nn::Tokenizer> t4 = nn::make_tokenizer("bpe");   // 只造对象、未加载（"bpe"/"char_bpe"）
+std::unique_ptr<nn::Tokenizer> t1 = EX_UNWRAP(nn::load_tokenizer_from_file("my_bpe.nnvocab"));
+std::unique_ptr<nn::Tokenizer> t2 = EX_UNWRAP(nn::load_tokenizer_from_model_blob(embedded_tok, model_version));
+std::unique_ptr<nn::Tokenizer> t3 = EX_UNWRAP(nn::load_tokenizer_from_bytes(bytes));  // 按内容嗅探
+std::unique_ptr<nn::Tokenizer> t4 = std::make_unique<nn::BPETokenizer>();   // 只造对象、未加载（nn::CharBPETokenizer 同理）
 ```
 
 > 旧 JSON 词表**不直读**，用 `dataset_convert vocab` 迁移。**任意并行度下 encode 输出
@@ -956,15 +952,15 @@ std::unique_ptr<nn::Tokenizer> t4 = nn::make_tokenizer("bpe");   // 只造对象
 `nn::GPTModel` 与 `nn::RAPTModel` 各自暴露 `generate`（带 KV cache，按 `seq_len` 滑动窗口）：
 
 ```cpp
-nn::Model model = NN_UNWRAP(nn::build_gpt_model_from_spec(engine, spec));
-NN_UNWRAP(nn::load_any_model("gpt.nnmodel", model));
+nn::Model model = EX_UNWRAP(nn::build_gpt_model_from_spec(engine, spec));
+EX_UNWRAP(nn::load_any_model("gpt.nnmodel", model));
 
 // Model 只有一个顶层层；取出来 downcast
 auto* gpt = dynamic_cast<nn::GPTModel*>(&model.layer_at(0));
 if (gpt != nullptr)
 {
     std::vector<std::size_t> prompt = tok->encode("Once upon a time");
-    std::vector<std::size_t> out = NN_UNWRAP(gpt->generate(
+    std::vector<std::size_t> out = EX_UNWRAP(gpt->generate(
         engine, prompt, /*max_new_tokens=*/200, /*temperature=*/0.8,
         /*eos_token_id=*/tok->eos_id(), /*min_new_tokens=*/0));
     std::cout << tok->decode(out) << "\n";
@@ -987,7 +983,7 @@ cfg.repeat_penalty = 1.2;        // 1.0 = 关闭
 cfg.repeat_window  = 64;         // 0 = 全部上下文
 cfg.seed           = 7;          // has_seed = true ⇒ 同 prompt 输出可复现
 cfg.has_seed       = true;
-auto out = NN_UNWRAP(gpt->generate(engine, prompt, 200, cfg));
+auto out = EX_UNWRAP(gpt->generate(engine, prompt, 200, cfg));
 ```
 
 顺序固定：重复惩罚 → 温度 → top-k → top-p（保留集内重新归一化）→ softmax →
@@ -1013,7 +1009,7 @@ std::vector<nn::Tokenizer::ChatTurn> history{
 std::size_t dropped = 0;
 std::vector<std::size_t> prompt =
     tok->chat_prompt(history, "你是一个有用的AI助手。", spec.seq_len, &dropped);
-auto out = NN_UNWRAP(gpt->generate(engine, prompt, 200, cfg, tok->eos_id()));
+auto out = EX_UNWRAP(gpt->generate(engine, prompt, 200, cfg, tok->eos_id()));
 ```
 
 **"上下文不丢"的可验证形式**：第 N 轮的 prompt 以第 N-1 轮的 prompt 为
@@ -1061,9 +1057,9 @@ nn::prof::dump(stdout);       // 进程结束前打表（stage / op / GPU / per-
 
 见 §1.3 的表；两条易混点再强调：
 
-- `NN_UNWRAP` = **解包 + 失败终止**（不是断言）；`NN_TRY` = **声明 + 传播**。
-- 断言后仍会**使用被校验对象**（解引用 / 索引 / 除零）的点位，一律用 `NN_ASSERT_ALWAYS` /
-  `NN_FATAL`（`exstl/assert.hpp`，与构建类型无关）；`NN_ASSERT` 是"可选诊断"（NDEBUG 展开为空），
+- `EX_UNWRAP` = **解包 + 失败终止**（不是断言）；`EX_TRY` = **声明 + 传播**。
+- 断言后仍会**使用被校验对象**（解引用 / 索引 / 除零）的点位，一律用 `EX_ASSERT_ALWAYS` /
+  `EX_FATAL`（`exstl/assert.hpp`，与构建类型无关）；`EX_ASSERT` 是"可选诊断"（NDEBUG 展开为空），
   只留给失败也不影响后续正确性的检查。
 - **宏来源**（P2/D3 起）：宏段唯一真源 = 宏岛头 **`exstl/error_macros.hpp`**（`engine/abstraction/
   include/` 下、**不带 `neuralnet.cpp/` 前缀**）；`exstl/errors.hpp` / `exstl/assert.hpp` 均
@@ -1081,7 +1077,7 @@ nn::prof::dump(stdout);       // 进程结束前打表（stage / op / GPU / per-
 
 - **写自定义层**（`Layer` 子类：`init_impl` NVI、参数注册、精度槽声明、缓存契约、
   GPU checklist、梯度自检）→ [`03-write-a-custom-layer.md`](03-write-a-custom-layer.md)。
-- **给引擎加新原语**（CPU / GPU 两后端实现、shader、AOT 注册表登记）→
+- **给引擎加新原语**（CPU / GPU 两后端实现、shader、布局契约与验证）→
   [`04-compute-engine-development.md`](04-compute-engine-development.md)。
 - **多精度语义契约（写层前必读）** → [`05-mixed-precision.md`](05-mixed-precision.md)。
 - **线性注意力家族算法** → [`08-rapt-algorithm.md`](08-rapt-algorithm.md)。

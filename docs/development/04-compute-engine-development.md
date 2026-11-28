@@ -1,6 +1,9 @@
 # 计算引擎开发指南
 
 > **读者**：调用者（库使用者 / 扩展者）——本分册定位见 [`README.md`](README.md)。
+> **一句话结论**：引擎 = MIT 抽象层接口（`engine/abstraction/include/…/compute_engine.hpp`）+
+> LGPL 实现（`engine/engine/include/…` 的 `compute_cpu_engine.hpp`/`compute_gpu_engine.hpp`，编进
+> `libnn-cpu.so`/`libnn-gpu.so`）；新原语两后端各落一份实现，逐元素类一律走表达式 DSL 不进引擎。
 > 项目内部的设计 / 路线图 / 盘点在 [`../internal/`](../internal/)，历史在 [`../history.md`](../history/history.md)。
 > **状态**：现行。
 
@@ -59,13 +62,17 @@ graph TB
 ### 文件结构
 
 ```
-include/neuralnet.cpp/
-├── compute_engine.hpp          # 抽象接口定义
-├── compute_cpu_engine.hpp      # CPU 实现
-├── compute_gpu_engine.hpp      # GPU 实现（Vulkan）
+engine/abstraction/include/neuralnet.cpp/     # MIT 抽象层（消费方与 .so 共用）
+├── compute_engine.hpp          # 抽象接口定义（ComputeEngine + 工厂声明）
 ├── compute_tensor.hpp          # Tensor 类定义
-├── core_config.hpp             # 常量配置
-└── core_errors.hpp             # 错误处理
+└── core_config.hpp             # 常量配置
+
+engine/engine/include/neuralnet.cpp/          # LGPL 引擎实现（编进 libnn-cpu/gpu.so）
+├── compute_cpu_engine.hpp      # CPU 实现
+└── compute_gpu_engine.hpp      # GPU 实现（Vulkan）
+
+exstl/include/exstl/                           # 错误处理（Result + EX_* 宏族）
+└── errors.hpp / error_macros.hpp
 ```
 
 ---
@@ -391,7 +398,7 @@ auto rg = dsl::compute(engine,                                             // �
 
 ### 文件位置
 
-`include/neuralnet.cpp/compute_cpu_engine.hpp`
+`engine/engine/include/neuralnet.cpp/compute_cpu_engine.hpp`（引擎实现，LGPL，编进 `libnn-cpu.so`）
 
 ### 实现模式
 
@@ -429,7 +436,7 @@ public:
 ```cpp
 [[nodiscard]] Result<Tensor> matmul_impl(...) override {
     if (!A.is_cpu() || !B.is_cpu())
-        return std::unexpected(Error{"matmul: tensors are not CPU"});
+        EX_FAIL("matmul: tensors are not CPU");
     // ...
 }
 ```
@@ -478,7 +485,8 @@ public:
 
 ### 文件位置
 
-`include/neuralnet.cpp/compute_gpu_engine.hpp` + `backend/compute_vk_backend.hpp`
+`engine/engine/include/neuralnet.cpp/compute_gpu_engine.hpp` +
+`engine/engine/include/neuralnet.cpp/backend/compute_vk_backend.hpp`（引擎实现，LGPL，编进 `libnn-gpu.so`）
 
 ### 实现模式
 
@@ -578,39 +586,40 @@ public:
 （引擎真正 `override` 的）：
 
 ```cpp
-// 新原语（示意；逐元素类需求见上方前置判断，一律走 DSL）
-// 1) 公共入口（非虚）
-[[nodiscard]] Result<Tensor> elementwise_abs_diff(
-    const Tensor& A, const Tensor& B)
+// 新原语（示意；数据搬运/结构类——逐元素类需求见上方前置判断，一律走 DSL）
+// 1) 公共入口（非虚）：取列区间 [begin, begin+count)
+[[nodiscard]] Result<Tensor> slice_cols(
+    const Tensor& A, std::size_t begin, std::size_t count)
 {
-    if (auto ec = bind_check_({&A, &B}); !ec)
-        return std::unexpected(ec.error());
-    return elementwise_abs_diff_impl(A, B);
+    EX_TRY(ec, bind_check_({&A}));
+    return slice_cols_impl(A, begin, count);
 }
 // 2) protected 虚实现（引擎侧实现这个）
-[[nodiscard]] virtual Result<Tensor> elementwise_abs_diff_impl(
-    const Tensor& A, const Tensor& B) = 0;
+[[nodiscard]] virtual Result<Tensor> slice_cols_impl(
+    const Tensor& A, std::size_t begin, std::size_t count) = 0;
 ```
 
 ### 步骤 2：在 CPU 引擎中实现
 
-在 `compute_cpu_engine.hpp` 中添加实现：
+在 `engine/engine/include/neuralnet.cpp/compute_cpu_engine.hpp` 中添加实现：
 
 ```cpp
-[[nodiscard]] Result<Tensor> elementwise_abs_diff_impl(
-    const Tensor& A, const Tensor& B) override {
-    if (!A.is_cpu() || !B.is_cpu())
-        return std::unexpected(Error{"elementwise_abs_diff: tensors are not CPU"});
-    if (A.rows() != B.rows() || A.cols() != B.cols())
-        return std::unexpected(Error{"elementwise_abs_diff: shape mismatch"});
+[[nodiscard]] Result<Tensor> slice_cols_impl(
+    const Tensor& A, std::size_t begin, std::size_t count) override {
+    if (!A.is_cpu())
+        EX_FAIL("slice_cols: tensor is not CPU");
+    if (begin + count > A.cols())
+        EX_FAIL("slice_cols: column range out of bounds");
 
-    Matrix result(A.rows(), A.cols());
+    Matrix result(A.rows(), count);
     auto a_span = A.cpu_matrix().span();
-    auto b_span = B.cpu_matrix().span();
     auto r_span = result.span();
 
-    for (std::size_t i = 0; i < a_span.size(); ++i) {
-        r_span[i] = std::abs(a_span[i] - b_span[i]);
+    // 行主序：逐行拷贝连续列区间（每行一段 memcpy 形状的顺序访问）
+    for (std::size_t r = 0; r < A.rows(); ++r) {
+        const auto* src = a_span.data() + r * A.cols() + begin;
+        auto* dst = r_span.data() + r * count;
+        for (std::size_t c = 0; c < count; ++c) dst[c] = src[c];
     }
 
     return Tensor::from_matrix(std::move(result));
@@ -619,13 +628,13 @@ public:
 
 ### 步骤 3：在 GPU 引擎中实现
 
-在 `compute_gpu_engine.hpp` 中添加实现：
+在 `engine/engine/include/neuralnet.cpp/compute_gpu_engine.hpp` 中添加实现：
 
 ```cpp
-[[nodiscard]] Result<Tensor> elementwise_abs_diff_impl(
-    const Tensor& A, const Tensor& B) override {
-    // 1. 选择或创建 shader
-    // 2. 准备 push constants
+[[nodiscard]] Result<Tensor> slice_cols_impl(
+    const Tensor& A, std::size_t begin, std::size_t count) override {
+    // 1. 分配 (rows, count) 结果张量 + 选择/创建 slice shader
+    // 2. 准备 push constants（rows / cols / begin / count）
     // 3. dispatch compute shader
     // 4. 返回结果张量
 }
@@ -633,7 +642,7 @@ public:
 
 ### 步骤 4：创建 GPU Shader（可选）
 
-在 `engine/engine/shaders/` 目录创建 `.comp` 文件：
+在 `engine/shaders/` 目录创建 `.comp` 文件：
 
 ```glsl
 #version 450
@@ -642,41 +651,45 @@ layout(local_size_x = 64) in;
 
 layout(push_constant) uniform PushConstants {
     uint rows;
-    uint cols;
+    uint src_cols;
+    uint begin;
+    uint count;
 };
 
 layout(binding = 0) readonly buffer BufferA { float A[]; };
-layout(binding = 1) readonly buffer BufferB { float B[]; };
-layout(binding = 2) writeonly buffer BufferR { float R[]; };
+layout(binding = 1) writeonly buffer BufferR { float R[]; };
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx >= rows * cols) return;
-    R[idx] = abs(A[idx] - B[idx]);
+    uint dst_cols = count;
+    if (idx >= rows * dst_cols) return;
+    uint r = idx / dst_cols;
+    uint c = idx % dst_cols;
+    R[idx] = A[r * src_cols + begin + c];
 }
 ```
 
 ### 步骤 5：添加测试
 
-在 `test/` 目录创建测试文件：
+主仓测试 = `src/` 下独立目标（自写 `main`，注册进 ctest）；引擎级测试在引擎子仓
+`tests/`（`-DNN_BUILD_TESTS=ON`，消费方形态：只 include 抽象层 + 工厂 + 链 `.so`）。
+新增原语的对拍测试放引擎子仓 `tests/`：
 
 ```cpp
-TEST_CASE("elementwise_abs_diff") {
-    auto engine_owner = CpuEngine::create();
-    CpuEngine& engine = *engine_owner;
+// engine/tests/slice_cols_smoke.cpp（独立 main，不依赖测试框架）
+int main() {
+    auto engine = nn::create_cpu_engine();
 
-    Matrix a(2, 2);
-    Matrix b(2, 2);
+    Matrix a(2, 4);
     // ... 初始化 ...
 
-    auto ta = engine.from_matrix(a);
-    auto tb = engine.from_matrix(b);
+    auto ta = EX_UNWRAP(engine->from_matrix(a));
+    auto result = engine->slice_cols(ta, /*begin=*/1, /*count=*/2);
+    if (!result) { std::fprintf(stderr, "slice_cols failed\n"); return 1; }
 
-    auto result = engine.elementwise_abs_diff(*ta, *tb);
-    REQUIRE(result);
-
-    auto r_matrix = engine.to_matrix(*result);
-    // ... 验证结果 ...
+    auto r_matrix = EX_UNWRAP(engine->to_matrix(*result));
+    // ... 逐元素验证结果 ...
+    return 0;
 }
 ```
 
@@ -754,44 +767,43 @@ for (std::size_t r = 0; r < rows; ++r) {
 
 ### 1. 单元测试
 
-每个原语必须有对应的单元测试：
+每个原语必须有对应的单元测试。测试形态 = **独立目标 + 自写 `main`**（主仓注册进
+`src/` 的 ctest；引擎原语的对拍放引擎子仓 `tests/`，`-DNN_BUILD_TESTS=ON`）：
 
 ```cpp
-TEST_CASE("matmul") {
-    auto engine_owner = CpuEngine::create();
-    CpuEngine& engine = *engine_owner;
+// engine/tests/matmul_smoke.cpp（独立 main，不依赖测试框架）
+int main() {
+    auto engine = nn::create_cpu_engine();
 
     Matrix a(2, 3);
     Matrix b(3, 2);
     // ... 初始化 ...
 
-    auto ta = engine.from_matrix(a);
-    auto tb = engine.from_matrix(b);
+    auto ta = EX_UNWRAP(engine->from_matrix(a));
+    auto tb = EX_UNWRAP(engine->from_matrix(b));
 
-    auto result = engine.matmul(*ta, *tb);
-    REQUIRE(result);
+    auto result = engine->matmul(ta, tb);
+    if (!result) { std::fprintf(stderr, "matmul failed\n"); return 1; }
 
-    auto r_matrix = engine.to_matrix(*result);
-    // ... 验证结果 ...
+    auto r_matrix = EX_UNWRAP(engine->to_matrix(*result));
+    // ... 逐元素验证结果（CPU↔GPU 对拍则再建 GPU 引擎比对）...
+    return 0;
 }
 ```
 
 ### 2. 数值精度测试
 
-使用 `gradcheck` 验证梯度计算：
+**库不提供公共 `gradcheck()` 工具**——梯度检查按
+[`03-write-a-custom-layer.md`](03-write-a-custom-layer.md) 的数值有限差分片段
+手写进各层测试（主仓 `src/*_gradcheck.cpp` 即此形态：先 `forward` 填
+`input_cache_` 再 `backward`，见踩坑录）。
 
 ```cpp
-TEST_CASE("linear_gradcheck") {
-    auto engine_owner = CpuEngine::create();
-    CpuEngine& engine = *engine_owner;
-    Linear layer(10, 5);
-
-    Matrix input(10, 1);
-    // ... 初始化 ...
-
-    bool ok = gradcheck(engine, layer, input);
-    REQUIRE(ok);
-}
+// 形态示意（完整可复制片段见 03-write-a-custom-layer.md）
+// Linear layer(10, 5); Matrix input(10, 1); ...
+// 1) layer.forward(input) → loss
+// 2) layer.backward() 得解析梯度
+// 3) 对 input/参数逐元素扰动 ±eps 重算 loss，与解析梯度比对（相对误差阈值）
 ```
 
 ### 3. 性能测试
@@ -831,7 +843,8 @@ TEST_CASE("linear_gradcheck") {
 2. 使用 `gpu_test` 运行测试
 3. 检查 `VK_ERROR_DEVICE_LOST` 错误
 4. 使用 RenderDoc 捕获 frame
-5. 环境诊断开关：`NN_PREC_TRACE=1`（融合精度分派 `#a`/`#x` 命中与 miss 逐条打日志）、
+5. 环境诊断开关：`NN_PREC_TRACE=1`（变体分派与边界 cast 的形状归因逐条打日志；需
+   `-DNN_ENABLE_PROBES=ON` 构建）、
    设备域检查（v3 起默认生效，无独立开关：跨域操作数直接 `Result` 错误）、`NN_MEM_STATS=1`（内存池账本）、
    `NN_VULKAN_DEVICE`（多 GPU 选择，CLI 另有 `--gpu`）
 
@@ -860,16 +873,17 @@ TEST_CASE("linear_gradcheck") {
 
 **A**: CPU 操作是同步的，立即执行。GPU 操作是异步的，需要录制 command buffer 后统一提交。
 
-### Q6: GPU 报「未找到该内联表达式的 AOT 融合 shader（AOT 注册表）」怎么办？
+### Q6: GPU 上表达式现编失败 / 报 `libnn-kernelgen` 相关错误怎么办？
 
 **A**: 这是**JIT 现编失败/生成器缺失**（所有 `dsl::compute` 结构在 GPU 首次执行时按
 `expr_spec_key` 查 `.nnk` 缓存，miss 则运行期 JIT 现编；fold / reduce / into / multi
-入口都已接线，不静默回退），不是崩溃。按 key 依次排查：
+入口都已接线，不静默回退 CPU），不是崩溃。按 key 依次排查：
 
 1. **表达式 key 变了**：JIT 缓存按 `expr_spec_key` 命中；改内联表达式后 key 变化 →
    首次执行现编（一次性延迟），之后命中 `.nnk`；可用 `model_warmup()` 把这次现编提前
 2. **JIT 生成器缺失**：报错会直接指出 `libnn-kernelgen.so 加载失败`（可设 `NN_KERNELGEN_PATH`）；
    报错文本带 `key=`，可据此判断是哪一结构
 3. **库外自定义层**：无需任何 CMake 步骤——同一 JIT 路径覆盖；只要部署目录含生成器即可
-4. **注意区分**：`[prec][miss]` 是精度变体的诊断日志、不是错误——精度三档
-   `key#a` → `key#x` → 基类边界 cast，最后一档正确但更慢；只有 f32 结构 key 缺失才触发 miss
+4. **注意区分**：`[prec][miss]` 是精度路径的诊断日志、不是错误——f16 张量在基类 NVI
+   边界 cast 到 f32 现编（另有按签名的运行期 typed JIT 直通，失败回退边界 cast），
+   数值正确只是更慢；只有**结构 key** 未命中且现编失败才触发硬报错

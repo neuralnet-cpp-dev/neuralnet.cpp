@@ -3,6 +3,7 @@
 > 面向**把 neuralnet.cpp 放进自己工程**的使用者。目标形态：CMake 两行 + 源码一个 include。
 > 本仓自身的构建/测试见 `AGENTS.md` §2；本文只讲消费侧。
 > **读者**：要用本库跑训练/推理的调用者。总索引见 [`../README.md`](../README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：`add_subdirectory` 后 `target_link_libraries(app PRIVATE neuralnet::nn)` + `#include <neuralnet.cpp/nn.hpp>` 即可（C++26/线程/Vulkan/SPIR-V 头目录全部经门面传递）；GPU 首次执行走运行期 JIT，可用 `nn::model_warmup()` 预热。
 > **状态**：现行。
 
 ## 1. 快速开始
@@ -27,8 +28,8 @@ target_link_libraries(my_app PRIVATE neuralnet::nn)
 #include <neuralnet.cpp/nn.hpp>
 
 int main() {
-    auto engine_owner = nn::CpuEngine::create();
-    nn::CpuEngine& engine = *engine_owner;
+    auto engine_owner = nn::create_cpu_engine();
+    nn::ComputeEngine& engine = *engine_owner;
     // ... 构建模型、训练/推理，见 docs/usage/01、02
 }
 ```
@@ -79,7 +80,7 @@ add_subdirectory(3rd_party/neuralnet.cpp)
 
 ## 4. 自研算子的 GPU 执行（无需额外 CMake）
 
-构建期 AOT 收集链（含 `nn_enable_gpu_fusion()`）已整体删除。你在自己的层里用
+你在自己的层里用
 `nn::dsl::compute` 写表达式后，**什么都不用加**：GPU 首次执行时运行期 JIT 现编并写入
 `.nnk` 缓存，后续进程命中；`nn::model_warmup()` 可把冷启动提前到部署首跑。
 
@@ -88,8 +89,8 @@ add_subdirectory(3rd_party/neuralnet.cpp)
 
 ## 5. 已知限制
 
-- **编译耗时**：header-only，单 TU 首次 parse `nn.hpp`（含全部层 + SPIR-V 嵌入 +
-  融合注册表，约 7MB 头文本）较慢（本机实测约 17.5s）。消费方可对**自己的**
+- **编译耗时**：header-only，单 TU 首次 parse `nn.hpp`（含全部层 + SPIR-V 嵌入头，
+  约 7MB 头文本）较慢（本机实测约 17.5s）。消费方可对**自己的**
   目标用 `target_precompile_headers(my_app PRIVATE <path>/neuralnet.cpp/nn.hpp)` 加速。
 - **`-Wno-pass-failed` / `-fexperimental-library`（Clang）与 `/utf-8`（MSVC）**
   已作为接口选项随 `neuralnet::nn` 传递——库头文件的 `#pragma clang loop` 与

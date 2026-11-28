@@ -1,13 +1,11 @@
 # 引擎所有权与对象生命周期（v3：设备域模型）
 
+> **读者**：调用者（库使用者 / 扩展者）——本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：生命周期契约唯一真源——`Tensor` 只拥有存储、设备域从存储派生；会解引用引擎的对象持 `shared_ptr<ComputeEngine>`；每个引擎入口逐操作数查设备域，跨域一律 `Result` 错误（跨域通道只有 `import` / `to_matrix`）。
 > 适用范围：`ComputeEngine`、`GpuBackend`、`CpuEngine` / `GpuEngine`、`Layer`、
 > `Model`、`Optimizer`、`TrainingSession`、`Tensor`、`ExprGraph` / `ExprSegment`。
->
-> **本文是生命周期契约的唯一真源**（v3，2026-10-20 落地，随 `v1.10.0` 正式发布；
-> 预发布候选为 `v1.10.0-rc0`；原转发页 `08-object-lifetimes.md` 已随 2026-11 文档重构删除）。
 > 设计与审计证据见 [`internal/28-lifecycle-v3.md`](../internal/28-lifecycle-v3.md)；
 > Session 层见 [`internal/29-session-architecture.md`](../internal/29-session-architecture.md)。
-> **读者**：调用者（库使用者 / 扩展者）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
 > **状态**：现行。
 
 ## 1. 一句话
@@ -39,7 +37,8 @@ inline constexpr DomainId kHostDomain = 1;    // 宿主域（进程级常量）
 | 空/无效 | `0`（唯一豁免；交由各入口既有的无效/形状检查拒绝） |
 
 `ComputeEngine` 在派生类构造时写入本引擎域（`CpuEngine` = `kHostDomain`，`GpuEngine` =
-backend 标识），`domain()` 只读。**非虚函数**：引擎虚表口径（52 方法）不变。
+backend 标识），`domain()` 只读。**非虚函数**：引擎虚表规模不变（具体计数以
+`bench/doc_inventory.ps1` 实测输出为准）。
 
 **为什么不是 v2 的 EngineId**：v2 让 Tensor 保存"出生引擎身份"，于是每个产出张量的
 路径都要 `stamp_`、每个跨引擎入口都要比较身份，回退路径（f16 边界 cast 等）两次漏
@@ -81,13 +80,13 @@ GPU impl 不再有 CPU 回退分支（`cast`/`copy_from`/`clone`/`copy_into`/`ca
 ## 5. 引擎创建与 backend 生命周期
 
 ```cpp
-auto cpu = nn::CpuEngine::create();                     // 私有构造，shared_ptr 管理
+auto cpu = nn::create_cpu_engine();                    // 公开工厂，shared_ptr 管理（消费方唯一入口）
 
 #ifdef NN_HAS_VULKAN
-auto backend_owner = nn::GpuBackend::shared();          // 进程共享（weak 缓存）
-nn::GpuBackend& backend = *backend_owner;
-if (auto r = backend.initialize(); !r) { /* 无设备：SKIP */ }
-auto gpu = nn::GpuEngine::create(backend_owner);
+// 消费方同一工厂：device = 设备名子串（空串 = 自动选卡）；
+// 无可用 Vulkan 设备返回 nullptr，用 nn::last_error() 说明
+auto gpu = nn::create_gpu_engine("850M");
+// backend 生命周期在引擎实现侧（libnn-gpu.so 内）装配，扩展者对照见下
 #endif
 ```
 
@@ -125,8 +124,8 @@ auto gpu = nn::GpuEngine::create(backend_owner);
    就看操作返回的 `Result`。
 2. `GpuBackend::instance()` → `auto owner = GpuBackend::shared(); GpuBackend& b = *owner;`
    （owner 必须活到使用者结束）。
-3. GPU 引擎不再隐式接收 CPU 张量：显式 `auto t_gpu = NN_UNWRAP(gpu.import(t_cpu));`。
-4. 结果回宿主：`NN_UNWRAP(gpu.to_matrix(t_gpu))`（`to_matrix` 是 GPU→CPU 的正常出口）。
+3. GPU 引擎不再隐式接收 CPU 张量：显式 `auto t_gpu = EX_UNWRAP(gpu.import(t_cpu));`。
+4. 结果回宿主：`EX_UNWRAP(gpu.to_matrix(t_gpu))`（`to_matrix` 是 GPU→CPU 的正常出口）。
 5. 训练入口优先用 `TrainingSession`（`Model` + `Optimizer` 同生共死）；继续用
    `create_optimizer` 时保证 optimizer 早于参数所有者销毁。文本/GPT 训练再优先用
    `nn::TextTrainer`（`text_trainer.hpp`：**数据集 + 训练循环**，内部持有

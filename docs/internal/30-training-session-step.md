@@ -1,6 +1,9 @@
 # 30 — TrainingSession 单步协议与梯度累积
 
-> **读者**：项目开发者。
+> **读者**：项目开发者。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：`TrainingSession::train_step` 收 **micro-batch**、内置梯度累积，`optimizer update`
+> 与 global batch 归一化都在 Session 内完成后才置 `parameters_updated=true`；数据/epoch/lr 曲线
+> 不归它。
 > **状态**：现行（已实施，随 `v1.11.0` 发布）。
 > **关系**：本文修订 [`29-session-architecture.md`](29-session-architecture.md) 中
 > “Session 只提供 zero_grad/clip/step 低层原语、Loss 全留训练工厂”的旧边界。

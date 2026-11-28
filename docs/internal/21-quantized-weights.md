@@ -1,6 +1,6 @@
 # 三值（1.58-bit）量化权重与 BitLinear 设计
 
-> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history.md`](../history/history.md)。
+> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
 
 > **状态**：现行（**P1 已实施**；起草与裁定日期见下）——
 > 2026-10-10 落地 P1 全部 5 步并提交，见 §9 提交清单与 §7 实施清单末列）。
@@ -361,8 +361,8 @@ class BitLinear final : public Layer {
 };
 ```
 
-**forward**（两处 `dsl::compute`，AOT 锚点自动登记；库内还需在 `tools/scan_exprs.cpp`
-的 per-layer dry-run 里补一个 `BitLinear`，理由见 `AGENTS.md` §7——dry-run 是结构的主要来源）：
+**forward**（两处 `dsl::compute`；GPU 首次执行时由运行期 JIT 按纯结构 key 现编并写 `.nnk` 缓存，
+新层表达式**零登记**，见 `AGENTS.md` §7）：
 
 ```
 tau  = row_reduce_sum(|latent_w_|) * (1/in_features)                       // (out,1)
@@ -404,7 +404,7 @@ STE 训练：三值 MSE 14.207 → 0.000000、教师模式（含零）**1370/137
 其余一切算子入口遇到它走既有的 `unsupported precision` 错误路径。效果：
 
 `P == Precision::F32` / `P == Precision::F16` 的**二分支不需要逐个改成三分支**——
-它们本来就以 `NN_FAIL` 收尾；加上 §4.3 的构建期校验，用户永远看不到那条运行期错误。
+它们本来就以 `EX_FAIL` 收尾；加上 §4.3 的构建期校验，用户永远看不到那条运行期错误。
 这把"788 处分支"的爆炸半径压回到"一个原语 + 一处校验"。
 
 ### 4.7 序列化
@@ -469,10 +469,9 @@ MLP 路径（`build_mnist_mlp_model`）确实是 `model.add<Linear>(...)` 一条
    f16 存储"的需求由**精度预设 `--t1_58` = `profile_t1_58()`** 承接（§0 第 22 条），
    而不是把 `t1_58` 塞进 compute 帮助行 —— 预设是"整份 profile 的快捷方式"，与"哪个槽
    可以取三值"是两件事。
-2. **`scan_exprs` 的登记位置**：设计写"per-layer dry-run 补一个 `BitLinear`"；实现落在
-   **模型 pass**（新增一条 `param=T1_58` 的 MLP 用例）。理由：`BitLinear` 的真实使用路径是
-   MLP 工厂（`param=T1_58` → `BitLinear`），模型 pass 能一次覆盖 forward/backward/量化三段结构，
-   且与既有的"按运行期配置枚举变体"分工一致。实测 **91 → 96 条结构**、精度变体 130 → 135。
+2. **新层表达式零登记**：`BitLinear` 的表达式在 GPU 首次执行时由运行期 JIT 按纯结构 key
+   现编并写 `.nnk`（`AGENTS.md` §7），无需任何构建期收集或登记步骤；三段结构（τ 的 absmean
+   归约 / wq 的阈值 select / 去量化点积与 STE 累加）由 `t1_58_test` 的真实前反向覆盖。
 3. **非存储精度硬化扩到引擎与 DSL**：设计只规定 `check_precision_supported(T1_58)` 拒绝。
    实现额外在 `ComputeEngine::create_tensor`/`from_matrix`、`dsl::compute`/`compute_reduce`
    入口拒绝"非存储精度"，并修掉 Adam 用 `p_.param` 建更新量张量的隐患
@@ -490,7 +489,7 @@ MLP 路径（`build_mnist_mlp_model`）确实是 `model.add<Linear>(...)` 一条
 | 项 | 结果 |
 |---|---|
 | `t1_58_test`（CPU） | ALL PASSED：τ/wq 逐位、STE 三项梯度、f16 混合精度、规格往返、端到端 loss 0.981→0.025 |
-| `t1_58_test --gpu`（llvmpipe） | ALL PASSED，且 loss 轨迹与 CPU **逐位相同** ⇒ 5 条新结构确实命中 AOT 融合注册表 |
+| `t1_58_test --gpu`（llvmpipe） | ALL PASSED，且 loss 轨迹与 CPU **逐位相同** ⇒ 5 条新结构确实走通了融合路径（运行期 JIT 现编 + `.nnk` 缓存） |
 | `ctest` | 28 项（库内口径）；本机唯一不稳定项是**软件 Vulkan 的 teardown 段错**（`fused_gpu_test`），基线 worktree 实测同样复现，与本文无关 |
 | CLI 端到端 | `--precision-param t1_58 --arch mlp`：训练跑通（2000 样本 / 1 epoch → test_acc 77.98%）；`--resume` 正确还原 BitLinear；`--arch transformer + t1_58` 明确报错"层 PatchEmbedding 不支持 param=t1_58" |
 | `gui_cli_audit.py` | PASS（可行动问题 0）；GUI 只在 param 下拉加入 `t1_58` |
@@ -525,7 +524,7 @@ graph TB
     S --> S1["复合层自身（它自建的张量：token 嵌入 / RoPE 表）"]
     S --> S2["norm / 激活 / softmax / 位置编码"]
     L --> L1["BitLinear（4 投影 + fc1/fc2 + LM head）"]
-    P -. "未以三值模式构造却收到 T1_58<br/>→ fail-fast（不静默降级 f32）" .-> F["NN_UNWRAP 报错"]
+    P -. "未以三值模式构造却收到 T1_58<br/>→ fail-fast（不静默降级 f32）" .-> F["EX_UNWRAP 报错"]
 ```
 
 非三值入参（`param != T1_58`）时 `self == linear == 入参`（恒等）→ 既有路径零变化。
@@ -552,12 +551,10 @@ graph TB
   跨进程同序），从而把"profile 等价"与"训练噪声"分离 —— **注意** `text_train` 每个 epoch 用
   `std::random_device` 播种 shuffle 样本顺序（`src/text_train.cpp:1010/1053`），两次真实训练
   的权重并不可复现，用产物哈希判等价会得出假阴性。
-- `scan_exprs` 模型 pass 增加两条三值 GPT（`gpt_learned_gelu_ln_t1_58`、
-  `gpt_rope_relu2_rms_gqa_subln_tied_t1_58`）。**结构数不变（107 → 107）**：BitLinear 的三段
-  结构（τ 的 absmean 归约 / wq 的阈值 select / 去量化点积与 STE 累加）已由 MLP 用例登记。
-  保留它们的价值是**构建期 smoke test**：模型 pass 会真的把三值 GPT 构造 + 跑一遍 fwd/bwd，
-  上面那个 `ln_f_`/位置编码表的缺陷就是这里报出来的（`LearnedPositionEncoder: 初始化失败`
-  + `层 RMSNorm 不支持 param=t1_58`）。
+- 三值 GPT 的端到端用例（`gpt_learned_gelu_ln_t1_58`、`gpt_rope_relu2_rms_gqa_subln_tied_t1_58`）
+  作为 **smoke test**：真的把三值 GPT 构造 + 跑一遍 fwd/bwd，从而把"层不支持该精度槽"
+  （如 `层 RMSNorm 不支持 param=t1_58`）这类装配缺陷在首跑就暴露出来。结构由运行期 JIT 现编，
+  不涉及任何构建期登记。
 
 **验收（102 实测：Windows + LLVM clang 23 + 真实 GPU NVIDIA CMP 40HX）**：
 
@@ -650,10 +647,10 @@ BitLinear 只在 `latent_w_.write_epoch()` 变化时重算 τ/wq，`quantize_cal
 三值 + 2 ∈ {1,2,3}（**与 microsoft/BitNet `gpu/pack_weight.py` 的位宽/码值一致**；不采用
 其 CUDA interleave 置换，解码等价）。容器 = f32 张量（每元素 16 个权重，`bit_cast` 当
 原始字）→ **0.25 B/权重**（f16 稠密 2 B/权重，−87.5%）。新引擎原语
-`trit_pack` / `matmul_q` / `matmul_q_t`（op-level，**不进 DSL 注册表**，故无需 scan
+`trit_pack` / `matmul_q` / `matmul_q_t`（op-level，**不进 DSL 融合路径**，故无需任何
 登记），CPU 微内核 + GPU shader（f32 与 `-DNN_SHADER_F16=1` 两版；`matmul_q_t` 把反向
 的 dX 变成一趟 GEMM，顺带省掉 `dy_scaled` 中间量与一次 dispatch）。
-`supports_ternary_gemm()` 是能力位；未接的后端/设备自动退回 f16 稠密缓冲。
+打包是**唯一的权重缓冲形态**（训练与解码同一条路）：`BitLinear` 不查引擎能力，不支持的引擎在 `trit_pack`/`matmul_q` 处 fail-fast；`set_ternary_pack_enabled()` 仅作 A/B 与回退的强制开关（`AGENTS.md` §4.2 ③）。
 
 **⑤ 梯度缓冲（F2/L4）**：`BitLinear` 训练态在 `init_impl` 即 `ensure_grad_()`
 **预分配**梯度（惰性路径只兜底反序列化载入）；`TensorRef` 是成员引用 → 对优化器透明，
@@ -1054,6 +1051,10 @@ save/load 往返后 step 与未中断**逐位一致**（含 `t_` 计数器回滚
 
 ## 5. 分期与验收
 
+> **机制勘误**：本节已完成行里的 `scan_exprs` / dry-run / AOT 注册表登记项属**当时**的构建期
+> 实现——该收集链已整体删除，现行唯一路径 = 运行期 JIT 按纯结构 key 现编（`AGENTS.md` §7）。
+> 行内数字是当时的验收事实；机制描述按现行口径读。
+
 | 阶段 | 内容 | 落点 | 验收 |
 |---|---|---|---|
 | **P1 ✅（2026-10-10 落地）** 架构统一 + 功能正确<br>（**范围 = MLP 路径**，D5 建议③） | `Precision::T1_58`（含 R4 的序处理、tag 4、`check_precision_supported` 拒绝）；`PrecisionSet` + `Layer::precision_support()` + `init` 校验 + `layer_name()`；`BitLinear`（量化 forward + STE backward）；D3 的 (a)+(b)（§4.3.2）；`scan_exprs` 补 dry-run；spec 的 `weight_quant` 字段；2 个 CLI × 4 flag 的词法 + GUI + `gui_cli_audit` | `precision.hpp` / `compute_layer_base.hpp` / 新 `compute_layer_bitlinear.hpp` / `tools/scan_exprs.cpp` / `model_spec.hpp` / `src/*` / `gui.py` | ① 不兼容组合**初始化期报错**（含 `param=T1_58` + 普通 `Linear` 的反例用例）✅；② latent 权重的 STE 梯度 = 解析式（量化器不可微 → 不做数值 gradcheck，改与宿主参考逐项对拍）✅；③ CPU/GPU 各一个端到端小训练收敛（loss 0.981→0.025，两端逐位相同）✅；④ 既有 ctest 全绿（本机唯一不稳定 = 软件 Vulkan teardown）、L2 审计 0 ✅。**逐文件清单见 §7；逐条差异见 §4.9** |
@@ -1092,8 +1093,9 @@ save/load 往返后 step 与未中断**逐位一致**（含 `t_` 计数器回滚
   测试只能覆盖"latent 梯度 = STE 公式"，以及"量化输出逐位符合 τ 规则"。
 - **优化器状态必须留 f32**：`research/f16_weight_decay/REPORT.md` 已证 f16 状态会被舍入吃掉；
   三值训练同理，`optimizer` 槽不允许 `T1_58`（校验会拦）。
-- **注册表**：新层的表达式若没进 `scan_exprs` 的 dry-run，GPU 会以注册表 miss 暴露（主路径 JIT 兜底），
-  且离根因很远（AGENTS §7 已有先例）。
+- **无登记要求**：新层的表达式在 GPU 首次执行时由运行期 JIT 现编并落 `.nnk`（`AGENTS.md` §7）。
+  生成器不支持该形态时，错误在该结构的首跑处以明确文案暴露（`NNK_COMPILE_FAIL` 一类），
+  不会静默错值。
 
 **已裁定（2026-10-10）**
 
@@ -1132,7 +1134,7 @@ GPT 侧已于 **P1.5 落地**（§4.10），RAPT/ViT 仍拒绝（§4.10 边界�
 | 1 | `include/neuralnet.cpp/precision.hpp` | 加 `Precision::T1_58 = 4`；`precision_name` → `"t1_58"`；`precision_tag`/`precision_from_tag` 加 `4`；`precision_bytes` 返回 0 并注明"非存储精度，位宽由打包格式表达"；`check_precision_supported` 拒绝 `T1_58`；**把"序"从枚举值拆出**（`precision_rank()`，见 §4.1 R4） | ✅ 步骤 1 |
 | 2 | `include/neuralnet.cpp/compute_layer_base.hpp` | 加 `PrecisionSet` / `PrecisionSupport`（§4.2 骨架）；`virtual precision_support()` 默认 `{f16,f32}×4`；`virtual const char* layer_name()`；在 `Layer::init` NVI 内做校验（层名 + 槽位 + 取值 + 允许集合）；按 D3(b) 在已 init 时拒绝 `set_precision_profile` | ✅ 步骤 2（+ `layer_name()` 铺开在步骤 4） |
 | 3 | 新 `include/neuralnet.cpp/compute_layer_bitlinear.hpp` | `BitLinear`：`latent_w_`(f32) + `wq_`(f16 缓冲) + `tau_`((out,1) f32)；`forward` = `compute_reduce(row_reduce_sum(abs(W)))` → `select` 量化 → `matmul+row_broadcast(τ)`；`backward` = STE（`dX`/`dW_lat`/`db`，§4.4）；`precision_support()` = `param={T1_58}` 其余 `{f16,f32}`；`layer_name()` = `"BitLinear"` | ✅ 步骤 3 |
-| 4 | `tools/scan_exprs.cpp` | per-layer dry-run 补一个 `BitLinear`（否则 GPU 注册表 miss、主路径 JIT 兜底；dry-run 是结构的主要来源，见 `AGENTS.md` §7） | ✅ 步骤 3（落在**模型 pass**，见 §4.9-2；91 → 96 条结构） |
+| 4 | （无） | 新层表达式**零登记**：GPU 首次执行时运行期 JIT 现编并写 `.nnk`（`AGENTS.md` §7，无构建期收集/登记步骤） | ✅ 步骤 3（无需登记；三段结构由 `t1_58_test` 真实前反向覆盖，见 §4.9-2） |
 | 5 | `include/neuralnet.cpp/model_spec.hpp` + `model_serialization.hpp` | `ModelSpec` 加 `weight_quant`（`None`/`T1_58`，缺键 = `None`）；`save/load` 往返；`spec_summary` 与校验同步 | ✅ 步骤 3（KV 读写）+ 步骤 4（往返测试 [8]） |
 | 6 | `src/mnist_train.cpp`、`src/text_train.cpp` | `parse_precision` 接受 `t1_58`（**无别名**）；帮助行写明 `t1_58`（实现期细化为只挂 param 行，见 §4.9-1）；删掉 `mnist_train:678` 的冗余 `set_precision_profile`（D3(a) 的连带） | ✅ 步骤 2（删冗余）+ 步骤 4 |
 | 7 | `gui.py` + `bench/gui_cli_audit.py` | 参数精度下拉加 `"t1_58"`（实现期拆成 `PRECISION_PARAM_OPTIONS`，只挂 param 行）；审计脚本跑一遍确认仍退 0（只加**取值**、不加 flag，flag 面无变化） | ✅ 步骤 4 |
@@ -1212,15 +1214,16 @@ flowchart LR
         DYE --> DB
     end
 
-    subgraph AOT["AOT 注册表（GPU）"]
-        S["scan_exprs 模型 pass<br/>param=T1_58 的 MLP 用例"]
-        G["fused_registry.hpp<br/>91 → 96 条结构 / 130 → 135 变体"]
-        S --> G
+    subgraph AOT["运行期 JIT（GPU）"]
+        S[".nnk 缓存<br/>按纯结构 key 查找"]
+        G["kernelgen 现编 SPIR-V<br/>miss 时一次性成本"]
+        S -->|"miss"| G
+        G -->|"写回"| S
     end
-    RU -.->|"登记结构"| S
-    SEL -.->|"登记结构"| S
-    MM -.->|"登记结构"| S
-    DW -.->|"登记结构"| S
+    RU -.->|"首跑现编"| S
+    SEL -.->|"首跑现编"| S
+    MM -.->|"首跑现编"| S
+    DW -.->|"首跑现编"| S
 ```
 
 ### 8.3 与 f16 的关系（两条正交的腿）
@@ -1259,7 +1262,7 @@ graph LR
 | 0 | `构建解阻` | `examples/` 已被删除但 CMake 样例块仍引用旧路径 → 加存在性守卫（否则「Vulkan + `NN_ENABLE_TESTS=ON`」配置期即失败，无法跑 ctest） |
 | 1 | `P1-步骤1` | `Precision::T1_58` 进枚举 + 提升序与枚举值解耦（`precision_rank()`）+ tag 4 + `check_precision_supported` 拒绝 |
 | 2 | `P1-步骤2` | `PrecisionSet`/`PrecisionSupport` + `Layer::layer_name()` + `init` 能力校验 + D3(a)/(b)（复合层 profile 下传 + init 后不可变；删 `mnist_train` 冗余注入） |
-| 3 | `P1-步骤3` | `BitLinear` 层 + MLP 工厂接线 + `ModelSpec.weight_quant` + `scan_exprs` 模型 pass + 三处"非存储精度"硬化（引擎/DSL/优化器） + `t1_58_test`[1–7] |
+| 3 | `P1-步骤3` | `BitLinear` 层 + MLP 工厂接线 + `ModelSpec.weight_quant` + 三处"非存储精度"硬化（引擎/DSL/优化器） + `t1_58_test`[1–7] |
 | 4 | `P1-步骤4` | CLI/GUI 接入 `t1_58`（param 行）+ `gui_cli_audit` PASS + 规格往返测试 [8] + 层名铺开 |
 | 5 | `P1-步骤5` | 本文（状态/差异/清单/架构图）+ `AGENTS.md` §3/§4/§11/§12 + `docs/usage/03` 精度表 + `docs/history/history.md` 条目 |
 

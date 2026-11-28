@@ -1,6 +1,6 @@
 # 算子融合（Operator Fusion）—— 显存下探与手写算子收敛为 IR 融合
 
-> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history.md`](../history/history.md)。
+> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
 > **状态**：现行。
 
 > 本文记录算子融合的**当前形态与设计约束**：一期（M1-M7）建立归约语义 IR 与注意力 / 稀疏 CE 的融合结构，二期（S1-S7）把 **matmul 纳入 IR 融合**，让手写融合原语收敛为 IR 表达——**一期的手写融合原语（M4-M6）已不存在，其结构一律由 IR / fold 承载**。两期服务同一目标：减少 GPT+Vulkan 训练显存，同时严格遵循分层铁律。
@@ -313,7 +313,7 @@ kernelgen；kernelgen 不可用且缓存 miss 时按项目"GPU 硬报错、不�
 
 - **固定 DSL 折叠求值顺序**：`Binary`/`Select::to_spec` 先求值操作数到局部变量再 `add_instr`——C++ 函数实参求值顺序未指定，直接 `add_instr(op, l.to_spec(b), r.to_spec(b))` 会让 views/inputs 登记顺序随编译器漂移，破坏 key 跨编译器稳定性。
 - 归约指令源允许引用更早归约结果（转递依赖），按指令序预计算。
-- 含归约的表达式若结构未被生成器覆盖 → `eval_expr` 注册表 miss 硬报错（JIT 未接线，不降级）。
+- 含归约的表达式若结构未被生成器覆盖 → 运行期 JIT 按纯结构 key 现编并写 `.nnk`（无构建期注册表可查）；生成器确实不支持该形态时 `eval_expr` 硬报错，不静默降级。
 
 **归约融合**：
 
@@ -332,9 +332,9 @@ kernelgen；kernelgen 不可用且缓存 miss 时按项目"GPU 硬报错、不�
 2. `glsl_gen` 把这两个参数作为 push constant `vpN` 槽读取。
 3. 生成阶段/`vk_backend` 记录并传递 vp 槽数（FusedShader 带 `view_param_count`）。
 4. `GpuEngine::eval_expr`/`eval_expr_reduce` 按实际 spec 提取 vp 参数（`expr_spec_runtime_view_params`）传入 dispatch。
-5. 注册表未命中主路径走运行期 JIT 兜底。
+5. `.nnk` 缓存未命中即运行期 JIT 现编（唯一路径，无构建期登记步骤）。
 
-**效果（当前）**：注册表不随 d_k 穷举（RoPE 的 4×dk 去重为同构）；`expr_gpu_test` 用 d_k ∈ {16, 40, 64, 96, 128}（含非 2 的幂）全部命中同一 shader，err≤1.2e-7。零额外显存。matmul 段的 `k`/`batch` 与 `rparam` 运行时标量采用同样的形状无关处理。
+**效果（当前）**：kernel 结构不随 d_k 穷举（RoPE 的 4×dk 去重为同构）；`expr_gpu_test` 用 d_k ∈ {16, 40, 64, 96, 128}（含非 2 的幂）全部命中同一 shader，err≤1.2e-7。零额外显存。matmul 段的 `k`/`batch` 与 `rparam` 运行时标量采用同样的形状无关处理。
 
 ### 运行期 operand layout：matmul 转置
 

@@ -1,6 +1,7 @@
 # 算法参考：Layer / Loss / Optimizer
 
 > **读者**：想了解本库架构/性能/算法的读者（调用者视角的总览）。总索引见 [`../README.md`](../README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：每个 Layer / Loss / Optimizer 的公式都只用 `nn::dsl` 表达式 + 少量结构原语（matmul / 归约 / 扫描 / 数据搬运）表达，本文逐条给出数学定义与对应的 DSL 写法；优化器名单以 `kOptimizerTable` 查表为唯一真源。
 > **状态**：现行。
 本文档详细解析 neuralnet.cpp 中每个计算组件的数学原理、实现细节和引擎原语分解。
 
@@ -377,7 +378,8 @@ loss      = −(1/batch) Σ target · log_sm
 ## Optimizer 篇
 
 > **实现方式**：优化器全部用 `dsl::compute` / `dsl::compute_into`（`compute_optimizer.hpp`），
-> 一次表达式 = 一条融合 kernel；逐元素计算不走 eager 原语——引擎只提供 52 个 virtual 方法，
+> 一次表达式 = 一条融合 kernel；逐元素计算不走 eager 原语——引擎的 virtual 方法数随接口演进，
+> **以 `bench/doc_inventory.ps1` 的实测输出为准**（不在文档写死计数），
 > 逐元素/广播/条件选择一律经表达式 DSL 执行。
 > 下面每条 "DSL 表达式" 即 `step()` 里的真实写法（`leaf` = 输入张量，`rparam` = 标量常量）。
 
@@ -515,6 +517,15 @@ X   ← dsl::compute_into(engine,                                        // X = 
 
 **参数：** `lr`, `momentum=0.95`, `nesterov=true`, `ns_steps=5`, `ns_eps=1e-7`
 
+### 6. AdamWQuant / AdamWInt8 — 量化状态 AdamW
+
+数学与 AdamW 同构（逐行有界尺度 + 行归一），差在**优化器状态的存储形态**：
+`AdamWQuant` 把 m/v 存成 f16 + 逐行尺度（4 B/权重），`AdamWInt8` 存成 int8 打包字
+（~2 B/权重）。int8 版走引擎领域原语 `quantized_adamw_step`（单 kernel 完成
+解码 → 更新 → 编码 → 参数更新，打包状态 DSL 读不了）；数值不变量 = `v̂` 下限取量化
+步长 `sv/127`。打包布局见抽象层 `int8_pack.hpp`，显存账与验收见
+[`../internal/21-quantized-weights.md`](../internal/21-quantized-weights.md) §4.18–§4.19。
+
 ---
 
 ## Optimizer 工厂函数
@@ -524,14 +535,22 @@ auto optimizer = nn::create_optimizer(
     name, engine, params, grads, lr, weight_decay);
 ```
 
+`name` 的合法集合 = `kOptimizerTable`（`compute_optimizer.hpp`）的 `name` 列；运行期可查
+`nn::optimizer_names()` / `nn::find_optimizer(name)`（未知名 `find_optimizer` 返回 `nullptr`，
+`create_optimizer` 返回空指针，由调用方报错——不静默降级）。
+
 | `name` | 创建的优化器 | 额外参数 |
 |--------|-------------|----------|
 | `"sgd"` | `SGD` | — |
 | `"sgd_momentum"` | `SGDWithMomentum` | — |
 | `"adam"` | `Adam` | — |
 | `"adamw"` | `AdamW` | `weight_decay` |
+| `"adamwquant"` | `AdamWQuant`（f16 状态 + 逐行有界尺度） | `weight_decay` |
+| `"adamwint8"` | `AdamWInt8`（int8 打包状态 + 逐行有界尺度） | `weight_decay` |
 | `"muon"` | `Muon` | — |
-| 默认 | `Adam` | — |
+
+CLI / `TrainingConfig` 的默认值是 `"adam"`（`cli/cli_train_common.hpp`；`TrainingSession` 的
+`TrainingConfig` 默认 `"adamw"`）。
 
 ---
 

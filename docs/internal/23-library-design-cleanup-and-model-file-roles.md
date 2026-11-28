@@ -1,6 +1,6 @@
 # 库级违规设计清理：模型文件角色（`.nnmodel` / `.nnckpt`）· 参数形态协议 · 引擎能力体系
 
-> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history.md`](../history/history.md)。
+> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
 > **状态**：现行。
 
 > **状态：已实施（2026-10-11）**。三轮裁决已汇总于 §0；本文件记录**全库审查取证**与**设计**，
@@ -242,7 +242,7 @@ virtual Result<void>      import_param(std::size_t index, const ParamEntry& entr
                        bool native_f16_move, native_f16_reduce, fused_prec_variant,
                             ternary_gemm, int8_dot, int8_dot_accelerated;  // init 期已解析的事实
                        std::string text() const; };                 // 稳定、可机读的一行式摘要
-   [[nodiscard]] EngineInfo EngineInfo_() const;   // 唯一对外通道（只读缓存，不做工作）
+   [[nodiscard]] EngineInfo describe() const;      // 唯一对外通道（只读缓存，不做工作）
    ```
    —— 它**只披露**事实，**禁止**用于选路（选路必须走内部谓词）。
 
@@ -330,7 +330,7 @@ virtual Result<void>      import_param(std::size_t index, const ParamEntry& entr
 ## 3. 待裁决（剩余）
 
 1. **`EngineInfo` 的形态**：结构体 + `text()` 摘要（本稿建议）／只给稳定文本／其它？
-   以及它的**命名**（`EngineInfo_()` 与既有 `*_` 私有约定冲突，需要另定，如 `describe()`）。
+   以及它的**命名**（已定为 `describe()`——避开既有 `*_` 私有约定）。
 2. **`.nnmodel` 是否也保留 latent**：我建议**不保留**（那是 `.nnckpt` 的职责；否则又变成"一个文件
    两种东西"）。若你希望"仅推理但可微调"，请给出口径。
 3. **旧 `.bin` 的迁移**：只"读旧写新"（本稿建议）／提供一次性转换工具／`.bin` 直接不再被识别？

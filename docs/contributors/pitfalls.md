@@ -11,7 +11,7 @@
 
 | 级别 | 数量 | 特征 | 典型案例 |
 |------|------|------|----------|
-| 灾难级 | 5 | 数据损坏 / 设备永久失效 / 训练白费数小时 | GPT 布局混用、GPU-resident 10% 正确率、融合吞持久输出 |
+| 灾难级 | 6 | 数据损坏 / 设备永久失效 / 训练白费数小时 | GPT 布局混用、GPU-resident 10% 正确率、融合吞持久输出 |
 | 高危 | 6 | 内存爆炸 / 崩溃 / 断言失败 | BPE 60-80GB、reshape 视图断言 |
 | 中危 | 14 | 结果偏差 / 性能退化 / 并行不确定 | BPE 迭代序泄漏、one-hot 3.2GB、scatter_add 非确定性 |
 | 低危 | 15+ | 构建失败 / UI 异常 / 兼容性 | CRLF、MSVC 编译器版本、tkinter 保留属性 |
@@ -211,7 +211,7 @@
   has_mm ? 5 : 2`），并在代码里写清"必须与生成器 PC 声明逐形态一致"。
 - **回归覆盖**：`fused_gpu_test::run_reduce_consts`（并入 `expr_gpu_test`）对
   `col_reduce_sum(select(x == col_broadcast(mx), 1, 0))` 做 CPU/GPU 对比，
-  并列数期望 {2,1,4}；对应 dry-run 在 `tools/scan_exprs.cpp`。
+  并列数期望 {2,1,4}。
 - **教训**：① "CPU 对、GPU 错" 的 bug 要**先打印生成的 GLSL/IR**再猜成因——跳过这步先写
   规避方案是这类问题最常见的弯路；② 融合 shader 的
   **push-constant 布局是生成器与打包器的隐式契约**，任何"按形态分支"的长度计算都
@@ -273,18 +273,16 @@
   （`grouped_reduce_max(x, R)`、`row_broadcast(v)` 这类只登记 view/input、不产生指令的
   节点）时，折叠出的 `ExprSpec` 指令表为空 → `validate_expr_spec` 直接拒绝。而 CPU 走
   编译期模板求值**根本不做这项校验** → 同一份表达式 CPU 合法、GPU 非法，校验集合不对称。
-- **为什么测试没拦住（三层盲区）**：① ctest 的 `cnn_test` 不带 `--gpu`，CNN 从不在 GPU 上跑；
-  ② `scan_exprs` 的 Conv/MaxPool dry-run 用 `(void)` 调用，校验错误被静默吞掉、结构也没登记，
-  构建照常通过；③ 生成器 `expr_glsl_gen` 假定 `instrs.back()` 非空，根本没有 view 根的代码路径。
+- **为什么测试没拦住（两层盲区）**：① ctest 的 `cnn_test` 不带 `--gpu`，CNN 从不在 GPU 上跑；
+  ② 生成器 `expr_glsl_gen` 假定 `instrs.back()` 非空，根本没有 view 根的代码路径。
 - **修法**：与 RAPT 既有先例一致——根视图与一个**运行时 0** 相加
   （`grouped_reduce_max(x, R) + dsl::rparam(Scalar{0})`）：rparam 编译期不可被常量折叠，
-  表达式合法、语义不变，且 rparam 的值不进 `expr_spec_key`（注册表不受影响）。
-- **防复发**：① 扫描模式下 `validate_expr_spec` 失败即硬退出（`dsl::scan_reject` →
-  `std::_Exit(3)`），把这类错误从 GPU 运行期前移到**构建期**；② `scan_exprs` 的
-  Conv/MaxPool dry-run 改为显式检查返回值（同 MHA 段）；③ ctest 新增 `cnn_test_gpu`
-  （`cnn_test --gpu`，无 Vulkan 时返回 77 = SKIP），GPU 侧 CNN 进入默认测试集。
+  表达式合法、语义不变，且 rparam 的值不进 `expr_spec_key`（结构键不受影响）。
+- **防复发**：① 层内表达式写完后**必跑一次 GPU 用例**——`validate_expr_spec` 只在 GPU 侧执行，
+  CPU 模板路径不校验，CPU 绿不作数；② ctest 已注册 `cnn_test_gpu`（= `cnn_test --gpu`，
+  无 Vulkan 时按 77 = SKIP），GPU 侧 CNN 在默认测试集里。
 - **教训**：**"CPU 测试通过"不覆盖 GPU 的校验/分发路径**——凡两条求值路径的校验集合
-  不对称（GPU/scan 校验、CPU 模板不校验），测试必须两侧都跑，否则非法结构只会在
+  不对称（GPU 侧校验、CPU 模板不校验），测试必须两侧都跑，否则非法结构只会在
   GPU 运行期以莫名其妙的报错现身。
 
 ### 4.14 layer_bench --layer 模式 GPU 计时 = 入队时间（InferenceScope 不等 fence）
@@ -314,7 +312,7 @@
 | QProcess `self._proc` 在 start() 后才赋值，启动瞬间输出丢失 | GUI | `self._proc` 必须在 `proc.start()` **前**赋值 |
 | `_feed` 残留重复 `self._current += ch`，逐字符翻倍 | GUI | 编辑前先读一遍旧代码 |
 | QSettings Windows 读回字符串需按参数 kind 强转 | GUI | `cli.coerce_values` 统一处理 |
-| 构建工具（scan_exprs）失败路径用 `std::abort()` → SIGABRT handler 里做 stacktrace 分配，线程池 worker 存活时**卡死不退出**，ninja 构建挂死到超时 | 构建 | 本工具是构建步骤：失败路径用 `std::_Exit(非零码)`（不碰信号处理器/堆），别用 abort |
+| 构建期工具的失败路径用 `std::abort()` → SIGABRT handler 里做 stacktrace 分配，线程池 worker 存活时**卡死不退出**，ninja 构建挂死到超时 | 构建 | 构建步骤里的工具：失败路径用 `std::_Exit(非零码)`（不碰信号处理器/堆），别用 abort |
 | `gui.py infer_gpu_var` 字符串恒真，恒传 `--gpu` | GUI | 字符串判真 ≠ 布尔判真 |
 | `_connect_deps` 只扫可见参数，隐藏参数依赖不连接 | GUI | 依赖扫描必须覆盖**全部**参数 |
 | Gradio `gr.Sketchpad` 输入是 dict，PIL composite 是对象非路径 | GUI | `_to_gray()` 兼容 dict/PIL/路径/图层 |
@@ -325,7 +323,7 @@
 | C++ CharBPETokenizer 对中文仍是 UNK | 分词器 | 字节级 BPE 拆中文字节，须改 encode 或换 charbpe |
 | tokenizer_infer 预览截断产生半个 UTF-8 字符（终端 ``） | 分词器 | 按完整字符（首字节宽 1/2/3/4）截断 |
 | Windows CRT `abort()` 弹**模态**"abort() has been called"对话框（GUI 弹窗不进 stdout/stderr → 日志/审计全看不见，ctest/脚本卡死等人点；实测 `error_macro_test` 的 abort 负例子进程弹框） | 工程 | abort 落点（`exstl/errors.hpp` `fail_abort`）终止前 `_set_abort_behavior(0, _WRITE_ABORT_MSG\|_CALL_REPORTFAULT)` + `_set_error_mode(_OUT_TO_STDERR)`——错误信息本就打 stderr，abort 恒为"打印后立即终止"；**弹窗类报错 grep 不到，只能靠人眼/截图**，遇到"测试全绿但用户看到报错"先想 GUI 弹窗 |
-| **跨时段 GPU 设备计时不可比**：同二进制同 shader（注册表内容跨时段不变证实）的 CE 3 kernel 会话早期测 13.2 ms/step、晚期稳定 5.93 ms/step（2.2×），同时段非 CE kernel 一致 ⇒ 非时钟/热；对照混入过的假设有模型形状（`--d-model` 默认 vs 显式）与精度变体分派（`--f16`）——均已排除仍无法归因（P4 实测） | 性能测量 | **性能数字只认同窗交错测量**（新旧二进制交替跑、或同窗多复测）；跨时段对比必须先用同窗复测证明口径稳定，否则差异可能是机器状态漂移而非代码收益 |
+| **跨时段 GPU 设备计时不可比**：同二进制同 shader（`.nnk` 缓存内容跨时段不变证实）的 CE 3 kernel 会话早期测 13.2 ms/step、晚期稳定 5.93 ms/step（2.2×），同时段非 CE kernel 一致 ⇒ 非时钟/热；对照混入过的假设有模型形状（`--d-model` 默认 vs 显式）与精度变体分派（`--f16`）——均已排除仍无法归因（P4 实测） | 性能测量 | **性能数字只认同窗交错测量**（新旧二进制交替跑、或同窗多复测）；跨时段对比必须先用同窗复测证明口径稳定，否则差异可能是机器状态漂移而非代码收益 |
 | 模型/词表等训练产物进 git（204MB 数据集） | 工程 | .gitignore 只留源码，产物一律忽略 |
 
 ---
@@ -395,14 +393,14 @@ GPU-resident 单算子对、链式错；attn batch=1 对、batch=2 错；gradche
 - [ ] 参数/梯度注册、`extra_state()`（BatchNorm 的 running 统计）
 - [ ] 序列化：model_spec 新字段走 `apply_spec_version_defaults` 版本默认表
 - [ ] 推理模式：`set_training(false)` 路径（batch=1 场景必须正确）
-- [ ] 新内联表达式：进 `scan_exprs` 对应 dry-run（漏登记 = GPU 注册表 miss，主路径 JIT 兜底）；根节点不得是**裸视图**（空指令表只有 GPU 报错，见 §4.13）
+- [ ] 新内联表达式：**零登记**——GPU 首次执行时按结构 key 运行期现编并写 `.nnk` 缓存（`nn::model_warmup()` 可预热），无需改任何构建期清单；根节点不得是**裸视图**（空指令表只有 GPU 报错，见 §4.13）
 
 ### 修改 GPU 相关
 - [ ] batch 模式：录制期引用的张量存活到 end_batch 之后
 - [ ] TDR：DEVICE_LOST 保存 checkpoint 退出；TIMEOUT 的"减半 batch 重试"**尚未实现**（无任何 CLI 配置，勿声称支持），需要时按此方向补
 - [ ] 双份状态：新增任何 CPU/GPU 双份张量状态时，同步点收敛到单一方法并配 invalidate 测试（旧影子一致性机制已随 GPU-resident 路径移除，勿重新引入分散同步；见 §4.4/模式 A）
 - [ ] 内存预算：矩阵尺寸 × 4B × 张量个数，超 staging 走分块
-- [ ] 校验集合不对称：ExprSpec 校验只在 GPU/scan 路径（CPU 模板路径不校验）→ 新表达式必须跑 GPU 用例（如 `cnn_test --gpu`），CPU 绿不作数（§4.13）
+- [ ] 校验集合不对称：ExprSpec 校验只在 GPU 路径（CPU 模板路径不校验）→ 新表达式必须跑 GPU 用例（如 `cnn_test --gpu`），CPU 绿不作数（§4.13）
 - [ ] **录制段内持久状态写入**（优化器 m/v、running 统计、断点状态等图外句柄）一律 `compute_into`，**禁止 `compute` + `move` 接收**——单输出融合会把 `compute+move` 的输出内联吞掉，读未初始化内存（§2.6/模式 I）；融合器对 `dst_id != 0` 成员已强制不拼接为非尾，新写录制代码不要绕过该保护；改录制/融合相关代码后跑 full-f16（`f16_precision_test` 的 `test_full_f16_training`）确认 NaN 未回归
 
 ### 修改 BPE/Tokenizer

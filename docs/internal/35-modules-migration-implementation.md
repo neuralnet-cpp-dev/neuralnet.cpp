@@ -1,6 +1,8 @@
 # 35 · src/ 全量 import 化与 AOT 收集 → JIT 预热 实施文档
 
-> 状态：**方案已评审，待执行**。目标读者：实施者（人或 agent）。本文档自包含，可脱离会话上下文直接照做。
+> **读者**：实施者（人或 agent）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：P0–P6 模块迁移实施文档（D1–D9 裁定 + 验收门 A–G）——**已执行完毕**，配套妥协台账 = [`36-compromise-ledger.md`](36-compromise-ledger.md)（全表已清零）。
+> **状态**：已归档（方案已执行；当前模块构建口径见 `AGENTS.md` §2/§3，过程见 `docs/history/history.md`）。本文档自包含，保留为实施步骤的时点记录。
 > 关联文档：`research/modules-import-nn/README.md`（研究与证伪记录）、`docs/internal/33-kernel-cache-and-engine-decouple.md`（JIT/缓存设计）、`docs/development/01-cmake-integration.md`（模块接入）、`AGENTS.md`（能力总览与铁律）。
 
 ---
@@ -46,7 +48,7 @@ error: module file '.../nn.tokenizer.pcm' cannot be loaded due to a configuratio
 ### 1.2 范围外（明确不改）
 
 - `tests/`、`tools/`、`bench/`、`examples/`（含 downstream 独立工程）：继续 `#include <neuralnet.cpp/nn.hpp>`，门面 `neuralnet::nn` 不动。
-- 库头文件内部的宏用法（`NN_TRY` 密集出现在 `compute_layer_rapt.hpp` 等）：头只被模块 GMF 文本包含，宏在模块 TU 内部合法，**零改动**。
+- 库头文件内部的宏用法（`EX_TRY` 密集出现在 `compute_layer_rapt.hpp` 等）：头只被模块 GMF 文本包含，宏在模块 TU 内部合法，**零改动**。
 - `CMAKE_CXX_SCAN_FOR_MODULES OFF`（L58-L67）与显式 BMI 自定义命令：维持（约 200 个非模块 TU 零扫描的成本决策）。
 - `NN_TEST_COUNTER` 钩子（22 个测试文件 `#define` 后 include `src/test_common.hpp`）：本地头文本 include，不受禁令影响。
 
@@ -68,13 +70,13 @@ error: module file '.../nn.tokenizer.pcm' cannot be loaded due to a configuratio
 - 宏不可随模块导出（C++ 标准）：`modules/nn.core.cpp` L5-L7 明注。
 - `core_errors.hpp` / `core_assert.hpp` 位于 submodule `engine/abstraction/include/neuralnet.cpp/`（L487-L490 的 `NN_ABST_INC`）。
 - 语义（依 `docs/development/02` L86-L122）：
-  - `NN_TRY(expr)` / `NN_TRY(decl, expr)`：失败 **从当前函数 early-return** `std::unexpected`（带值传播）——**函数无法替代**；
-  - `NN_TRY_MSG(decl, "ctx", expr)`：同上带语境；`NN_TRY_CHECK(x)`：检查已声明变量（副作用表达式会重复求值）；
-  - `NN_UNWRAP(expr[, "ctx"])`：失败打印 file:line 后 abort，成功返回解包值（可函数化）；
-  - `NN_EXIT(expr, code[, "ctx"])`：失败打印后 `exit(code)`（可函数化；测试用 77=SKIP）；
-  - `NN_FAIL("msg")` = `return std::unexpected(Error{...})`；`NN_ASSERT` Debug-only、NDEBUG 空展开（**天然依赖预处理器**）；`NN_ASSERT_ALWAYS`/`NN_FATAL` 无条件终止。
-  - `NN_UNWRAP/NN_EXIT` 依赖 `NN_DETAIL_PICK2/3` 参数计数分发（L97-L108）。
-- `src/` 宏使用规模：约 65 个文件、~180 处（`NN_EXIT` ~60、`NN_TRY*` ~70、`NN_UNWRAP` ~15、断言 ~30、`NN_FAIL` 若干）。
+  - `EX_TRY(expr)` / `EX_TRY(decl, expr)`：失败 **从当前函数 early-return** `std::unexpected`（带值传播）——**函数无法替代**；
+  - `EX_TRY_MSG(decl, "ctx", expr)`：同上带语境；`EX_TRY_CHECK(x)`：检查已声明变量（副作用表达式会重复求值）；
+  - `EX_UNWRAP(expr[, "ctx"])`：失败打印 file:line 后 abort，成功返回解包值（可函数化）；
+  - `EX_EXIT(expr, code[, "ctx"])`：失败打印后 `exit(code)`（可函数化；测试用 77=SKIP）；
+  - `EX_FAIL("msg")` = `return std::unexpected(Error{...})`；`EX_ASSERT` Debug-only、NDEBUG 空展开（**天然依赖预处理器**）；`EX_ASSERT_ALWAYS`/`EX_FATAL` 无条件终止。
+  - `EX_UNWRAP/EX_EXIT` 依赖 `EX_DETAIL_PICK2/3` 参数计数分发（L97-L108）。
+- `src/` 宏使用规模：约 65 个文件、~180 处（`EX_EXIT` ~60、`EX_TRY*` ~70、`EX_UNWRAP` ~15、断言 ~30、`EX_FAIL` 若干）。
 - 显式 include 宏头的文件（`src/`）：`core_errors.hpp` × 7（`dataset_gen`、`tokenizer_train`、`tokenizer_infer`、`dataset_convert`、`run_driver_test`、`batch_source_test`、`error_macro_test`）；`core_assert.hpp` × 1（`assert_test`）。
 
 ### 2.3 模块与构建现状
@@ -107,7 +109,7 @@ error: module file '.../nn.tokenizer.pcm' cannot be loaded due to a configuratio
 |---|------|----------------|
 | D1 | **BMI 命令 = 目标编译命令镜像**，公共选项提取单一真源变量 | 否决「只补 `-pthread` 最小修」：其余 5 处差异（尤其工具链 flags 缺失）是同类隐患 |
 | D2 | **无编译器识别**：删 `NN_ENABLE_MODULES`/`NN_MODULES_ENABLED`，模块构建无条件；非模块编译器构建直接失败 | 用户定调。BMI 姿势保持 Clang/GNU 驱动（`--precompile`、`-fmodule-file=`）不分叉 |
-| D3 | **宏岛头**：宏段拆到**不带 `neuralnet.cpp/` 前缀**的 `engine/abstraction/include/nn_error_macros.hpp`，`core_errors.hpp`/`core_assert.hpp` include 它（库内单一真源、零改动）；src/ 消费方 include 该头 + `import nn.*` | 否决「宏全函数化」：`NN_TRY*` 是 early-return（~70 处逐点改写、函数替代不了）、`NN_ASSERT` 的 NDEBUG 语义天然要预处理器；函数化无法零改写达标 |
+| D3 | **宏岛头**：宏段拆到**不带 `neuralnet.cpp/` 前缀**的 `engine/abstraction/include/nn_error_macros.hpp`，`core_errors.hpp`/`core_assert.hpp` include 它（库内单一真源、零改动）；src/ 消费方 include 该头 + `import nn.*` | 否决「宏全函数化」：`EX_TRY*` 是 early-return（~70 处逐点改写、函数替代不了）、`EX_ASSERT` 的 NDEBUG 语义天然要预处理器；函数化无法零改写达标 |
 | D4 | **AOT 收集链直接删除、不留开关**（`scan_exprs`、`fused_registry.hpp` 生成、`NN_EXPR_SCAN` 分支、`nn_enable_gpu_fusion()`、depfile/glslc 扫描步） | 与 D2「不保留开关」一致；`docs/internal/33` L125-L131 已给出可拆清单。若 P3 验证门失败，仅在那四个入口局部补救，不恢复全链 |
 | D5 | **预热双入口**：① 运行期 `model_warmup()` 接线进 GPU 训练/推理入口（含 `--no-warmup` 逃生阀）；② 构建期新增 `nn_warmup` 目标（常用 layer × 代表性 shape 过 GPU forward，产物 `kernels.nnk` 落 `NN_KERNEL_CACHE_DIR`，随发布物分发） | 用户提出的两种做法都做：①消除人工遗漏，②消除冷启动 JIT 与部署环境对 kernelgen 的首跑依赖 |
 | D6 | **`NN_STRICT_CLOSED_WORLD` 语义重定义**为「只用预生成缓存、miss 即报错」；默认 OFF 不变。实现时若代码形态不允许则删除该开关。**裁定：该开关不存在，不保留旧行为兼容** | 闭合世界随 AOT 注册表一起失去对象，保留旧语义等于不可用 |
@@ -161,7 +163,7 @@ error: module file '.../nn.tokenizer.pcm' cannot be loaded due to a configuratio
 
 ### P2 · 宏岛头
 
-1. 在 `engine/abstraction/include/` 下**新建 `nn_error_macros.hpp`**（**不在** `neuralnet.cpp/` 子树）：从 `core_errors.hpp` 迁出宏段（`NN_TRY`/`NN_TRY_MSG`/`NN_TRY_CHECK`/`NN_UNWRAP`/`NN_EXIT`/`NN_FAIL`/`NN_DETAIL_*`），从 `core_assert.hpp` 迁出（`NN_ASSERT`/`NN_ASSERT_ALWAYS`/`NN_FATAL` 等），视 `src/` 实际使用补 `NN_VECTORIZE_PRAGMA` 等。
+1. 在 `engine/abstraction/include/` 下**新建 `nn_error_macros.hpp`**（**不在** `neuralnet.cpp/` 子树）：从 `core_errors.hpp` 迁出宏段（`EX_TRY`/`EX_TRY_MSG`/`EX_TRY_CHECK`/`EX_UNWRAP`/`EX_EXIT`/`EX_FAIL`/`EX_DETAIL_*`），从 `core_assert.hpp` 迁出（`EX_ASSERT`/`EX_ASSERT_ALWAYS`/`EX_FATAL` 等），视 `src/` 实际使用补 `NN_VECTORIZE_PRAGMA` 等。
 2. `core_errors.hpp`/`core_assert.hpp` 改为 `#include "nn_error_macros.hpp"` + 保留原声明 → **库内宏单一真源、模块 GMF 与所有头用法零改动**。
 3. `src/` 侧：7 个 include `core_errors.hpp` 的文件、`assert_test.cpp`、以及所有使用宏但宏将不可见的文件（~65 个，枚举命令见附录 A）显式补 `#include <nn_error_macros.hpp>`（include 路径经 `nn_core` 的 `engine/abstraction/include` 已覆盖，无需加 `-I`）。
 4. 验证（**验收门 C**）：
@@ -178,7 +180,7 @@ error: module file '.../nn.tokenizer.pcm' cannot be loaded due to a configuratio
 4. `src/expr_fuse_shapes.hpp:7` 注释与 `NN_TEST_COUNTER` 无关、与 dry-run 相关逻辑（实施时按其实际内容处置，保持 import 化一致）。
 
 **接入预热**（D5）：
-5. 运行期：在 GPU 训练/推理入口（`text_train`、`mnist_train`、`text_infer`、`mnist_infer`，及确认有 GPU engine 创建的其他 app）engine 创建后调用 `model_warmup()`；失败经 `Result` 返回，调用方 `NN_TRY_MSG(..., "预热失败", ...)` 上抛（`9672023`）；CLI 加 `--no-warmup` 逃生阀（cli 头按现有 flag 模式新增）。
+5. 运行期：在 GPU 训练/推理入口（`text_train`、`mnist_train`、`text_infer`、`mnist_infer`，及确认有 GPU engine 创建的其他 app）engine 创建后调用 `model_warmup()`；失败经 `Result` 返回，调用方 `EX_TRY_MSG(..., "预热失败", ...)` 上抛；CLI 加 `--no-warmup` 逃生阀（cli 头按现有 flag 模式新增）。
 6. 构建期：新增 `nn_warmup` 可执行目标（`nn_add_executable` + `nn_use_modules`），内容：常用 layer × 代表性 shape 序列过一遍 GPU forward，写 `kernels.nnk` 至 `NN_KERNEL_CACHE_DIR`（输出到 build 目录并在发布脚本中随产物分发）。它同时充当入口②的“编译目标预热”（用户方案 A），并为 `fold/reduce/into/multi` 提供显式覆盖面（见下）。
 7. ~~`NN_STRICT_CLOSED_WORLD`（D6）~~：**已删除**（2026-11-08，用户裁定不保留旧行为兼容）；运行期 JIT 为唯一 miss 路径。
 
@@ -281,7 +283,7 @@ grep -rn "^#include <neuralnet.cpp/" src/ | wc -l
 # 双轨残留
 grep -rn "ifdef NN_USE_MODULES" src/ CMakeLists.txt
 # 宏可见性改造面（P2 第 3 步）
-grep -rln "NN_TRY\|NN_EXIT\|NN_UNWRAP\|NN_ASSERT\|NN_FAIL" src/*.cpp src/*.hpp
+grep -rln "EX_TRY\|EX_EXIT\|EX_UNWRAP\|EX_ASSERT\|EX_FAIL" src/*.cpp src/*.hpp
 # include 面（P5 第 2 步）
 grep -rn "#include <neuralnet.cpp/" src/
 # BMI 命令样本 / 消费方命令（P0 diff）

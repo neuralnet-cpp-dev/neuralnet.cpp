@@ -2,7 +2,9 @@
 
 > **读者**：需要在 neuralnet.cpp 之上实现 policy gradient、PPO、GRPO，
 > 或把模型/rollout/buffer 拆成可替换组件的库使用者。
-> **状态**：现行（已实施，随 `v1.12.0` 发布）。
+> 总索引见 [`../README.md`](../README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：本库提供的是 **RL 基础设施**（schema 化 experience / 可替换 policy objective / `TrainingGroupSession` / 可编排 pipeline），不是内置环境或游戏框架；新增 RL 内联表达式**无需任何构建期登记**——GPU 首次执行即由运行期 JIT 现编并写 `.nnk`。
+> **状态**：现行。
 
 本库提供的是**RL 基础设施**，不是内置环境或游戏框架。它包含：
 
@@ -50,7 +52,7 @@
 handle 下标访问。
 
 ```cpp
-auto schema = NN_UNWRAP(nn::TensorSchema::create(
+auto schema = EX_UNWRAP(nn::TensorSchema::create(
     "policy_value",
     {
         nn::tensor_field(
@@ -62,21 +64,21 @@ auto schema = NN_UNWRAP(nn::TensorSchema::create(
     }));
 
 nn::Model model(engine);
-NN_UNWRAP(model.add<nn::Linear>(256, 512));
+EX_UNWRAP(model.add<nn::Linear>(256, 512));
 
 auto bundle = std::make_unique<nn::OutputBundleLayer>(schema);
-NN_UNWRAP(bundle->add_port(
+EX_UNWRAP(bundle->add_port(
     "policy", std::make_unique<nn::Linear>(512, 362)));
-NN_UNWRAP(bundle->add_port(
+EX_UNWRAP(bundle->add_port(
     "value", std::make_unique<nn::Linear>(512, 1)));
 
 // 仅当旧调用方仍需要单 Tensor 时显式启用。
-NN_UNWRAP(bundle->set_row_band_packing({"policy", "value"}));
-NN_UNWRAP(model.add_layer(std::move(bundle)));
+EX_UNWRAP(bundle->set_row_band_packing({"policy", "value"}));
+EX_UNWRAP(model.add_layer(std::move(bundle)));
 
-auto outputs = NN_UNWRAP(model.forward_named(input));
-auto policy = NN_UNWRAP(outputs.require("policy"));
-auto value = NN_UNWRAP(outputs.require("value"));
+auto outputs = EX_UNWRAP(model.forward_named(input));
+auto policy = EX_UNWRAP(outputs.require("policy"));
+auto value = EX_UNWRAP(outputs.require("value"));
 ```
 
 `Model::forward_named` 让中间层保持普通 `Tensor` 数据流，最后一层可以展开成多个
@@ -92,14 +94,14 @@ ABI 的适配器；named API 从不依赖私有行号约定。需要行带时，
 ## 4. Experience schema
 
 ```cpp
-auto exp = NN_UNWRAP(nn::ExperienceSchema::create(
+auto exp = EX_UNWRAP(nn::ExperienceSchema::create(
     {"action", "action_mask", "advantage", "return", "old_value",
      "old_log_prob"},
     {
         nn::tensor_field("consumer_score"),  // 自定义字段
     }));
 
-auto record = NN_UNWRAP(nn::TensorRecord::create(
+auto record = EX_UNWRAP(nn::TensorRecord::create(
     exp.schema(),
     {
         nn::NamedTensor{.name = "action", .value = action},
@@ -112,7 +114,7 @@ auto record = NN_UNWRAP(nn::TensorRecord::create(
         nn::NamedTensor{.name = "consumer_score", .value = score},
     }));
 
-auto view = NN_UNWRAP(nn::PolicyBatchView::create(record));
+auto view = EX_UNWRAP(nn::PolicyBatchView::create(record));
 ```
 
 标准字段始终登记在 schema 中但默认可选；`create` 的 required 列表负责收紧。
@@ -127,14 +129,14 @@ GAE 的递推状态留在设备侧：
 
 ```cpp
 nn::GaeAdvantage gae({.gamma = 0.99f, .lambda = 0.95f});
-auto gae_out = NN_UNWRAP(gae.apply(
+auto gae_out = EX_UNWRAP(gae.apply(
     engine, reward, value, &done, &mask, &bootstrap_value));
 
 nn::MonteCarloReturn mc(0.99f);
-auto ret = NN_UNWRAP(mc.apply(engine, reward, &done, &mask));
+auto ret = EX_UNWRAP(mc.apply(engine, reward, &done, &mask));
 
 nn::MaskedNormalizer normalizer;
-auto normalized = NN_UNWRAP(normalizer.apply(engine, advantage, mask));
+auto normalized = EX_UNWRAP(normalizer.apply(engine, advantage, mask));
 ```
 
 - `done=1` 清空 bootstrap 与后续 advantage 传播；
@@ -149,7 +151,7 @@ const std::vector<nn::GroupSpan> groups{
     {.first_row = 0, .row_count = group_size},
     {.first_row = group_size, .row_count = group_size},
 };
-auto grouped = NN_UNWRAP(group.apply(engine, returns, groups));
+auto grouped = EX_UNWRAP(group.apply(engine, returns, groups));
 ```
 
 ## 6. Policy distribution 与低层 objectives
@@ -160,17 +162,17 @@ multi-discrete 或消费者自定义分布可复用同一目标组件。
 
 ```cpp
 nn::CategoricalDistribution policy;
-auto log_prob = NN_UNWRAP(policy.log_prob(engine, logits, actions));
-auto entropy = NN_UNWRAP(policy.entropy(engine, logits));
-auto sample = NN_UNWRAP(policy.sample(engine, logits, seed));
+auto log_prob = EX_UNWRAP(policy.log_prob(engine, logits, actions));
+auto entropy = EX_UNWRAP(policy.entropy(engine, logits));
+auto sample = EX_UNWRAP(policy.sample(engine, logits, seed));
 ```
 
 REINFORCE：
 
 ```cpp
 nn::ReinforceObjective reinforce;
-auto loss = NN_UNWRAP(reinforce.forward(engine, logits, view));
-auto grad_logits = NN_UNWRAP(reinforce.backward());
+auto loss = EX_UNWRAP(reinforce.forward(engine, logits, view));
+auto grad_logits = EX_UNWRAP(reinforce.backward());
 ```
 
 `ReinforceObjective(true)` 使用 `return - old_value` 作为 baseline。低层组件还包括：
@@ -202,20 +204,20 @@ cfg.value_coefficient = 0.5f;
 cfg.entropy_coefficient = 0.01f;
 
 nn::PpoObjective ppo(cfg);
-auto report = NN_UNWRAP(
+auto report = EX_UNWRAP(
     ppo.evaluate(engine, model_output_schema, policy_logits, value, view));
 
 // 推荐：让 TrainingSession 统一处理 global normalization / 累积 / clip / step。
 nn::TrainingStepOptions options;
 options.normalization_units = valid_action_count;
-auto step = NN_UNWRAP(session.train_named_step(
+auto step = EX_UNWRAP(session.train_named_step(
     micro_batch, options,
     [&](nn::Model& model, nn::ComputeEngine& engine,
         const MicroBatch& input) -> nn::Result<nn::NamedTrainingStepOutput> {
-        auto outputs = NN_UNWRAP(model.forward_named(input.tensor));
-        auto policy = NN_UNWRAP(outputs.require("policy"));
-        auto value = NN_UNWRAP(outputs.require("value"));
-        auto report = NN_UNWRAP(
+        auto outputs = EX_UNWRAP(model.forward_named(input.tensor));
+        auto policy = EX_UNWRAP(outputs.require("policy"));
+        auto value = EX_UNWRAP(outputs.require("value"));
+        auto report = EX_UNWRAP(
             ppo.evaluate(engine, model_output_schema,
                          *policy, *value, view));
         return nn::NamedTrainingStepOutput{
@@ -239,9 +241,9 @@ GRPO 先对每个 group 的 return 做总体标准化，再复用 `ClippedPolicy
 
 ```cpp
 nn::GrpoObjective grpo;
-auto report = NN_UNWRAP(
+auto report = EX_UNWRAP(
     grpo.evaluate(engine, policy_only_schema, logits, view, group_spans));
-NN_UNWRAP(model.backward_named(report.gradients));
+EX_UNWRAP(model.backward_named(report.gradients));
 ```
 
 record 已有 `advantage` 时直接使用；否则要求 `return` 与完整 group spans。
@@ -253,12 +255,12 @@ record 已有 `advantage` 时直接使用；否则要求 `return` 与完整 grou
 
 ```cpp
 nn::TrainingGroupSession group;
-NN_UNWRAP(group.add_training_role("actor", std::move(actor_session)));
-NN_UNWRAP(group.add_training_role("critic", std::move(critic_session)));
-NN_UNWRAP(group.add_readonly_role("reference", std::move(reference_model)));
+EX_UNWRAP(group.add_training_role("actor", std::move(actor_session)));
+EX_UNWRAP(group.add_training_role("critic", std::move(critic_session)));
+EX_UNWRAP(group.add_readonly_role("reference", std::move(reference_model)));
 
-auto* actor = NN_UNWRAP(group.training_session("actor"));
-auto* ref = NN_UNWRAP(group.model("reference"));
+auto* actor = EX_UNWRAP(group.training_session("actor"));
+auto* ref = EX_UNWRAP(group.model("reference"));
 ```
 
 约束：
@@ -281,7 +283,7 @@ cfg.buffer_capacity = 4096;
 cfg.clear_buffer_after_update = true;  // on-policy
 cfg.checkpoint_every = 100;
 
-auto pipeline = NN_UNWRAP(nn::RLTrainingPipeline::create(
+auto pipeline = EX_UNWRAP(nn::RLTrainingPipeline::create(
     cfg,
     std::make_unique<MyRolloutSource>(...),
     std::make_unique<nn::UniformBatchSampler>(),
@@ -289,7 +291,7 @@ auto pipeline = NN_UNWRAP(nn::RLTrainingPipeline::create(
     std::make_shared<MyCheckpointProvider>(),
     /*seed=*/42));
 
-NN_UNWRAP(pipeline.run(
+EX_UNWRAP(pipeline.run(
     1000,
     [&](std::span<const nn::TensorRecord* const> batch,
         nn::DeterministicRng& rng,
@@ -308,7 +310,7 @@ buffer 和 replay 的文件布局。
 `UniformBatchSampler` 支持有/无放回采样。消费者可替换为 prioritized、
 on-policy epoch 或自定义 sampler。
 
-## 11. 测试与 AOT
+## 11. 测试
 
 门禁：
 
@@ -323,10 +325,10 @@ on-policy epoch 或自定义 sampler。
 | `training_group_session_test` | 多 role 生命周期/引擎校验/move |
 | `rl_pipeline_test` | source/buffer/sampler/metrics/checkpoint/hooks/seed |
 | `rl_training_integration_test` | PPO named gradients → TrainingSession optimizer update |
-| `rl_gpu_smoke_test` | Vulkan AOT 注册表 |
+| `rl_gpu_smoke_test` | Vulkan 上 RL 表达式的端到端冒烟（GAE/PPO/GRPO；专门抓运行期 JIT 现编与 `.nnk` 生成路径） |
 
-新增 RL 内联表达式时，`tools/scan_exprs.cpp` 必须触达对应运行路径；GPU 未登记
-结构会在执行时返回带 key 的注册表 miss 错误（主路径 JIT 兜底）。
+新增 RL 内联表达式**无需任何构建期登记**：GPU 首次执行时由运行期 JIT 按结构 key
+现编并写入 `.nnk` 缓存（`nn::model_warmup()` 可把首次现编提前到预热阶段）。
 
 ## 12. 当前边界
 

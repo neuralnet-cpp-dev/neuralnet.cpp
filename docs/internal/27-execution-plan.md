@@ -39,7 +39,9 @@ RL-0 → RL-1a/b/c/d → RL-2a/b 全链已落地，公共契约、组件与编�
 
 | 项 | 坐标 | 为什么重要 | 第一步动作 | 验收归属 |
 |---|---|---|---|---|
-| **生命周期 v3 · P0 前置修复** | [`28`](28-lifecycle-v3.md) §5 P0 | 三个已确认的生命周期缺口（offload 状态机、`ExprSegment` 裸引用、文档假承诺）+ 文档矛盾；≤1 天、不改跨模块结构 | 先修 offload fail-fast 与 `ExprSegment` 强引用，再补 ASan 负例 | 28 §5 P0 / §6 |
+
+> **本象限当前无待办**：生命周期 v3 的 P0 前置修复已完成（[`28`](28-lifecycle-v3.md) §5 P0），
+> 按 §8 维护约定完成项不再留在执行表；状态见 28 号，过程见 `docs/history/history.md`。
 
 > **上一批（2026-10-15）已清空**——五条全部完成（`gpt_test` flaky、C10 归因、P0-5 采样+
 > CLI 半边、P2-6 绘制节流半边、RV-14 审计）。按 §8 约定完成后从本表删除，状态与证据见
@@ -65,11 +67,6 @@ RL-0 → RL-1a/b/c/d → RL-2a/b 全链已落地，公共契约、组件与编�
 
 | 项 | 坐标 | 为什么重要 | 前置 / 成本 |
 |---|---|---|---|
-| **P1-8 生命周期 v3（core）** ✅ **已完成（2026-10-20）** | [`28`](28-lifecycle-v3.md) §5 P1；18 §4.2 P1-8 | 删除 `EngineId`/`stamp_`/`adopt`/`bound`/`NN_BIND_DEBUG`，统一设备域（D1/D2/D7）；破坏性 API，分支发布 `v1.10.0-rc0` | 先落 28 号设计；P1 完成后 P2/P3 才排；中–大 |
-| **Session 层（P2a/P2b + 单步协议）** ✅ **P2a 2026-10-20、P2b 2026-10-21、单步边界 2026-10-22** | [`29`](29-session-architecture.md)、[`30`](30-training-session-step.md)；18 §4.2 P1-8 | `TrainingSession` 拥有 Model+Optimizer，结构性修复 D3 的 UAF。30 号起 Session 接收 micro-batch、内置累积并完成 update；global batch/lr/epoch/运行态 `TrainState` 归 `TextTrainer` | 已完成；后续只随训练入口演化 |
-| **P3 GPU backend 确定性生命周期** ✅ **已完成（2026-10-20）** | [`28`](28-lifecycle-v3.md) §5 P3 | `shared()` 改 weak 缓存 + 删 `instance()`（D5）；确定性回收，16 处迁移 | 需 GPU 验证（850M/40HX）；中 |
-| **P1-2（+ P2-1 合并）** —— P1-1 ✅ 已完成（2026-10-16） | 18 §4.2 P1-2、§4.3 P2-1；C4/C5，门禁 §8.2 第 7 条 | P1-2 是**真实功能缺陷**：TDR 重启 / `--resume` 后 Adam 动量归零，续训轨迹不连续。**2026-10-16 裁定扩写**为「`.nnckpt` 训练状态段 + role 语义」：状态段 = 计数器 + 优化器状态 + 训练配方 + 数据集身份（role 门控，**v7 → v8**，与 P2-1 同批）；`Checkpoint` **禁止 A/B 类 CLI 输入**（显式即报错），`Model` **CLI 全权**（放开 `.nnmodel` 恢复以支持 SFT） | 前置 **P1-1 已解锁**（`text_train` 已拆为 `cli/text_train_{config,loop,recovery,checkpoint}.hpp` + 396 行入口，恢复路径不再膨胀）；P1-2 与 P2-1 同属版本段改动，**合批做省一次 `MODEL_VERSION` 升版**。细则见 [`23`](23-library-design-cleanup-and-model-file-roles.md) §2.1.1；中–大 |
-| **P1-7 三值模型续训入口（打包 → latent 反量化）** ✅ **已完成（2026-10-16）** | 18 §4.2 P1-7 / §3.4 M6 | 原现象：三值模型的 `.nnmodel` 载入后是 `packed_only_` 部署态 ⇒ `backward()` 明确报错，**三值 SFT / QAT 续训没有入口**。**已修**：载入意图 `WeightLoadIntent::Trainable` 按文件 τ 反量化成 f32 latent（量化器不动点 `L = trit·τ·K/n`）+ 播种量化缓存 ⇒ 首次 forward 与推理文件逐位一致、可续训；训练侧 CLI 一律传该意图，原"三值 `.nnmodel` 必须被拒"门禁删除 | ✅ 已完成：验收 = 反量化后 wq/τ 与文件内打包权重逐位一致（`model_roles_test` [6] 位级比对）+ 8 步 Adam 参数移动 + dense 路径逐位不变；端到端（`.nnmodel` warm start → 训练 → `.nnmodel`/`.nnckpt` → 续训）见 `docs/history/history.md`「P1-7」 |
 | **多后端可插拔架构（M7 存储多态 + IR-D 第二 emitter）** | 18 §4.7 / §5 M7 / §6 | torch 替代品的多后端前提（2026-11 立项）：新增后端不改 `compute_tensor.hpp` 与消费方代码 | 先出实施设计（回 [`17`](17-unified-tensor-engine.md) §5 M7 + [`03`](03-ir-optimization.md) 阶段 D 成文）；中–大 |
 | **自动微分（求导）** | 18 §4.7（翻案 31 §9 旧非目标） | torch 替代品核心能力；新层免手写 backward，与现有手写链 gradcheck 对拍 | 先出专项设计（与表达式图/运行期 JIT 的关系）；大 |
 | **P0-4 剩余 `install()` / `find_package`** | 18 §4.1 P0-4 / §4.7（2026-11 翻案） | 「真实可用」的分发门槛：下游 `find_package(neuralnet.cpp)` 可用 | 前置 P0-1 ✅；小–中 |
@@ -117,3 +114,4 @@ RL-0 → RL-1a/b/c/d → RL-2a/b 全链已落地，公共契约、组件与编�
 2. **象限变化**（比如发现某项成本远超预期）：改本文归类并注明理由；若牵涉"要不要做"，先改 18 号裁定。
 3. **触发式项不预先列表**：18 §6 的触发条件成立、并经 18 号立项后，才从 §6 移入本文相应象限。
 4. 本文**不带长期状态**：完成后不留"已完成"行（去 18 号看状态、去 history 看过程）。
+

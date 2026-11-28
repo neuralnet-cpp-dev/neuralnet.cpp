@@ -6,8 +6,9 @@
 >
 > **不覆盖**：引擎内部实现（`*_impl`、shader、内存池算法）、Layer/Loss/Optimizer 的算法语义、IR/代码生成管线细节。这些见 §23"相关文档"。
 >
-> **版本锚**：以 `include/neuralnet.cpp/compute_engine.hpp`（2021 行）、`expr_dsl.hpp`（1655 行）、`compute_tensor.hpp`、`precision.hpp`、`core_config.hpp`、`exstl/errors.hpp` 的当前实现为准。任何与本手册不符的代码行为以源码为准，并请同步修订本手册。
+> **版本锚**：以抽象层头 `engine/abstraction/include/neuralnet.cpp/`（`compute_engine.hpp` / `expr_dsl.hpp` / `compute_tensor.hpp` / `precision.hpp` / `core_config.hpp`）与 `exstl/errors.hpp` 的当前实现为准。任何与本手册不符的代码行为以源码为准，并请同步修订本手册。
 > **读者**：要用本库跑训练/推理的调用者。总索引见 [`../README.md`](../README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：逐元素/广播/归约/matmul **一律写 `nn::dsl` 表达式**（不要直调引擎凑算法），一条表达式 = 一个 kernel；GPU 侧首次执行由运行期 JIT 现编并写 `.nnk` 缓存（`nn::model_warmup()` 预热），CPU 侧走编译期模板内联。
 > **状态**：现行。
 
 ---
@@ -65,7 +66,7 @@ ComputeEngine              ← op-level 原语，永远不知道 "ReLU" / "Atten
 | 设备 | 表达式如何执行 |
 |---|---|
 | CPU | 编译期模板内联求值（编译器 SIMD 融合），等价手写循环；含 matmul/归约的表达式先"预绑定"再内联 |
-| GPU | 折叠成 `ExprSpec` → 按 key 匹配**构建期预生成**的融合 shader（AOT 注册表；主路径未命中走运行期 JIT 兜底） |
+| GPU | 折叠成 `ExprSpec` → 按结构 key 查 `.nnk` 算子缓存；未命中由运行期 JIT 现编并写回缓存（`nn::model_warmup()` 可把首次现编提前到预热阶段） |
 
 **你的代码在两者上完全一样**——只写表达式，不写设备分支。差异只体现在性能与 `P`（精度）上。
 
@@ -88,30 +89,28 @@ ComputeEngine              ← op-level 原语，永远不知道 "ReLU" / "Atten
 **CPU**：
 
 ```cpp
-auto engine_owner = nn::CpuEngine::create();   // 无参，立即可用
-nn::CpuEngine& engine = *engine_owner;
+auto engine_owner = nn::create_cpu_engine();   // 工厂，立即可用
+nn::ComputeEngine& engine = *engine_owner;
 ```
 
-**Vulkan GPU**（`GpuEngine` **不能**无参构造，必须绑定已初始化的 `GpuBackend`）：
+**Vulkan GPU**（`create_gpu_engine` 返回 `shared_ptr<ComputeEngine>`，引擎类体在 `.so` 内、消费方不可见）：
 
 ```cpp
 #ifdef NN_HAS_VULKAN
-    auto backend_owner = nn::GpuBackend::shared();          // 进程共享，RAII 管理
-    nn::GpuBackend& backend = *backend_owner;
-    if (auto r = backend.initialize(/*device_selector=*/""); !r)
-        return std::unexpected(r.error());                  // 空 = 自动选卡
-    auto engine_owner = nn::GpuEngine::create(backend);
-    nn::GpuEngine& engine = *engine_owner;
-    // 设备选择优先级：initialize(sel) > 环境变量 NN_VULKAN_DEVICE > 自动打分
-    // sel 可以是索引 "2" 或名称子串 "40HX"/"NVIDIA"
+    auto engine_owner = nn::create_gpu_engine("40HX");    // 设备名子串；空串 = 自动选卡
+    if (!engine_owner)
+        return std::unexpected(nn::Error{nn::last_error()});   // 无可用 Vulkan 设备
+    nn::ComputeEngine& engine = *engine_owner;
+    // 设备选择：device 子串 > 环境变量 NN_VULKAN_DEVICE > 自动打分
+    // 子串可宽可窄（"40HX" / "NVIDIA"）；空串 = 自动选卡
 #else
     // 未编译 Vulkan 支持
 #endif
 ```
 
-> ⚠ **常见错误**：写 `nn::GpuEngine engine;`（无参）——编译失败；
-> `nn::GpuEngine engine(backend);` 也不再允许。唯一入口是
-> `GpuEngine::create(backend_shared_ptr)`。
+> ⚠ **常见错误**：直接构造 `nn::GpuEngine`（无参或带 backend）——编译失败：
+> `GpuEngine` 是引擎实现类，编在 `libnn-gpu.so`（LGPL）内，消费方 include 不到。
+> 唯一入口是工厂 `nn::create_gpu_engine(device)`。
 >
 > ⚠ **生命周期**：`Model` / `Layer` / `Optimizer` 都持有引擎强引用，
 > 不再要求调用方按声明顺序保证“引擎最后析构”；Tensor 不保存引擎身份（设备域从存储派生）。
@@ -140,8 +139,8 @@ std::unique_ptr<nn::ComputeEngine> engine = std::move(*eng_r);
 
 nn::Result<void> demo()
 {
-    auto engine_owner = nn::CpuEngine::create();
-    nn::CpuEngine& engine = *engine_owner;
+    auto engine_owner = nn::create_cpu_engine();
+    nn::ComputeEngine& engine = *engine_owner;
 
     // 1) 造输入：Matrix(3,4) → Tensor
     nn::Matrix A(3, 4);
@@ -194,9 +193,9 @@ nn::Result<Tensor> f(nn::ComputeEngine& engine)
 ```
 
 - `nn::Error` 只有 `std::string message` 一个成员。
-- 想让"丢弃 Result"编译期告警：用 `nn::check_result(...)` 包一层。
-- 数值解析用 `nn::parse_number<T>(sv)`（不抛异常），不要用 `std::stoi/stod`。
-- 少数不可恢复点用 `NN_ASSERT` fail-fast（如 `Layer::engine_ref()` 在未 init 的层上调用）。
+- 想让"丢弃 Result"编译期告警：用 `exstl::check_result(...)` 包一层。
+- 数值解析用 `exstl::parse_number<T>(sv)`（不抛异常），不要用 `std::stoi/stod`。
+- 少数不可恢复点用 `EX_ASSERT_ALWAYS` / `EX_FATAL` fail-fast（如 `engine_ref()` 在未 init 的层上调用）；`EX_ASSERT` 是"可选诊断"（NDEBUG 下展开为空），只留给失败也不影响后续正确性的检查。
 
 ---
 
@@ -219,7 +218,7 @@ bool          is_gpu()    const noexcept;
 bool          valid()     const noexcept;   // 存储存在且与 precision() 匹配
 std::string   shape_str() const;            // "(rowsxcols)[CPU]f32"，调试用
 bool          bound()     const noexcept;   // 是否已出生绑定到某引擎
-nn::ComputeEngine& engine() const;          // 取绑定引擎；未绑定 → NN_ASSERT
+nn::ComputeEngine& engine() const;          // 取绑定引擎；未绑定 → EX_ASSERT_ALWAYS
 ```
 
 **存储访问器全部私有**（`cpu_matrix()` / `cpu_shared()` / `gpu_tensor()` / `gpu_shared()`，以及静态工厂 `Tensor::from_matrix` / `Tensor::cpu` / `Tensor::cpu_uninitialized` / `Tensor::from_gpu`）：
@@ -456,7 +455,7 @@ from_matrix / to_matrix / import / read / write / get_index / set_index
 - `to_matrix` 在 GPU 上**隐含 flush + 同步**（与 `read` 同路）。
 - `to_matrix` 是**唯一仍是公共虚函数的 I/O 入口**（其它 I/O 都在基类做 NVI）。
 
-> ⚠ **已知边界（GPU + f16）**：`to_matrix(f16 张量, Precision::F16)` 在 GPU 上会落到 F32 存储槽位并触发 `NN_ASSERT`（`compute_gpu_engine.hpp:245-259` 的 `if (P == F32)` 分支未覆盖"f16 张量 + `P == F16`"，会 fall through 到 `t.gpu_tensor()`）。**结论：f16 张量在 GPU 上一律用默认 `P=F32`（或 `read`）**。CPU 上 `P=F16` 正常工作，见 `src/tensor_precision_test.cpp:85`。
+> ⚠ **已知边界（GPU + f16）**：`to_matrix(f16 张量, Precision::F16)` 在 GPU 上会落到 F32 存储槽位并触发 `EX_ASSERT`（`compute_gpu_engine.hpp:245-259` 的 `if (P == F32)` 分支未覆盖"f16 张量 + `P == F16`"，会 fall through 到 `t.gpu_tensor()`）。**结论：f16 张量在 GPU 上一律用默认 `P=F32`（或 `read`）**。CPU 上 `P=F16` 正常工作，见 `src/tensor_precision_test.cpp:85`。
 
 ### 5.2 `read` / `write` —— 批量（本体）
 
@@ -665,6 +664,10 @@ template <typename E>
                                      std::size_t rows, std::size_t cols,
                                      Precision P = Precision::F32);
 
+// 形状可省：输出网格由表达式推导（GridInfer；推导不出/冲突 → 明确报错）
+template <typename E>
+[[nodiscard]] Result<Tensor> compute(ComputeEngine& eng, const E& e, Precision P = Precision::F32);
+
 template <typename E>
 [[nodiscard]] Result<void> compute_into(ComputeEngine& eng, const E& e, Tensor& dst);
 
@@ -672,12 +675,15 @@ template <typename E>
 [[nodiscard]] Result<Tensor> compute_reduce(ComputeEngine& eng, const E& e,
                                             std::size_t rows, std::size_t cols,
                                             Precision P = Precision::F32);
+
+template <typename E>
+[[nodiscard]] Result<Tensor> compute_reduce(ComputeEngine& eng, const E& e, Precision P = Precision::F32);
 }
 ```
 
 | 入口 | 输出 | 形状参数含义 | 精度 | 限制 |
 |---|---|---|---|---|
-| `compute` | 新张量 | 输出网格 `(rows, cols)` | `P` = 输出存储精度（默认 F32） | **没有 3 参重载**——必须给 `rows, cols` |
+| `compute` | 新张量 | 输出网格 `(rows, cols)`，**可省**（省则从操作数推导） | `P` = 输出存储精度（默认 F32） | 显式网格形如 `compute(eng, expr, rows, cols[, P])`；省略形状时推导不出会**报错**，须改用显式形式 |
 | `compute_into` | 写进 `dst`（零分配） | 用 `dst.rows()/dst.cols()` | **无 `P` 形参**，恒 = `dst` 存储精度 | 仅支持**逐元素**表达式（无真归约） |
 | `compute_reduce` | 新张量，**归约向量本身** | `(rows, cols)` 为输入网格 | `P` = 输出向量精度 | 归约轴须为 0/1；行归约 → `(rows,1)`，列归约 → `(1,cols)` |
 
@@ -687,7 +693,7 @@ template <typename E>
 |---|---|
 | CPU 且表达式**不含**归约/matmul/索引叶子 | 编译期模板内联求值（SIMD 融合）。**无任何形状校验**（见 §8.7 陷阱 ①） |
 | CPU 且含归约/matmul/索引 | 先试"预绑定 + 模板内联"快路径；不行则折叠 `ExprSpec` 走 CPU 解释器（此时**有**形状校验） |
-| GPU | 折叠 `ExprSpec` → `validate_expr_spec` → `eval_expr` 匹配**构建期预生成** shader；**未命中主路径 = JIT 现编** |
+| GPU | 折叠 `ExprSpec` → `validate_expr_spec` → `eval_expr` 按结构 key 查 `.nnk` 缓存；未命中由运行期 JIT 现编（`libnn-kernelgen`）并持久化 |
 
 **`compute_into` 的等价改写**（把"原地更新"纳入 DSL，无需逐操作调用引擎原地原语）：
 
@@ -743,7 +749,7 @@ auto c = nn::dsl::compute(eng, nn::dsl::max(nn::dsl::leaf(x), nn::dsl::ConstLeaf
 | | 值是否进 `expr_spec_key` | 用途 |
 |---|---|---|
 | `dsl::ConstLeaf{v}` | **进** | 结构常量，编译期固定（ReLU 的 0、GELU 的 1.702、掩码的 `-inf`） |
-| `dsl::rparam(v)` | **不进** | 运行时标量（lr / eps / β / γ / 每 step 变化的 `scale`）。**运行时值必须走 rparam**，否则破坏 AOT 注册表的结构 key 语义 |
+| `dsl::rparam(v)` | **不进** | 运行时标量（lr / eps / β / γ / 每 step 变化的 `scale`）。**运行时值必须走 rparam**，否则值进 `expr_spec_key` → 每次调用都是新结构，既丢弃缓存复用的收益，也让 `.nnk` 缓存无限膨胀 |
 
 ### 8.3 一元函数（全部 7 个 + 一元负号）
 
@@ -934,7 +940,7 @@ auto diff = nn::dsl::compute(eng,
 
 **② 顶层只有视图/叶子 → 空指令表**
 
-折叠后指令表为空的 spec 会被 `validate_expr_spec` 拒绝（"empty instruction list"），而构建期扫描（`NN_EXPR_SCAN`）遇到这种是**硬失败**（`_Exit(3)`）。所以"视图/叶子单独作根"会炸。惯例是**尾接一个恒等指令**：
+折叠后指令表为空的 spec 会被 `validate_expr_spec` 拒绝（"empty instruction list"）。所以"视图/叶子单独作根"会炸。惯例是**尾接一个恒等指令**：
 
 ```cpp
 // ✅ 惯用法：+ rparam(0) 提供一条恒等指令
@@ -947,7 +953,7 @@ auto pooled = nn::dsl::compute(eng,
 
 **③ `dsl::matmul` 没有 `alpha` 参数**
 
-缩放写成**尾链**（值不进 key，符合 AOT 注册表 key 语义）：
+缩放写成**尾链**（`rparam` 的值不进 key → 同一结构共享缓存）：
 
 ```cpp
 // ✅
@@ -963,7 +969,7 @@ auto bad = nn::dsl::matmul(q, k, true, false, 1, 0.125f);
 
 **⑤ 运行时值禁进常量池**
 
-`scale` / `inv_num_valid` / lr / eps 等每步或每次调用会变的量，**必须走 `rparam`**；用 `ConstLeaf` 会把值编进 `expr_spec_key` → GPU 注册表查不到预生成 shader → 主路径 JIT 兜底。
+`scale` / `inv_num_valid` / lr / eps 等每步或每次调用会变的量，**必须走 `rparam`**；用 `ConstLeaf` 会把值编进 `expr_spec_key` → 每次调用都是一个"新结构"，JIT 现编一个只为它服务的新 kernel。
 
 ### 8.8 `matmul` 表达式叶子
 
@@ -979,24 +985,24 @@ auto bad = nn::dsl::matmul(q, k, true, false, 1, 0.125f);
 | `transB` | `B` 存储 `(K, N)` | `B` 存储 `(batch*N, K)`，按 `Bᵀ` 用 |
 
 - 输出 = 逐元素链的输入网格 `(rows, cols)`；`batch>1` 时 `rows = batch*M`（A/B 按 batch 垂直切分为连续行块）。
-- `k` 与 `batch` 是**形状参数，不进 key**；`transA/transB` 与输入槽位是**结构，进 key**。
+- `k`、`batch`、`transA/transB` 都是**运行期参数，一律不进 key**（`k/batch` 决定形状、转置走 push constant `mm_trans` + shader 内两条加载路径）；key 只描述结构。
 - 执行：**CPU** 先用引擎通用 GEMM 物化 C（f16 操作数先抬 f32，C 恒 f32），再交模板路径内联尾链；**GPU** 折叠成 `MatmulSpec` 前置段，与逐元素链**融合进一个 kernel**。
 
 **DSL 里没有的矩阵入口**（它们是**引擎原语**，不是 DSL）：`dsl::add_inplace` / `scale_inplace` / `accumulate` / `transpose` / `batched_matmul` / `matmul_with_bias` / `slice_rows` / `gather_rows` / `zero`。DSL 里的原地写法用 `compute_into`（§8.1）。
 
 ### 8.9 跨表达式录制（IR-C，引擎侧入口）
 
-把一个 step 内的多个表达式录进一张图，融合分析后合成 kernel（P2 写穿可让一个 kernel 有多个输出，`ExprSpec.extras` ≤4，每个成员输出写回各自张量）：
+把一个 step 内的多个表达式录进一张图，融合分析后合成 kernel（P2 写穿可让一个 kernel 有多个输出，`ExprSpec.extras` ≤ 64，每个成员输出写回各自张量）：
 
 ```cpp
-NN_TRY(seg_begin, engine.begin_expr());       // 开始录制（GPU 真录制）
+EX_TRY(seg_begin, engine.begin_expr());       // 开始录制（GPU 真录制）
 nn::ExprSegment seg(engine_owner);            // RAII：持引擎强引用，作用域退出自动兜底收口
 // 录制期内正常写 dsl::compute / compute_into，GPU 上入图不求值
-NN_TRY_CHECK(seg.end());                      // 显式收口；end_expr 错误照常传播
+EX_TRY_CHECK(seg.end());                      // 显式收口；end_expr 错误照常传播
 ```
 
-- **GPU-only 收益**：只有 `GpuEngine::execute_fused_graph` 真做图融合；**CPU 普通运行 `begin_expr/end_expr` 是 no-op**（数值不变），构建期收集器 `NN_EXPR_SCAN` 下 `end_expr` 会跑同一套融合分析并登记 spec。
-- **注册表**：录制段折叠出的结构被构建期 `scan_exprs`（收集器目标）覆盖后，运行时才命中预生成 shader（预热加速）。未登记时**复合 kernel 降级**——拆回成员逐个派发（成员都是已登记的**单节点**结构，`NN_IRC_TRACE=1` 打 `[ir-c][degrade]`）；未登记的**单节点**结构走 JIT 兜底。
+- **GPU-only 收益**：只有 `GpuEngine::execute_fused_graph` 真做图融合；**CPU 普通运行 `begin_expr/end_expr` 是 no-op**（数值不变）。
+- **缓存**：复合结构在 GPU 首次执行时按结构 key 走运行期 JIT 现编并写 `.nnk`；复合 kernel 现编不成（或写穿前置条件不满足）时**降级拆回成员逐个派发**（成员都是单节点结构，各自 JIT 现编；`NN_IRC_TRACE=1` 打 `[ir-c][degrade]`，可观测、非错误）。
 - **融合规则**：P1 链（单输出逐元素链，允许 matmul 头段）与 P2 分量（纯逐元素 F32 同形状节点连通成组、多消费者不再阻断，写穿全部成员输出）。
 - 不需要多输出/写穿的场景，直接把长链写成一个 `dsl::compute` 更简单——**仍是首选**。库内生产调用方是 `Adam::step` / `AdamW::step`（每参数张量 1 个多输出 kernel）。
 
@@ -1096,7 +1102,7 @@ auto r = nn::dsl::compute(eng,
 
 - **没有 `row_reduce_max` 引擎算子**——按行求最大值用 DSL：`dsl::compute_reduce(eng, dsl::row_reduce_max(dsl::leaf(*t)), rows, cols)`。同理没有 `grouped_reduce_min` / `col_reduce_min`。
 - **分组归约的用途**：把"逐通道/逐头一次 dispatch"的层内循环压成**单次**原语调用（池化窗口归约、多头分组统计、分组归一化）。`R` 是语义参数，`G = rows / R`。
-- **精度**：累加恒 f32 + 输出舍入到 `P`。原生 f16 归约（GPU `reduce.comp` 的 f16 变体：输入 f16 直读、f32 归约、输出 f32 向量）能力由 `supports_native_f16_reduce()` 报告；无能力时基类自动边界 cast。
+- **精度**：累加恒 f32 + 输出舍入到 `P`。原生 f16 归约（GPU `reduce.comp` 的 f16 变体：输入 f16 直读、f32 归约、输出 f32 向量）这类"引擎有没有原生路径"的事实由具体引擎内部掌握，只经 `describe()` 的 `EngineInfo::native_f16_reduce` **披露**（诊断用，不用于选路）；无原生路径时引擎在 `*_impl` 内部边界 cast。
 
 ```cpp
 // LayerNorm 的 (1,B) 统计量
@@ -1289,7 +1295,7 @@ auto back = engine.rearrange_3d(*ctx, heads * d_k, batch, seq, true);   // inver
 
 - 所有输入张量必须**绑定到同一引擎**（`bind_check_`）。
 - `inputs.size()` 必须与 spec 记录的输入数一致。
-- **注册表**：GPU 上该 `(结构 key, 精度签名)` 没有预生成 shader → 主路径 JIT 现编。
+- **缓存**：GPU 上该结构没有 `.nnk` 缓存条目 → 运行期 JIT 现编并写回缓存（预热入口 `nn::model_warmup()`）。混合精度不改变结构 key：基类 NVI 边界做 cast，`P` 不进 key。
 
 **辅助工具**：
 
@@ -1314,7 +1320,7 @@ auto attn = engine.eval_expr(
     inputs, rows, cols, p_.stable);
 ```
 
-> `nn::expr::make_fold_attn_o` 等 fold 构造定义在 `compute_layer_attention.hpp`（AOT 原则："表达式文本只出现在 Layer"）。入参是**掩码 `AttnMaskKind{Plain, Causal, CausalDoc}` × 位置偏置 `bool score_bias`（ALiBi）**两个正交维度，实际组合 5 个（3 掩码 × 2 偏置 − 1，"Plain + 偏置"不存在）× {MHA, GQA}。**登记是自登记**：定义方（`compute_layer_attention.hpp` 的 `attn_fold_anchor`、`expr_fold.hpp` 的通用样例）在静态初始化期经 **`FoldAnchor`** 把全部组合登记进扫描集合，掩码清单 X 宏同时驱动枚举与登记表 —— 新增掩码/组合无需改 `scan_exprs`（P4-4 ①）。ALiBi 的偏置在 **backward** 里是掩码之后的独立一步（`PositionEncoder::apply_score_bias`），forward 则融在同一个 fold kernel 内。
+> `nn::expr::make_fold_attn_o` 等 fold 构造定义在 `compute_layer_attention.hpp`（分层原则："表达式文本只出现在 Layer"）。入参是**掩码 `AttnMaskKind{Plain, Causal, CausalDoc}` × 位置偏置 `bool score_bias`（ALiBi）**两个正交维度，实际组合 5 个（3 掩码 × 2 偏置 − 1，"Plain + 偏置"不存在）× {MHA, GQA}。掩码清单由 X 宏 `NN_ATTN_MASK_KIND_LIST` 单一真源同时驱动枚举与构造表；这些结构在 GPU 首次执行时由运行期 JIT 现编并写 `.nnk`，**无需任何构建期登记**。ALiBi 的偏置在 **backward** 里是掩码之后的独立一步（`PositionEncoder::apply_score_bias`），forward 则融在同一个 fold kernel 内。
 
 **普通业务代码不应该直接调这三个入口**——用 `dsl::compute*`。它们是给"Layer 显式登记 fold 构造"和"引擎自测"用的。
 
@@ -1423,7 +1429,7 @@ namespace nn {
 }
 ```
 
-- 内部实现 = 批量 `write` / `read`（GPU 自动 staging、隐含 flush + 同步）。**不新增任何引擎原语，不进引擎虚表**（49 个虚函数骨架不变）。
+- 内部实现 = 批量 `write` / `read`（GPU 自动 staging、隐含 flush + 同步）。**不新增任何引擎原语，不进引擎虚表**。
 - **适用范围仅限"层自算的小规模辅助数据"**。数据集、预训练权重、对拍/落盘等大批量 I/O 仍走 I/O 层的 `from_matrix` / `to_matrix`。
 - 零张量直接 `engine.create_tensor(r, c, P, InitSpec::zero())`，不需要宿主桥。
 
@@ -1449,30 +1455,37 @@ if (!v) return std::unexpected(v.error());
 > **诊断快照**，不是"运行时判断该不该降级 / 该走哪条路径"的开关。**禁止**按能力值分支
 > 选路（铁律 #13：选路必须落在各引擎内部谓词）。打印出来看看可以，"据此改行为"不行。
 
-这三个虚函数是"引擎告诉基类它有什么原生路径"的钩子。**写 Layer 时你通常不直接调它们**，但必须理解它们决定了 f16 的性能与临时量规模。
+能力**事实**（有没有原生 f16 搬运/归约、有没有带类型融合 shader、有没有三值打包 GEMM…）是**具体引擎的私有实现细节**，基类 `ComputeEngine` 不暴露能力谓词，NVI 入口也不做能力分支——精度策略下沉在各引擎的 `*_impl`。对外只经 `describe()` 返回的 `EngineInfo` 披露：
 
 ```cpp
-// GPU = true / CPU = false
-[[nodiscard]] virtual bool supports_native_data_move() const noexcept;
+struct nn::EngineInfo
+{
+    std::string engine;                 // "cpu" / "vulkan"
+    std::string device;                 // 设备名（CPU 引擎 = "cpu"）
+    bool native_f16_move = false;       // 非 f32 数据搬运/原地原语可直读直写
+    bool native_f16_reduce = false;     // 非 f32 归约原语可直读输入
+    bool fused_prec_variant = false;    // 具备带类型（f16）融合 shader 机制
+    bool ternary_gemm = false;          // 三值打包 GEMM（trit_pack / matmul_q）
+    bool int8_dot = false;              // 4×int8 打包点积
+    bool int8_dot_accelerated = false;  // 上者是硬件指令（非驱动软件展开）
 
-// GPU = true / CPU = false
-[[nodiscard]] virtual bool supports_native_f16_reduce() const noexcept;
+    std::string text() const;           // 稳定一行式摘要，供日志/审计正则匹配
+};
 
-// 该 (结构, 输入精度, 目标输出精度) 是否有预生成的【带类型】融合 shader
-[[nodiscard]] virtual bool supports_expr_precision_variant(
-    const ExprSpec& spec, std::span<const Tensor> inputs,
-    Precision P = Precision::F32) const;
+[[nodiscard]] virtual EngineInfo describe() const;   // 默认 = 未知引擎
 ```
 
-| 钩子 | 返回 true 时基类做什么 |
+| 字段 | 为 true 的含义 |
 |---|---|
-| `supports_native_data_move` | 直接放行 f16 张量给数据搬运/原地算术（省掉"抬 f32 → 算 → 落回 f16"的全尺寸临时量与 3 倍流量） |
-| `supports_native_f16_reduce` | f16 输入直接下传归约（输入 f16 直读、f32 归约、输出 f32 向量），不物化整份 f32 输入副本 |
-| `supports_expr_precision_variant` | 把 f16 原张量直接交给带类型融合 shader（读 f16 / 写 f16，算术 f32），零边界临时量 |
+| `native_f16_move` | f16 张量可直读直写做数据搬运/原地算术（省掉"抬 f32 → 算 → 落回 f16"的全尺寸临时量与 3 倍流量） |
+| `native_f16_reduce` | f16 输入直接下传归约（输入 f16 直读、f32 归约、输出 f32 向量），不物化整份 f32 输入副本 |
+| `fused_prec_variant` | 引擎具备带类型（f16）融合 shader 机制：f16 原张量直读直写、算术 f32，零边界临时量 |
 
-**能力为 false 时基类的兜底**（这就是"边界 cast 层"）：入 = 把 f16 操作数抬到 f32（已是 f32 则零拷贝直通）；算 = 调用既有 f32 实现；出 = 结果按目标精度落回（RHE）。**正确性不变，只多花带宽。**
+**这些能力缺失时的兜底 = 边界 cast 层**：入 = 把 f16 操作数抬到 f32（已是 f32 则零拷贝直通）；算 = 调用既有 f32 实现；出 = 结果按目标精度落回（RHE）。**正确性不变，只多花带宽。**
 
 **全 f32 配置下这一层是纯直通**（每入口一条快速判定分支），行为与直接调用引擎实现**逐字节一致**。
+
+**调用者怎么用**：打印/记录 `describe().text()` 用于日志与排障；**不要**据它分支选路（铁律 #13）。
 
 ---
 
@@ -1567,8 +1580,8 @@ public:
 | 在 Layer 里出现 `Matrix` / `to_matrix` | 违反铁律 #12；GPU 上引入 PCIe 往返 | `nn::upload_span` / `download_span` |
 | 手写 `cast` 适配 f16 | 全尺寸临时量，且与边界 cast 层重复 | 传对 `P` |
 | 循环 per-head / per-channel 调 dispatch | dispatch 次数随通道数线性增长 | `batched_matmul` / `grouped_reduce_*` |
-| 运行时标量写成 `ConstLeaf` | 值进 key → GPU 注册表查不到 shader | `dsl::rparam` |
-| 视图 / 叶子单独作表达式根 | 空指令表 → 构建期硬失败 | 尾接 `+ dsl::rparam(0.0f)` |
+| 运行时标量写成 `ConstLeaf` | 值进 key → 每次调用都是新结构，JIT 现编新 kernel | `dsl::rparam` |
+| 视图 / 叶子单独作表达式根 | 空指令表 → `validate_expr_spec` 拒绝（CPU 模板路径仍不校验） | 尾接 `+ dsl::rparam(0.0f)` |
 | `create_tensor` + `zero` 两步 | 多一次全量写与一次 dispatch | `InitSpec::zero()` 一步 |
 | 每调用点手写 `p_.stable` / `p_.compute` | 同一层内可能混用，语义漂移 | 由层类型决定，集中在少数调用点 |
 
@@ -1636,7 +1649,7 @@ public:
 | `pool_stats()` | 两引擎都非空（GPU 池 / CPU 直配账本） |
 | `create_offload_buffer` / `offload_save` / `offload_restore` | 激活 offload（GPU 特性） |
 | `submit_scalar_readback` / `poll_scalar_readback` / `scalar_readback_slots` | 异步标量回读 |
-| `supports_native_data_move` / `supports_native_f16_reduce` / `supports_expr_precision_variant` | 精度原生路径能力查询 |
+| `describe()` / `EngineInfo::text()` | 引擎身份 + 能力事实的一行式诊断摘要（**只披露事实，禁止据此选路**） |
 | `temp_stats()` / `dump_temp_stats()` / `reset_temp_stats()` | 边界 cast 临时量归因（需**探针构建** + `NN_PREC_TRACE=1`） |
 | `nn::upload_span` / `download_span` / `download_vector` | L2 宿主桥 |
 
@@ -1656,7 +1669,7 @@ public:
 
 | 环境变量 | 作用 |
 |---|---|
-| `NN_PREC_TRACE=1`（**需探针构建**） | 打印每个 `(结构 key, 精度签名)`；`[prec][alu-hit]` = 命中**变体**（`key#x` 运行期精度分派 **或** `key#a` native16，key 本身即区分）；`[prec][fallback]` = 该结构没有可用的 `#x`（回退基类边界 cast）；`[into] branch=…` 打印 `eval_expr_into` 的分支。**`[prec][miss]` 保留为通用诊断**（V1 覆盖后 f16 融合路径实测 `miss=0`）；"回填清单"工作流（`tools/prec_backfill.txt`）已随"运行期精度分派"删除。日志只由真正 dispatch 的入口、且在确认命中后打——`supports_expr_precision_variant` 是查询，不产生命中日志 |
+| `NN_PREC_TRACE=1`（**需探针构建**） | 打印结构 key 与精度签名（`[prec][miss] key=… sig=0x…`，由真正 dispatch 的入口打）；混合精度经基类边界 cast，`P` 不进结构 key。临时量归因见下 |
 | `NN_F16_DEBUG=1`（**需探针构建**） | f16 中间量数值扫描（`nn_dbg_scan`）、`accumulate` 巨值打印、`compute_into` 预绑定失败原因 |
 | `NN_MEM_STATS=1`（**需探针构建**） | 训练中按阶段打印 `pool_stats()`（`text_train` 的 `[mem] <tag>` 行） |
 | `NN_VULKAN_DEVICE` | 强制指定 Vulkan 计算设备（索引 `"2"` 或名称子串 `"NVIDIA"`）。优先级：显式 API > 本变量 > 自动打分 |
@@ -1679,16 +1692,15 @@ if (nn::dsl::env_flag("NN_PREC_TRACE"))
 
 | 症状 | 原因 | 修法 |
 |---|---|---|
-| `nn::GpuEngine engine;` 编译失败 | `GpuEngine` 无公开构造函数，必须经工厂创建 | `auto b = GpuBackend::shared(); b->initialize(...); auto e = GpuEngine::create(b);` |
-| `NN_ASSERT: tensor has no P-precision CPU storage` | 用 `Precision::F16` 取了一个 F32 张量的 `cpu_matrix<F16>()` | 检查 `precision()`；库外不要用存储访问器 |
-| `NN_ASSERT: tensor has no P-precision GPU storage`（`[gpu_tensor-fail]`） | GPU 上对 f16 张量传了 `to_matrix(t, Precision::F16)` | 用默认 `P=F32` 或 `read` |
+| `nn::GpuEngine engine;` 编译失败 | `GpuEngine` 是引擎实现类（编在 `libnn-gpu.so`，LGPL），消费方 include 不到 | `auto e = nn::create_gpu_engine("850M"); if (!e) ... nn::last_error();` |
+| `EX_ASSERT: tensor has no P-precision CPU storage` | 用 `Precision::F16` 取了一个 F32 张量的 `cpu_matrix<F16>()` | 检查 `precision()`；库外不要用存储访问器 |
+| `EX_ASSERT: tensor has no P-precision GPU storage`（`[gpu_tensor-fail]`） | GPU 上对 f16 张量传了 `to_matrix(t, Precision::F16)` | 用默认 `P=F32` 或 `read` |
 | `read/write: span 元素类型与张量精度不匹配` | `span<float>` 配了 f16 张量（或反之） | U2 精确匹配：f16 张量用 `std::span<nn::f16>` |
 | `read/write: 元素数与张量形状不匹配` | span 长度 ≠ `rows*cols` | 修正长度 |
 | `bind_check_ mixed engines` | 两个不同引擎创建的张量进了同一个算子 | 用 `import` 把张量拉到目标引擎 |
 | `dsl::compute_into: dst not on CPU` | CPU 引擎下 `dst` 是 GPU 张量 | 检查 `dst.device()` |
-| GPU 报注册表 miss | 表达式**结构**没有预生成 shader | 检查是否把运行时值写成了 `ConstLeaf`（应改 `rparam`）；改 Layer 表达式后需重新构建（`scan_exprs` → 生成阶段 自动跑）。**精度签名不会再导致 miss**（运行期分派 shader 覆盖任意签名）；主路径 miss 走 JIT 兜底 |
-| `validate_expr_spec: empty instruction list` | 表达式根是裸视图/叶子 | 尾接 `+ dsl::rparam(0.0f)` |
-| 构建期 `[scan] validate_expr_spec 失败` + `_Exit(3)` | 新增表达式非法（最常是空指令表 / 裸分组归约视图作根） | 同上；这是**构建期闸门**，不是运行期 bug |
+| GPU kernel 现编慢 / 缓存不命中 | 表达式**结构**每次都不同（运行时值进了常量池），或 `.nnk` 缓存目录不可写 | 检查是否把运行时值写成了 `ConstLeaf`（应改 `rparam`）；再用 `nn::model_warmup()` 把首次现编提前到预热阶段。改 Layer 表达式**无需改任何其它文件**（首次执行即现编） |
+| `validate_expr_spec: empty instruction list` | 表达式根是裸视图/叶子（最常是裸分组归约视图） | 尾接 `+ dsl::rparam(0.0f)` |
 | `VK_ERROR_DEVICE_LOST` | 录制期张量提前析构（铁律 #6），或 TDR | 确认张量存活到 `end_batch()`；TDR 不可重试，存 checkpoint 退出；`VK_TIMEOUT` 可减半 batch 重试 |
 | GPU 对、CPU 错（或反之） | 表达式里叶子形状与输出网格不符（CPU 模板路径**不校验**） | 逐个核对叶子 / 广播视图形状 |
 | 序列任务 loss 平台期 / 跨样本串扰 | 布局混用（position-major vs batch-major） | 统一 `i = b*seq + t`；测试必须覆盖 `batch>1` |
@@ -1703,7 +1715,7 @@ if (nn::dsl::env_flag("NN_PREC_TRACE"))
 
 | 不存在的写法 | 事实 |
 |---|---|
-| `nn::GpuEngine engine;`（无参） | 不存在公开构造；唯一入口是 `GpuEngine::create(shared_ptr<GpuBackend>)` |
+| `nn::GpuEngine engine;`（无参） | `GpuEngine` 实现类在引擎 `.so`（LGPL）内，消费方不可见；唯一入口是工厂 `nn::create_gpu_engine(device)` |
 | `engine.ensure_gpu(...)` | 已改名 `import`（符号清零，命名即防线） |
 | `engine.set_offload_enabled(...)` | 不存在；开关在 `GPTModel`/`RAPTModel` 的 `set_activation_offload(bool)`，底层 `ActivationOffloader` |
 | `dsl::begin_expr` / `dsl::record_expr` | 不存在；跨表达式录制走**引擎**入口 `engine.begin_expr()` / `engine.end_expr()`（IR-C，见 §8.9）。`dsl::start_expr` / `dsl::end_expr` **存在**，但只是"单表达式跨行书写"的语法糖（`ExprBlock`） |
@@ -1711,7 +1723,7 @@ if (nn::dsl::env_flag("NN_PREC_TRACE"))
 | `dsl::pow` / `sin` / `cos` / `erf` / `gelu` / `sigmoid` / `clamp` / `where` / `sqr` / `sum` / `step` | 不存在；用 §8.3 的组合表达，cos/sin 以张量 + `row_mod` 读入 |
 | `dsl::matmul(A, B, alpha)` | **没有 `alpha` 形参**；缩放写尾链 `* dsl::rparam(alpha)` |
 | `dsl::add_inplace` / `scale_inplace` / `accumulate` / `transpose` / `batched_matmul` / `matmul_with_bias` / `slice_rows` / `gather_rows` / `zero` | DSL 无这些入口；它们是引擎原语。DSL 的原地写法是 `compute_into` |
-| `dsl::compute(engine, expr, rows)`（3 参） | 不存在；必须给 `rows, cols` |
+| `dsl::compute(engine, expr, rows)`（只给 `rows`） | 不存在；要么给全 `rows, cols`，要么整对省略（形状由表达式推导）：`compute(engine, expr[, P])` |
 | `dsl::compute_into(engine, expr, dst, P)` | 不存在第 4 参；输出精度恒 = `dst` 精度 |
 | `dsl::row_reduce_min` / `col_reduce_min` | 不存在 |
 | `nn::Tensor` 的 `cpu_matrix()` / `from_matrix()` / `cpu()` / `reshape()` | **已私有**（铁律 #11）；经引擎访问 |
@@ -1727,7 +1739,7 @@ if (nn::dsl::env_flag("NN_PREC_TRACE"))
 | 文档 | 何时读 |
 |---|---|
 | `docs/development/04-compute-engine-development.md` | 想**扩展引擎**（加新原语）而不是使用它 |
-| `docs/internal/12-compute-engine-inventory.md` | 引擎 52 个 virtual 方法的盘点与 Layer 直调分类（复现：`bench/doc_inventory.ps1`） |
+| `docs/internal/12-compute-engine-inventory.md` | 引擎虚方法盘点与 Layer 直调分类（数字以 `bench/doc_inventory.ps1` 实测为准） |
 | `docs/development/05-mixed-precision.md` | 多精度类型系统、f16 语义锚与实测结论（§12 已知限制） |
 | `docs/internal/02-operator-fusion.md` + `03-ir-optimization.md` | 表达式融合与 IR 细节 |
 | `docs/internal/17-unified-tensor-engine.md` | 统一张量/引擎总纲：访问不变量（铁律 #11）、Matrix 降级（铁律 #12）、InitSpec、批量读写、内存契约 |

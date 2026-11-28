@@ -4,6 +4,12 @@
 > **一句话结论**：Phase 3 把 header-only 引擎翻成可 install 的 `libnn.so`（link 阶段，兼解 LGPL 失效与编译慢），成败取决于**先定死 C ABI 边界**——`libnn.so` 只编"具体、稳定"的引擎实现 + 手写原语 + 生成器；模板重（DSL/Layer/Loss/Optimizer 组合）留 header-only 在消费方实例化。边界协议 = **不透明句柄 + 序列化载荷**（STL/模板类型永不跨 `.so`）。
 > **状态**：现行（Phase 3-A/B/C 已实施 + 850M 验证：`libnn.so` 门面、`nn_api.h` C ABI、install 布局、LGPL 可替换）。**引擎 .so 化（双引擎 .so + 抽象层转发）已实施并随 T9 改链主仓库（2026-11-01 用户裁定，实施偏离 E2/E3 为 C++ 直出——见 §10.4 实施记录）**。
 
+> ⚠ ** supersession（§1–§9 的适用范围）**：下文 §1–§9 的「不透明句柄 + 序列化载荷」C ABI 边界协议
+> 是 **Phase 3-A 当时的设计**；**E2/E3 已被 §10.4 推翻**——抽象层实际落地为 **C++ 直出**
+> （真实 Tensor 值类型跨界、虚方法分派直落 `.so`，**无句柄映射、无序列化、无 dlopen**）。
+> 从头阅读时：现行边界协议以 §10.4 与 `docs/internal/34` 实施记录为准；§1–§9 保留为
+> 当期设计裁决与 `nn_api.h` 候选清单的历史记录，**不再是现行接口约定**。
+
 ## 0. 动机与前置事实
 
 - **LGPL 失效**：header-only 把库代码内联进消费方二进制，没有可替换的 `.so` → LGPL 形同 GPL。解药 = link 阶段（预编译 `.so` + C ABI），让消费方能 link/替换 `libnn.so`（`docs/internal/33` §0.3）。
@@ -178,7 +184,7 @@ CpuEngine + CPU 原语   GpuEngine + Vulkan backend + shader + kernelgen
 
 - **引擎**（LGPL，`git@github.com:neuralnet-cpp-dev/compute.neuralnet.cpp`，主仓库 `engine/` submodule）：
   - `libnn-cpu.so` = 真实 `nn::CpuEngine`（header-only 实现编进 .so）+ 导出工厂 `nn::create_cpu_engine()` / `nn::last_error()`
-  - `libnn-gpu.so` = 真实 `nn::GpuEngine` + Vulkan backend + 原语 shader + AOT 融合注册表（`scan_exprs` 构建期生成 fused_registry，158 结构）；工厂 `nn::create_gpu_engine(device)`（空 = 自动选卡 / `NN_VULKAN_DEVICE`）
+  - `libnn-gpu.so` = 真实 `nn::GpuEngine` + Vulkan backend + 原语 shader（成文时形态另含 AOT 融合注册表 `scan_exprs`/fused_registry 158 结构——**该收集链随后整体删除，现行 = 运行期 JIT + `.nnk` 缓存**）；工厂 `nn::create_gpu_engine(device)`（空 = 自动选卡 / `NN_VULKAN_DEVICE`）
   - `libnn-kernelgen.so` = 运行期 JIT 生成器（GPU 引擎 miss 时 dlopen，`nnk_generate_spirv`）
 - **抽象层**（MIT，同仓库 `abstraction/`）：`compute_engine.hpp` 完整 ComputeEngine 接口面 + **真实 Tensor 值类型跨界**（GpuBuffer PIMPL：Vulkan 句柄藏在引擎侧 Impl，布局与 `NN_HAS_VULKAN` 无关）+ ExprSpec/expr_graph/expr_opt 等 DSL 支持头 + 纯接口头（`expr_dsl`/`expr_fold`/`expr_registry`/`ternary_pack`/`int8_pack`/`kernel_cache`，与其余抽象头同目录单一真源）+ `create_cpu_engine`/`create_gpu_engine`/`last_error` 工厂声明。**无句柄映射、无序列化、无 dlopen**——虚方法分派直接落 .so 内实现（两侧同编译器/旗标，ABI 一致）。
 - **主仓库**（MIT）：`add_subdirectory(engine)` 集成 submodule，cli/model/layer 全改链双 .so；`include/neuralnet.cpp/` 删除与抽象层重复的 21 个接口/值类型头 + 13 个引擎实现头（`compute_cpu/gpu_engine.hpp`、`backend/*`、`expr_emitter/glsl_gen`），保留层/模型/DSL 头（消费方 TU 编译，引擎原语虚调用走 .so）。`cli_engine_factory` 用工厂 + `NN_GPU_ENGINE` 宏分流链接面。

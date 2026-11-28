@@ -18,7 +18,7 @@
 
 **通用验收基线**（本仓任何改动都要过，下文不再重复）：
 `cmake --build build` 零告警 → `ctest --test-dir build` 全绿 →（涉及数值/默认结构时）字节锚逐位不变 →（涉及表达式/融合时）
-`scan_exprs` 双 hash 不变 → `pwsh bench/doc_inventory.ps1` 与 `bench/doc_align_audit.ps1` exit 0。GPU 改动按 AGENTS §2 在**提权环境 + 显式选卡**跑。
+GPU 结构首跑 JIT 现编进 `.nnk` 且与 CPU 对拍一致 → `pwsh bench/doc_inventory.ps1` 与 `bench/doc_align_audit.ps1` exit 0。GPU 改动按 AGENTS §2 在**提权环境 + 显式选卡**跑。
 
 ---
 
@@ -28,7 +28,7 @@
 
 | 审查主张 | 复核结论 | 依据 |
 |---|---|---|
-| **P2**：`NN_ASSERT` 在 Release 为空展开 → 断言后继续解引用 = UB | ✅ **成立**（且本仓已有"修法先例"，见 RV-01） | `exstl/assert.hpp` 的 `NDEBUG` 分支 = `((void)0)`；8 类"断言后继续用"点，见 RV-01 |
+| **P2**：`EX_ASSERT` 在 Release 为空展开 → 断言后继续解引用 = UB | ✅ **成立**（且本仓已有"修法先例"，见 RV-01） | `exstl/assert.hpp` 的 `NDEBUG` 分支 = `((void)0)`；8 类"断言后继续用"点，见 RV-01 |
 | **P1**：`create_tensor` 失败返回**空 Tensor + stderr**，不是 `Result<Tensor>` | ✅ **成立**（代码注释自陈这是契约；同族 `from_matrix` 已是 `Result`） | `compute_engine.hpp::ComputeEngine::create_tensor`；调用面 **115** 处 |
 | **P3**：`GpuBackend` 故意泄漏单例、缺显式 `shutdown()` | ✅ **已修复（2026-10-18，引擎所有权 v2）**：`shared_ptr` keepalive 取代故意泄漏；`GpuBuffer` 持 backend 强引用，`reduce_partial_` 改裸 `VkBuffer` 切断环；进程退出时静态 `shared_ptr` 正常析构并执行 `vkDestroy*` | `backend/compute_vk_backend.hpp`、`backend/compute_gpu_storage.hpp`、`src/layer_lifetime_test.cpp`；history「引擎所有权 v2」 |
 | **P3**：`Tensor` 析构不探测引擎存活 → 悬垂观察者 | ⚠ **部分成立**：当前应用栈安全（引擎严于 Tensor 析构），嵌入场景是风险；`observer_ptr` 无 Debug 校验 | `exstl/observer_ptr.hpp`（明确"不提供 RAII"） |
@@ -53,7 +53,7 @@
 
 - **优先级**：P0（必修） · **状态**：`Fixed`（2026-10-11） · **来源**：审查 P2 · **依赖**：无
 
-**现象与证据**（`NN_ASSERT` 在 `NDEBUG` 下 = `((void)0)`，以下点位断言后**仍继续解引用/索引**）：
+**现象与证据**（`EX_ASSERT` 在 `NDEBUG` 下 = `((void)0)`，以下点位断言后**仍继续解引用/索引**）：
 
 | 位置（符号） | 后果（Release） |
 |---|---|
@@ -67,42 +67,42 @@
 | `expr_dsl.hpp`（`data != nullptr` 后取视图）、`compute_position_encoding.hpp`（slope 缓存）、`compute_gpu_engine.hpp`（`:1779` 注释**自陈"Release 空解引用 = UB"**） | 空解引用 |
 
 **先例（关键）**：`algebra_matrix.hpp::MatrixT::require_same_shape` **已经**是本仓认可的修法——
-`NN_ASSERT(false, msg)` **之后**紧跟 `fprintf(stderr, "FATAL: …") + std::abort()`，注释写明
-「Release（`NN_ASSERT` 展开为空）：**绝不静默 OOB**……此处 fail-fast 中止，代价为两次 `size_t` 比较」。
+`EX_ASSERT(false, msg)` **之后**紧跟 `fprintf(stderr, "FATAL: …") + std::abort()`，注释写明
+「Release（`EX_ASSERT` 展开为空）：**绝不静默 OOB**……此处 fail-fast 中止，代价为两次 `size_t` 比较」。
 同一头文件里 `multiply_to_span` / `transpose_multiply_to_span` / `transpose_multiply_to_span` 等**没有**跟 abort
-（旁边还留着 `(void)b_rows; // NN_ASSERT 在 Release 模式下展开为空` 的痕迹）——**修法已有，只是没铺开**。
+（旁边还留着 `(void)b_rows; // EX_ASSERT 在 Release 模式下展开为空` 的痕迹）——**修法已有，只是没铺开**。
 
-**根因**：`NN_ASSERT` 语义是"可选诊断"，却被用在"前置条件校验"的位置——校验失败后**没有**终止路径。
+**根因**：`EX_ASSERT` 语义是"可选诊断"，却被用在"前置条件校验"的位置——校验失败后**没有**终止路径。
 
 **方案**（三步，可分期）：
 
-1. `exstl/assert.hpp` 增补 `NN_ASSERT_ALWAYS(cond, msg)`（`NDEBUG` 下**也** `fprintf(file:line) + std::abort()`；
-   Debug 下与 `NN_ASSERT` 同形），并把与 `NN_FATAL(msg)`（无条件终止）配套使用。
-2. 逐点替换：**凡是断言后继续用该条件的点位**一律换 `NN_ASSERT_ALWAYS`；纯诊断（不影响后续正确性）保留 `NN_ASSERT`。
+1. `exstl/assert.hpp` 增补 `EX_ASSERT_ALWAYS(cond, msg)`（`NDEBUG` 下**也** `fprintf(file:line) + std::abort()`；
+   Debug 下与 `EX_ASSERT` 同形），并把与 `EX_FATAL(msg)`（无条件终止）配套使用。
+2. 逐点替换：**凡是断言后继续用该条件的点位**一律换 `EX_ASSERT_ALWAYS`；纯诊断（不影响后续正确性）保留 `EX_ASSERT`。
    顺手把 `require_same_shape` 的三段式收敛成宏，避免再抄一遍。
 3. 加**负例回归**（新测试文件或扩 `error_macro_test`）：越界 `at`、未绑定 `engine()`、未 `init` 的 `engine_ref()`
    在 `-DNDEBUG` 构建下**必须**非零码终止并打印 `file:line`。
 
 **验收**：`-DNDEBUG` 构建下 3 个负例均 abort（非静默 / 非 UB）；`ctest` 全绿；把"断言后仍解引用"的清单**清零**
-（可加进 `bench/doc_inventory.ps1` 做可选门禁：抓 `NN_ASSERT` 后 3 行内无 `abort|return|NN_FAIL` 的点位）。
+（可加进 `bench/doc_inventory.ps1` 做可选门禁：抓 `EX_ASSERT` 后 3 行内无 `abort|return|EX_FAIL` 的点位）。
 
 **影响面/风险**：只碰错误路径，热路径零成本（与 `require_same_shape` 同价：两次 `size_t` 比较）。
 
 **验收证据（RV-01，2026-10-11）**：
-① `exstl/assert.hpp` 新增 `NN_ASSERT_ALWAYS(cond, msg)` 与 `NN_FATAL(msg)`（两者
+① `exstl/assert.hpp` 新增 `EX_ASSERT_ALWAYS(cond, msg)` 与 `EX_FATAL(msg)`（两者
 **无条件**终止，格式统一为 `<tag> failed at <file>:<line>: <msg>`，终止走既有
 `detail::fail_abort`——Windows 下 CRT 弹窗/WER 已静音）；`require_same_shape` 的三段式
-收敛成 `snprintf` + `NN_FATAL`（顺带修掉 `std::string_view::data()` 当 NUL 结尾串的隐患）。
-② 全仓 `NN_ASSERT(...)` 调用点**清零**（`rg -n 'NN_ASSERT\(' include src tools tests examples`
-只剩宏定义两行）：逐点改判为 `NN_ASSERT_ALWAYS` / `NN_FATAL`，覆盖 `algebra_matrix`
+收敛成 `snprintf` + `EX_FATAL`（顺带修掉 `std::string_view::data()` 当 NUL 结尾串的隐患）。
+② 全仓 `EX_ASSERT(...)` 调用点**清零**（`rg -n 'EX_ASSERT\(' include src tools tests examples`
+只剩宏定义两行）：逐点改判为 `EX_ASSERT_ALWAYS` / `EX_FATAL`，覆盖 `algebra_matrix`
 （`at`/`set_value`/`require_same_shape`/`multiply_to_span` 族/自引用）、`compute_tensor`
 （`engine()`/4 个存储访问器/`reshape`）、`compute_layer_base`（`engine_ref`/`sample_next_token_`）、
 `model_container`、`compute_layer_{attention,rapt,transformer,gpt}`、`expr_dsl`、
 `compute_position_encoding`，以及 `src/` 测试侧同类点位（`test_common.hpp` 等）。
-`NN_ASSERT` 语义（可选诊断）保留，供将来纯诊断使用。
+`EX_ASSERT` 语义（可选诊断）保留，供将来纯诊断使用。
 ③ 新增自举负例测试 `src/assert_always_test.cpp`（注册进 ctest）：`MatrixT::at` 越界 /
 未绑定 `Tensor::engine()` / `sample_next_token_` 空 logits / 未 init 的层 `forward`
-（→ `engine_ref`）四个子进程负例，断言"非零退出 + `NN_ASSERT_ALWAYS|NN_FATAL failed at`
+（→ `engine_ref`）四个子进程负例，断言"非零退出 + `EX_ASSERT_ALWAYS|EX_FATAL failed at`
 + `file:line` + 该点位消息"，并打印 `NDEBUG` 取值证明 Release 下同样终止。
 本机 Release（`-O3 -DNDEBUG`）实测 `assert_always_test: 0 failure(s)`、`NDEBUG=1`。
 
@@ -124,7 +124,7 @@
 
 1. 新增 `Result<Tensor> try_create_tensor(rows, cols, P)` 与带 `InitSpec` 的重载（新协议：形状合法性 + 精度支持 + 分配失败都进 `Result`）；
 2. `create_tensor_impl` 提升为 `Result<Tensor>`，把 GPU 分配失败原因带上（`GpuTensor::create_empty` 的错误）；
-3. 旧 `create_tensor` 保留为 `Result` 版转发 + `NN_UNWRAP` 解包（或标注 deprecated，下一版删）；
+3. 旧 `create_tensor` 保留为 `Result` 版转发 + `EX_UNWRAP` 解包（或标注 deprecated，下一版删）；
 4. 分批迁移调用点：批 A = `include/` 库内（`compute_layer_*` 最多），批 B = `src/` + 测试。
 
 **验收**：工厂返回处不再有"空张量 + 查 `valid()`"兜底；新增负例（`T1_58`/`BF16` 请求 → 返回错误、**不打印** stderr、无空张量）；
@@ -132,14 +132,14 @@
 
 **验收证据（RV-02，2026-10-11）**：
 ① `ComputeEngine::create_tensor_impl` 提升为 `Result<Tensor>`（CPU 侧恒成功、GPU 侧经
-`NN_TRY` 把 `GpuTensor::create_empty` 的原因上抛——旧形态 `if (!r) return Tensor();`
+`EX_TRY` 把 `GpuTensor::create_empty` 的原因上抛——旧形态 `if (!r) return Tensor();`
 连 stderr 都没有）；② 新增 `try_create_tensor(rows, cols, P)` 与带 `InitSpec` 的重载：
 覆盖"非存储精度（T1_58/BF16/F64）拒绝 + 形状溢出（rows*cols 超 size_t）拒绝 + 分配失败
 原因上抛"，**不再打印 stderr、不再返回空张量**；③ 旧签名 `create_tensor`（两个重载）
-保留为 `NN_UNWRAP(try_create_tensor(...))` 转发——115 处调用点零改动即可编译，
+保留为 `EX_UNWRAP(try_create_tensor(...))` 转发——115 处调用点零改动即可编译，
 失败从"静默空张量"变成 fail-fast（分期迁移到 `try_*`）；④ 库内原先靠 `valid()` 兜底的
 4 处（`compute_layer_rapt::{make_dummy_,rms_norm_forward_,rms_norm_backward_}`、
-`detail::upload_span`、录制占位创建）改为 `NN_TRY` 直接上抛。
+`detail::upload_span`、录制占位创建）改为 `EX_TRY` 直接上抛。
 ⑤ 负例落在 `src/tensor_precision_test.cpp [5]`：`T1_58`/`BF16` → 返回错误且原因非空、
 形状溢出 → 拒绝、`try_create_tensor(InitSpec)` 同协议；本机 Release ctest 全绿。
 
@@ -243,8 +243,8 @@ display / beta / state_bufs / half_state）+ `optimizer_table()` / `find_optimiz
 **落地（2026-10-18）**：没有引入单独的 `nn::vulkan::shutdown()`，改用**共享所有权**直接消除故意泄漏：
 `GpuBackend::shared()` 返回 `shared_ptr`，`GpuEngine` 与 `GpuBuffer` 都持 backend keepalive，
 `GpuBackend` 析构时正常执行 `vkDestroy*`；`reduce_partial_` 改为 backend 自有裸 `VkBuffer`，
-切断 `backend → GpuTensor → GpuBuffer(shared_ptr<GpuBackend>)` 的引用环；`Tensor` 只保留 8B
-`EngineId`（不复用、无指针），Tensor 晚于引擎析构也安全。验收：CPU ctest **53/53**、GPU ctest
+切断 `backend → GpuTensor → GpuBuffer(shared_ptr<GpuBackend>)` 的引用环；Tensor 侧绑定身份此后由
+生命周期 v3 改为**从存储派生设备域**（`EngineId` 已删除，见 [`28-lifecycle-v3.md`](28-lifecycle-v3.md)），Tensor 晚于引擎析构也安全。验收：CPU ctest **53/53**、GPU ctest
 **55/55**（850M）；`layer_lifetime_test` 覆盖 Tensor/Layer/Model/Optimizer 保活与跨引擎拒绝，
 `NN_GPU_LIFETIME_FULL=1` 额外验证 `GpuBuffer` 晚于 `GpuEngine`/backend 析构；设计与迁移清单见
 [`../development/07-engine-ownership.md`](../development/07-engine-ownership.md)。
@@ -601,8 +601,9 @@ helper 自身 1 处 + `submit_and_wait` 5 处 + `reap_frame` 1 处 + `owns_cmd` 
 **只审计**：27 个释放点逐点分类 ⇒ **闭环，无 use-after-free、无泄漏**；唯一窗口是 batch 模式下
 "错后仍继续运行"的调用方，另立 **RV-15**（Open，收敛成 1 个 helper 即可）。RV-14 结论为
 代码级生命周期分析，不再需要 GPU 提权环境（本机无校验层的口径已在卡内注明）。
-**2026-10-18 进度**：**RV-05** 已 **Fixed**——引擎所有权 v2 用 `EngineId` + `shared_ptr`
+**2026-10-18 进度**：**RV-05** 已 **Fixed**——引擎所有权 v2 用 `shared_ptr`
 keepalive 取代 `GpuBackend` 的故意泄漏，Vulkan 资源随最后一个强引用析构；GPU ctest 55/55。
+（绑定身份字段后随生命周期 v3 收敛为设备域从存储派生，`EngineId` 已删除，见 [`28`](28-lifecycle-v3.md)。）
 **当前仍然 Open**：RV-12（RV-07 / RV-08 / RV-15 均已 Fixed，证据见各自卡片）。
 
 门禁：`bench/doc_inventory.ps1` → `L2-VIOLATIONS: 0`、`HANDWRITTEN-RESIDUE: 0`、
@@ -634,7 +635,8 @@ keepalive 取代 `GpuBackend` 的故意泄漏，Vulkan 资源随最后一个强�
 - **训练数值正确性**：审查给的正面结论（softmax/LayerNorm 数值稳定、CE 梯度缩放、Adam 偏差修正时机、AdamWQuant 尺度上界自洽、
   Muon Newton-Schulz 系数）与本仓既有验收一致（`precision_test` / `t1_58_test` / `ternary_gemm_test` / 各 `*_gradcheck` / `ce_fusion_test` 等）。**不立项**。
 - **"无结构性内存泄漏" vs RV-05 的"单例故意泄漏"**：二者不矛盾——训练/推理路径无泄漏；`GpuBackend` 单例曾是**已知设计取舍**，
-  且代码里已有 `TODO(1.1, L1)` 与恢复方案；RV-05 已于 2026-10-18 由引擎所有权 v2 落地（`EngineId` + `shared_ptr` keepalive）。
+  且代码里已有 `TODO(1.1, L1)` 与恢复方案；RV-05 已于 2026-10-18 由引擎所有权 v2 落地（`shared_ptr` keepalive；
+  绑定身份其后随生命周期 v3 改为设备域从存储派生，`EngineId` 已删除）。
 - **CUDA**：本仓**不支持 CUDA**（后端只有 CPU / Vulkan，AGENTS §2）——整改中**不得**引入任何 CUDA 相关改动或文档表述。
 - **审查建议"旧签名保留为转发"**：采纳，已进 RV-02 方案 2。
 

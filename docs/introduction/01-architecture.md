@@ -1,6 +1,7 @@
 # neuralnet.cpp 架构设计
 
 > **读者**：想了解本库架构/性能/算法的读者（调用者视角的总览）。总索引见 [`../README.md`](../README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：6 层严格单向依赖（L0 硬件 → L5 入口），Layer 的 `forward/backward` 只写一份、经 `ComputeEngine` 适配 CPU/GPU 双后端；表达式一律写 `nn::dsl`，CPU 编译期模板求值、GPU 首次执行现编 kernel 并写 `.nnk` 缓存。
 > **状态**：现行。
 从零实现的 C++26 神经网络库，支持 CPU/GPU 双后端、多层 Transformer、GPT 语言模型训练与推理。
 
@@ -23,7 +24,7 @@
 
 **复杂度来源**：
 - GPU 编程（Vulkan）
-- 表达式 DSL 和 AOT 融合
+- 表达式 DSL 与运行期 kernel 生成（JIT）
 - 分布式状态机（CPU/GPU 双存储）
 
 ---
@@ -62,7 +63,7 @@
 
 ### 可选：理解 GPU 后端（5-7 天）
 **目标**：理解 GPU 加速
-- **文件**：`compute_gpu_engine.hpp`、`engine/engine/shaders/`
+- **文件**：`compute_gpu_engine.hpp`、`engine/shaders/*.comp`（引擎实现在 submodule `engine/`）
 - **关键概念**：Vulkan、command buffer、SPIR-V
 - **注意**：这是最复杂的部分，可以跳过
 
@@ -150,9 +151,9 @@ graph TB
 
     subgraph "L0 硬件层"
         V["core_config.hpp — 自适应并行 / BLOCK_SIZE"]
-        W["core_threadpool.hpp — 全局线程池"]
-        X["core_errors.hpp — Result<T> = std::expected<T, Error>"]
-        Y["core_assert.hpp — 断言宏"]
+        W["exstl/threadpool.hpp — 全局线程池"]
+        X["exstl/errors.hpp — Result<T> = std::expected<T, Error>"]
+        Y["exstl/error_macros.hpp — EX_* 宏岛头"]
     end
 
     D -->|"subprocess"| A & B & C
@@ -248,7 +249,7 @@ class Tensor {
 | `core_config.hpp` | `Scalar` 类型定义、`BLOCK_SIZE=64`、`PARALLEL_THRESHOLD`、自适应并行策略 |
 | `exstl/threadpool.hpp` | 全局线程池，latch 零分配设计，`parallel_for_each` / `parallel_transform` |
 | `exstl/errors.hpp` | `struct Error { std::string message; }` + `using Result<T> = std::expected<T, Error>` |
-| `exstl/assert.hpp` | `NN_ASSERT` 宏（L1 层形状校验使用，L2+ 层使用 Result） |
+| `exstl/assert.hpp` | fail-fast 实现支撑（`detail::fatal_at`，打印 `file:line` 后终止）；宏本体（`EX_ASSERT` / `EX_ASSERT_ALWAYS` / `EX_FATAL` / `EX_REQUIRE`）在宏岛头 `exstl/error_macros.hpp` |
 | `core_file.hpp` | 文件加载工具 |
 
 ### L1 代数层
@@ -261,6 +262,10 @@ class Tensor {
 
 ### L2 计算层（引擎化）
 
+> **引擎代码位置**：接口在 abstraction 层（`engine/abstraction/include/neuralnet.cpp/compute_engine.hpp`，MIT），
+> 实现（`compute_cpu_engine.hpp` / `compute_gpu_engine.hpp` + `engine/shaders/*.comp`）在 submodule
+> `engine/` 内（LGPL），编成 `libnn-cpu.so` / `libnn-gpu.so`；消费方只 include 抽象层 + 工厂函数。
+
 **ComputeEngine 原语分类：**
 
 | 类别 | 原语 |
@@ -269,13 +274,13 @@ class Tensor {
 | 归约级 | `row_reduce_sum`, `col_reduce_sum/max`, `grouped_reduce_sum/max`（沿行按固定长度 R 分组归约） |
 | 数据操作 | `slice_rows`, `insert_rows`, `gather_rows`, `scatter_add_rows`, `rearrange_3d`, `im2col`, `col2im`, `clone`, `copy_from`, `cast` |
 | 扫描级 | `scan_prefix_outer`, `scan_suffix_outer`, `outer_col`（RLA/RAPT，dk≤64） |
-| 表达式 | `eval_expr`, `eval_expr_reduce`（AOT 融合 shader 入口；主路径未命中 JIT 兜底） |
+| 表达式 | `eval_expr`, `eval_expr_reduce`（运行期 JIT 求值入口：按 `expr_spec_key` 命中 `.nnk` 缓存，miss 现编） |
 | 批控制 | `begin_batch` / `end_batch`（CPU: no-op; GPU: command buffer） |
 | 内存 | `release_idle_pool_blocks`, `pool_stats` |
 | offload | `create_offload_buffer`, `offload_save/restore`（activation offload） |
 | I/O / 跨设备 | `from_matrix` / `to_matrix`（宿主 Matrix 载体）、`read` / `write` / `get_index` / `set_index`（批量本体 + 索引语法糖）、`import`（跨设备/引擎拉取） |
 
-> 引擎共 **52 个 virtual 方法**（复现 `bench/doc_inventory.ps1`）；逐元素/广播/条件选择不设 eager 原语，一律经表达式 DSL
+> 引擎 virtual 方法数**以 `bench/doc_inventory.ps1` 的实测输出为准**（随接口演进会漂移，不在文档写死）。逐元素/广播/条件选择不设 eager 原语，一律经表达式 DSL
 >（`dsl::compute` / `compute_into` / `compute_reduce`）执行。接口全量清单见
 > `../internal/12-compute-engine-inventory.md`。
 
@@ -285,11 +290,11 @@ class Tensor {
 |------|------|
 | `expr_spec.hpp` | `ExprSpec` 逐元素表达式扁平 IR（纯数据结构，跨后端可序列化，**运行期 JIT 契约**）+ 可选 `fold` 段（`FoldSpec` 分块状态归约——通用折叠表达式机制，含 `tri_skip`、`EXPR_FOLD_BLOCK/ROWS_PER_WG` 共享常量）+ `expr_spec_key`（规范结构 key，**`.nnk` 缓存匹配依据**） |
 | `expr_dsl.hpp` | 统一表达式 DSL（`nn::dsl`）：编译期模板，普通数学写法；`compute` / `compute_reduce` / `compute_into`（原地目标传递）。CPU 直接求值（内联+SIMD）；GPU 经 `to_expr_spec` 折叠出 `ExprSpec` → 按 `expr_spec_key` 查 `.nnk` 缓存（miss 由 kernelgen 现编）。 |
-| `expr_registry.hpp` | 表达式结构/精度变体登记载体（仅 `NN_EXPR_SCAN` 扫描模式编译；现行构建不定义该宏，运行期 JIT 不依赖） |
+| `expr_registry.hpp` | `ExprRegistry` 结构登记容器（抽象层纯头）。运行期求值路径不依赖它——`.nnk` 缓存与现编只看 `expr_spec_key` |
 | `eval_expr` | `ComputeEngine` 虚接口：CPU 编译期模板求值（经 `dsl::compute`）；Vulkan 按 `expr_spec_key` 查 `.nnk` 缓存（miss 时运行期 JIT 现编 SPIR-V 并写盘） |
 | `dsl::compute(engine, expr[, P])` | 统一求值入口（输出形状由表达式推导；显式形式 `dsl::compute(engine, expr, rows, cols[, P])` 并存）：CPU 走编译期模板；GPU 折叠成 `ExprSpec` → `eval_expr` 按 key 查 `.nnk`/JIT |
 
-> **运行期 JIT（唯一路径）**：表达式**文本只出现在 Layer**（内联写进 `forward/backward`）。GPU 首次执行某个 `ExprSpec` 结构时按 `expr_spec_key` 查 `.nnk` 缓存（KVRecord v2），miss 则由 `libnn-kernelgen.so` 现编 SPIR-V（V0 全 f32）并写入缓存；f16 张量在基类 NVI 边界转 f32 重入，`nn::model_warmup()` 预热。构建期收集/生成链（`scan_exprs`、`FusedAnchor`/`FoldAnchor`、dry-run/模型 pass、`fused_registry.hpp`、glslc 构建步）已整体删除（`818a63a`/`cd92ab1`），历史与实测归档在 `docs/history/history.md`。**新增表达式零改动**：在 Layer 头里新写 `dsl::compute*`，GPU 首次执行即现编，无需改构建系统或注册表。fold 值构造由定义方直接给出：通用样例在 `expr_fold.hpp`（含 `make_fold_logsumexp`，不含注意力语义），注意力 fold spec 由 `make_fold_attn_o` 所在的 `compute_layer_attention.hpp` 给出全部掩码/偏置组合（5 × {MHA,GQA}），GPU 首次执行时现编。
+> **运行期 JIT（唯一路径）**：表达式**文本只出现在 Layer**（内联写进 `forward/backward`）。GPU 首次执行某个 `ExprSpec` 结构时按 `expr_spec_key` 查 `.nnk` 缓存（KVRecord v2），miss 则由 `libnn-kernelgen.so` 现编 SPIR-V（V0 全 f32）并写入缓存；f16 张量在基类 NVI 边界转 f32 重入，`nn::model_warmup()` 预热。**构建期不存在任何表达式收集/注册链**——`scan_exprs`、`fused_registry.hpp`、glslc 构建步、`nn_enable_gpu_fusion()` 在主仓与引擎子仓都不存在；历史归档在 `docs/history/history.md`。**新增表达式零改动**：在 Layer 头里新写 `dsl::compute*`，GPU 首次执行即现编，无需改构建系统或登记任何表。fold 值构造由定义方直接给出：通用样例在 `expr_fold.hpp`（含 `make_fold_logsumexp`，不含注意力语义），注意力 fold spec 由 `make_fold_attn_o` 所在的 `compute_layer_attention.hpp` 给出全部掩码/偏置组合（5 × {MHA,GQA}），GPU 首次执行时现编。
 
 ### L3 实现层
 
@@ -297,7 +302,7 @@ class Tensor {
 |------|------|
 | `model_container.hpp` | `Model` 容器：持有 `vector<unique_ptr<Layer>>` + `ComputeEngine*`，`add<T>(...)` 逐层构建（返回 `Result<void>`），`forward`/`backward` 委托 |
 | `model_spec.hpp` | `ModelSpec` 纯数据结构：`ModelType` 枚举 + MLP/Transformer/GPT 参数 |
-| `model_serialization.hpp` | 二进制序列化自描述格式（KeyValueRecord 规格头；写入 v5 = 每张量精度标签，读取 v4+），`save_model` / `load_model` / `peek_model_spec` |
+| `model_serialization.hpp` | 二进制序列化自描述格式（v8：`magic\|version\|精度\|role\|spec` + 参数级 `kind` 条目 + 训练状态段 + 整文件 sha256 校验），`save_model` / `load_model` / `peek_model_spec` |
 
 ### L4 领域构建层
 
@@ -400,7 +405,7 @@ cmake --build build --parallel
 
 ```
 nn.hpp（统一入口）
-├── L0: core_errors → config → core_threadpool
+├── L0: exstl/errors → core_config → exstl/threadpool → exstl/error_macros
 ├── L1: algebra_matrix → algebra_span / algebra_ops
 ├── L2: tensor → compute_engine → cpu_engine [→ gpu_engine]
 │       → compute_layer → compute_loss → compute_optimizer

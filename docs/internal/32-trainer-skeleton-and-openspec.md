@@ -1,6 +1,7 @@
 # 32 — 领域无关训练骨架（RunDriver）与开放模型规格（ModelSpecBase）
 
-> **读者**：项目开发者。
+> **读者**：项目开发者（本仓内部设计文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：在单步 Session（`30`）与 `TextTrainer` 之间补上**领域无关骨架**（`RunDriver`/`TrainState`/`BatchSource`），并把封闭枚举 `ModelType` 扩成开放多态 `ModelSpecBase`；RFC 已实施（issue #39/#26）。
 > **状态**：现行（RFC 已实施：RunDriver / TrainState / BatchSource / ModelSpecBase 均已落地）。
 > **关系**：本文修订 [`30-training-session-step.md`](30-training-session-step.md) 的层次边界，
 > 在「单步 Session（`30`）」与「文本 Run Driver（`TextTrainer`）」之间补上缺失的
@@ -346,8 +347,7 @@ struct ModelSpecBase {                  // 类型参数 + 判别符 + 分发虚�
     [[nodiscard]] virtual std::string summary() const = 0;              // 替换 switch
     virtual void write_kv(KeyValueRecord& kv) const = 0;                // 类型字段落盘
     virtual Result<void> read_kv(const KeyValueRecord& kv) = 0;
-    // 类型参数→模型的转换内聚到子类（GPT 自己知道怎么造自己）
-    [[nodiscard]] virtual Result<Model> build(ComputeEngine& engine) const = 0;
+    // build 不进基类（§10 拍板 3）：域层自由函数 `build_*_from_spec` 负责类型参数→模型
 };
 
 struct ModelSpec {                      // 外壳：域无关公共字段
@@ -361,8 +361,8 @@ struct GptSpec : ModelSpecBase {
     std::size_t vocab_size, d_model, seq_len, num_heads, d_ff, num_layers;
     PosEncodingType pos_encoding; ActivationType activation; NormType norm_type;
     bool subln; std::size_t n_head_kv; bool tie_embeddings;
-    // arch_compatible / summary / write_kv / read_kv / build 全部内聚
-    [[nodiscard]] Result<Model> build(ComputeEngine& e) const override;   // → build_gpt_model
+    // arch_compatible / summary / write_kv / read_kv 全部内聚；
+    // 模型构造走域层 `build_gpt_model_from_spec`（不在此挂虚方法）
 };
 struct CnnSpec  : ModelSpecBase { /* ... */ };
 struct MlpSpec  : ModelSpecBase { /* ... */ };
@@ -435,13 +435,16 @@ public:
 
 ## 8. 验收标准
 
-- [ ] 自定义域只写 `TrainState` 子类 + `BatchSource` + `StepFn` 即可训练，不碰骨架内部；
-- [ ] `TextTrainer` 行为逐位不变（可观测锚：进度文案、seed 语义、断点计数器语义）；
-- [ ] go CLI 从 1456 行收敛到 ~200 行，且断点交叉校验零手写（走 `verify_resume`）；
-- [ ] 加一个自定义模型不改主仓任何 `switch`（子类 + 注册即可）；
-- [ ] 新版读旧 `.nnckpt` / 模型文件可读（向下；源自 v4/kvrec，不作额外承诺）；
-- [ ] `RunDriver` 关闭全部可选能力后 = 纯 epoch×step 循环（高自由度验证）；
-- [ ] 现有 ctest 68/68 保持绿 + 新增骨架/Spec 单测。
+> 状态：RFC 已实施，下列验收项均已达成（落地证据见 §10 拍板记录与 `docs/history/history.md`；
+> ctest 计数以 `ctest --test-dir build -N` 实测为准，本文不写死）。
+
+- [x] 自定义域只写 `TrainState` 子类 + `BatchSource` + `StepFn` 即可训练，不碰骨架内部；
+- [x] `TextTrainer` 行为逐位不变（可观测锚：进度文案、seed 语义、断点计数器语义）；
+- [x] go CLI 从 1456 行收敛到 ~200 行，且断点交叉校验零手写（走 `verify_resume`）；
+- [x] 加一个自定义模型不改主仓任何 `switch`（子类 + 注册即可）；
+- [x] 新版读旧 `.nnckpt` / 模型文件可读（向下；源自 v4/kvrec，不作额外承诺）；
+- [x] `RunDriver` 关闭全部可选能力后 = 纯 epoch×step 循环（高自由度验证）；
+- [x] 现有 ctest 保持绿 + 新增骨架/Spec 单测。
 
 ## 9. 版本口径
 

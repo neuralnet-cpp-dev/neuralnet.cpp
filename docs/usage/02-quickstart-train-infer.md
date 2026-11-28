@@ -1,8 +1,8 @@
 # 快速上手：训练与推理
 
 > **读者**：要用本库跑训练/推理的调用者。总索引见 [`../README.md`](../README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：训练走 CLI（`text_train <dataset.nndataset>` / `mnist_train`）或库层 `nn::TextTrainer`，推理走 `text_infer` / `mnist_infer`；模型文件是 v8 单格式双角色——`*.nnmodel`（推理）与 `*.nnckpt`（训练断点），C++ 示例里每个 `Result` 都必须解包再解引用。
 > **状态**：现行。
-**本教程教你如何使用 neuralnet.cpp 训练和推理 MNIST 手写数字识别与 GPT 文本生成模型。**
 
 ---
 
@@ -272,20 +272,19 @@ V4 及以上格式的模型文件会自动嵌入分词器，推理时无需单�
 #include <neuralnet.cpp/domain_mnist.hpp>
 
 int main() {
-    auto engine_owner = nn::CpuEngine::create();
-    nn::CpuEngine& engine = *engine_owner;
+    auto engine_owner = nn::create_cpu_engine();
+    nn::ComputeEngine& engine = *engine_owner;
 
     // 1. 构建模型（使用工厂函数，自动创建同设备权重）
-    auto model_result = nn::build_mnist_mlp_model(engine);
-    nn::Model model = std::move(*model_result);
+    nn::Model model = EX_UNWRAP(nn::build_mnist_mlp_model(engine));
 
-    // 2. 优化器
-    auto optimizer = nn::create_optimizer(
+    // 2. 优化器（名字不合法/未知 → 错误通道，消息带 nn::optimizer_names()）
+    auto optimizer = EX_UNWRAP(nn::create_optimizer(
         "adam", engine,
         model.parameters(), model.param_gradients(),
         0.001,  // lr
         0.01    // weight_decay
-    );
+    ));
 
     nn::CrossEntropyLoss loss_fn;
 
@@ -295,46 +294,45 @@ int main() {
     const std::size_t batch_size = 64;
     const std::size_t epochs = 10;
 
-    for (int epoch = 0; epoch < epochs; ++epoch) {
-        Scalar epoch_loss = 0;
+    for (std::size_t epoch = 0; epoch < epochs; ++epoch) {
+        nn::Scalar epoch_loss = 0;
 
         for (std::size_t batch = 0; batch < num_batches; ++batch) {
             // 清零梯度
-            optimizer->zero_grad();
+            EX_UNWRAP(optimizer->zero_grad());
 
             // 准备 batch 数据 (784, batch_size)
             nn::Matrix x_batch = /* ... */;
             nn::Matrix y_onehot = /* ... (10, batch_size) ... */;
 
             // 上传到引擎
-            auto x_t = engine.from_matrix(x_batch);
-            auto y_t = engine.from_matrix(y_onehot);
-            nn::Tensor input = std::move(*x_t);
-            nn::Tensor target = std::move(*y_t);
+            nn::Tensor input  = EX_UNWRAP(engine.from_matrix(x_batch));
+            nn::Tensor target = EX_UNWRAP(engine.from_matrix(y_onehot));
 
-            // 前向传播
-            auto out = model.forward(input);
-            auto loss = loss_fn.forward(engine, *out, target);
+            // 前向传播（forward 返回 Result<Tensor>，loss 返回 Result<Scalar>）
+            nn::Tensor out  = EX_UNWRAP(model.forward(input));
+            nn::Scalar loss = EX_UNWRAP(loss_fn.forward(engine, out, target));
 
             // 反向传播
-            auto grad = loss_fn.backward();
-            model.backward(*grad);
+            nn::Tensor grad = EX_UNWRAP(loss_fn.backward());
+            EX_UNWRAP(model.backward(grad));
 
             // 参数更新
-            optimizer->step();
+            EX_UNWRAP(optimizer->step());
 
-            epoch_loss += *loss;
+            epoch_loss += loss;
         }
 
         std::cout << "Epoch " << epoch + 1
-                  << "  loss=" << epoch_loss / num_batches << "\n";
+                  << "  loss=" << epoch_loss / static_cast<nn::Scalar>(num_batches) << "\n";
     }
 
     // 4. 保存模型（MLP 的 spec 直接构造：type + layer_dims；无 make_mlp_spec 工厂）
+    //    默认 role = ModelRole::Model → 推理角色（*.nnmodel）；训练断点写 ModelRole::Checkpoint（*.nnckpt）
     nn::ModelSpec spec;
     spec.type = nn::ModelType::MLP;
     spec.layer_dims = {784, 512, 256, 128, 64, 10};
-    auto save_result = nn::save_model("mnist_model.nnmodel", model, spec);
+    EX_UNWRAP(nn::save_model("mnist_model.nnmodel", model, spec));
 }
 ```
 
@@ -350,16 +348,16 @@ TrainingSession**。`TextTrainConfig` 是训练配方唯一真源；epoch×step 
 #include <neuralnet.cpp/text_trainer.hpp>
 
 int main() {
-    auto engine_owner = nn::CpuEngine::create();
-    nn::CpuEngine& engine = *engine_owner;
+    auto engine_owner = nn::create_cpu_engine();
+    nn::ComputeEngine& engine = *engine_owner;
 
     // 1. 打开数据集（词表 / loss 掩码 / test 子集都在数据集内）
-    auto dataset_owner = NN_UNWRAP(nn::Dataset::open("llm.nndataset"));
+    auto dataset_owner = EX_UNWRAP(nn::Dataset::open("llm.nndataset"));
     const nn::Dataset& dataset = *dataset_owner;
-    auto tokenizer = NN_UNWRAP(nn::load_tokenizer_from_kvrec(dataset.vocab_kvrec()));
+    auto tokenizer = EX_UNWRAP(nn::load_tokenizer_from_kvrec(dataset.vocab_kvrec()));
 
     // 2. 构建 GPT 模型（vocab_size 来自数据集内嵌词表）
-    nn::Model model = NN_UNWRAP(nn::build_gpt_model(
+    nn::Model model = EX_UNWRAP(nn::build_gpt_model(
         engine,
         tokenizer->vocab_size(),
         128,    // d_model
@@ -386,11 +384,11 @@ int main() {
     scfg.clip_grad_norm = recipe.max_norm;   // 必须与配方一致（Trainer 前置校验）
     scfg.grad_accum_steps = recipe.accum_steps;
     nn::TrainingSession session =
-        NN_UNWRAP(nn::TrainingSession::create(std::move(model), scfg));
+        EX_UNWRAP(nn::TrainingSession::create(std::move(model), scfg));
 
     // 4. 数据集直连训练工厂：内部建 TextSampleSet（样本 = seq_len 窗口）并跑 epoch × step
-    auto trainer = NN_UNWRAP(nn::TextTrainer::create(std::move(session), dataset, recipe));
-    nn::TextTrainReport report = NN_UNWRAP(trainer.fit());
+    auto trainer = EX_UNWRAP(nn::TextTrainer::create(std::move(session), dataset, recipe));
+    nn::TextTrainReport report = EX_UNWRAP(trainer.fit());
     std::printf("steps=%zu samples=%zu final_lr=%.3e\n",
                 report.steps_executed, report.samples_executed,
                 static_cast<double>(report.final_lr));
@@ -417,61 +415,48 @@ int main() {
 #include <neuralnet.cpp/domain_gpt.hpp>
 
 int main() {
-    auto engine_owner = nn::CpuEngine::create();
-    nn::CpuEngine& engine = *engine_owner;
+    auto engine_owner = nn::create_cpu_engine();
+    nn::ComputeEngine& engine = *engine_owner;
 
-    // 1. 加载模型（v4+ 自描述格式：文件头部含 spec + tokenizer；Model 需预先构建以提供 spec 用于校验）
-    auto load_result = nn::load_model("gpt_model.nnmodel", model);
-    auto tokenizer_json = std::move(*load_result);
-    auto tokenizer = nn::load_tokenizer_from_string(tokenizer_json);
+    // 1. 先读文件头拿 spec → 按 spec 建模型 → 再载入参数
+    //    （v8 单格式双角色：role == Model 即推理角色，用 inference_only 构建可省掉三值层的 f32 latent）
+    nn::ModelSpec spec = EX_UNWRAP(nn::peek_any_model_spec("gpt_model.nnmodel"));
+    nn::Model model = EX_UNWRAP(nn::build_gpt_model_from_spec(
+        engine, spec, nn::PrecisionProfile{}, /*inference_only=*/true));
+    std::uint32_t model_version = 0;
+    std::string embedded_vocab = EX_UNWRAP(
+        nn::load_model("gpt_model.nnmodel", model, &model_version));
+    // 内嵌词表按模型版本分派（v5 及以下 JSON / v6 起 .nnvocab kvrec）
+    std::unique_ptr<nn::Tokenizer> tokenizer = EX_UNWRAP(
+        nn::load_tokenizer_from_model_blob(embedded_vocab, model_version));
 
-    // 或使用带规格参数的工厂函数（从二进制规格直接重建模型）：
-    // auto model_result = nn::build_gpt_model_from_spec(engine, spec_from_file("spec.bin"));
+    // 2. 编码提示文本（encode/decode 不返回 Result）
+    std::vector<std::size_t> prompt_tokens = tokenizer->encode("Once upon a time");
 
-    // 2. 编码提示文本
-    auto prompt_tokens = tokenizer->encode("Once upon a time");
+    // 3. 自回归生成：GPTModel::generate 已封装逐 token 前向 + host 侧采样
+    //    （temperature / top-k / top-p / 重复惩罚 / 固定种子见 nn::SamplingConfig）
+    auto& layer_ref = model.layer_at(0);
+    auto* gpt = dynamic_cast<nn::GPTModel*>(&layer_ref);
+    if (gpt == nullptr) return 1;   // RAPT 模型改用 nn::RAPTModel::generate
 
-    // 3. 自回归生成
-    const int max_tokens = 200;
-    const double temperature = 1.0;
+    nn::SamplingConfig sc;
+    sc.temperature = 1.0f;
+    sc.has_seed = true;
+    sc.seed = 1234;                 // 同 seed 同 prompt ⇒ 同输出
 
-    std::vector<std::size_t> generated(prompt_tokens.begin(), prompt_tokens.end());
-
-    for (int i = 0; i < max_tokens; ++i) {
-        // 构造输入: (seq_len, 1) — 取最后 seq_len 个 token
-        nn::Matrix input(spec.seq_len, 1);
-        // ... 填充 token（不足部分用 pad_id=0）...
-
-        auto x_t = engine.from_matrix(input);
-        auto logits = model.forward(*x_t);
-
-        // 取最后一个位置的 logits
-        auto logits_m = engine.to_matrix(*logits);
-        // logits_m: (vocab_size, seq_len*1)
-        // 最后一个位置: col = seq_len - 1
-
-        // 温度采样
-        std::vector<Scalar> probs(vocab_size);
-        Scalar max_logit = *std::max_element(/* last position logits */);
-        Scalar sum = 0;
-        for (std::size_t v = 0; v < vocab_size; ++v) {
-            probs[v] = std::exp((logits_m->at(v, seq_len-1) - max_logit) / temperature);
-            sum += probs[v];
-        }
-        for (auto& p : probs) p /= sum;
-
-        // 采样下一个 token
-        std::size_t next_token = /* argmax 或随机采样 */;
-        generated.push_back(next_token);
-
-        if (next_token == tokenizer->eos_id()) break;
-    }
+    const std::size_t max_new_tokens = 200;
+    std::vector<std::size_t> generated = EX_UNWRAP(
+        gpt->generate(engine, prompt_tokens, max_new_tokens, sc, tokenizer->eos_id()));
 
     // 4. 解码输出
     std::string output = tokenizer->decode(generated);
     std::cout << output << "\n";
 }
 ```
+
+> 注意 `max_new_tokens` 与 `seq_len` 的关系由模型内部的滑动窗口裁剪处理，调用方不必手工拼
+> `(seq_len, 1)` 输入；需要逐 token 自己控制采样/回灌时（如多轮对话）见
+> [`../development/02-cpp-api-manual.md`](../development/02-cpp-api-manual.md) §14。
 
 ---
 
@@ -490,16 +475,20 @@ int main() {
 
 ### 模型保存格式
 
-| 版本 | 格式 | 说明 |
-|------|------|------|
-| V5 | `[magic][version][precision][spec_len][spec: KeyValueRecord][matrices...][extra state][tokenizer]`，每个矩阵前带 1B 精度标签（f32/f16） | `save_model` 当前写入版本 |
-| V4 | 同上布局，矩阵无精度标签（按 f32 读取） | 仍可读取 |
-| V1/V2/V3 | 旧偏移量定长格式 | 不支持（header 校验阶段即拒绝，提示重新训练保存） |
+当前写出格式 = **v8**，且是**一份格式、两种角色**：
 
-- `save_model` 统一写入 v5；`load_model` 接受 v4 及以上自描述格式（v1/v2/v3 会提示重新训练保存）
-- 规格头为长度前缀 KeyValueRecord（自描述、无偏移量假设）；
-  版本默认值表保证字段缺失时回落默认（如 norm_type 缺失 → LayerNorm）；**例外：`norm_place` 缺失 → `None`（不额外加归一化）而非架构默认**，以保证旧 checkpoint 的参数布局逐位一致
-- v4/v5 模型推理时无需单独指定 `--vocab` 参数（嵌入词表随模型保存）
+| 角色 | 扩展名 | 内容 |
+|------|--------|------|
+| `nn::ModelRole::Model`（推理） | `*.nnmodel` | 三值层写**打包形态**（盘上 base-3 1.6 bpw + 逐行尺度 τ），无 f32 latent；训练状态段必须为空 |
+| `nn::ModelRole::Checkpoint`（训练断点） | `*.nnckpt` | 三值层写 f32 latent，并携带训练状态段（计数器 / 优化器 `t` / 训练配方含精度四槽 / 数据集身份） |
+
+文件布局：`[magic][version=8][precision][role 1B][spec: KeyValueRecord]` → 参数区（**参数级 `kind`** 条目，Dense / TernaryLatent / TernaryPacked2 / TernaryPacked3）→ role 门控的训练状态段（Model 角色写 0 长度）→ 文件尾 `[sha256 32B]["NNEND" 5B]` 整文件校验和（role 字节与校验和分别自 v7 / v8 起存在）。
+
+- `save_model(filename, model, spec, tokenizer_data = {}, role = ModelRole::Model, ckpt = {})` 统一写 v8；`load_model` / `verify_model_integrity` 先校验尾部校验和（截断/损坏明确报错）。
+- 读盘兼容：v4/v5/v6/v7 老文件仍可读（v7 及以下无状态段 ⇒ 冷启动语义；v7 及以下无尾部标记，`load_model` 不做整文件校验）。
+- `.nnmodel` 载入意图：默认 `nn::WeightLoadIntent::Inference`（部署只读态）；续训 / SFT 传 `Trainable`（按文件 τ 反量化成 f32 latent，可反向、可更新）。
+- 规格头为长度前缀 KeyValueRecord（自描述、无偏移量假设）；版本默认值表保证字段缺失时回落默认（如 `norm_type` 缺失 → LayerNorm）；**例外：`norm_place` 缺失 → `None`（不额外加归一化）而非架构默认**，以保证旧 checkpoint 的参数布局逐位一致。
+- 模型推理时无需单独指定 `--vocab`（嵌入词表随模型保存；未嵌入时 `text_infer --vocab` 指向 `.nnvocab`）。
 
 ---
 
@@ -579,7 +568,7 @@ python gui.py
 
 1. **选择数据集** — 点击"浏览…"选择 `datasets/mnist_data` 目录（默认已填好）
 2. **设置保存路径** — 模型训练完成后保存的 `.nnmodel`（推理角色；断点续训用 `.nnckpt`）文件路径
-3. **配置超参数** — 轮数、学习率、批大小、优化器（`sgd`/`adam`/`adamw`/`adamwquant`/`adamwint8`/`muon`）、权重衰减
+3. **配置超参数** — 轮数、学习率、批大小、优化器（下拉名单运行时从 CLI `--help` 派生，真源是 `nn::optimizer_names()`）、权重衰减
 4. **选择模型类型**：
    - `mlp`：可自定义层维度（如 `784,512,256,128,10`）
    - `transformer`：可配置模型维度、注意力头数、FFN 维度、层数、Patch 大小
@@ -738,7 +727,7 @@ python gui.py
 **操作步骤：**
 
 1. **选择训练文本** — 用于训练分词器的 `.txt` 文件
-2. **设置输出路径** — 分词器模型保存的 JSON 文件
+2. **设置输出路径** — 分词器词表保存的 `.nnvocab` 文件（kvrec v2）
 3. **选择类型** — `bpe`（字节级 BPE）或 `charbpe`（字符级 BPE，中文推荐）
 4. **配置参数** — 词表大小（默认 5000）、最小合并频率（默认 2）
 5. **点击 "▶ 开始训练"**
@@ -749,7 +738,7 @@ python gui.py
 
 **操作步骤：**
 
-1. **选择词表** — 加载分词器 JSON 文件
+1. **选择词表** — 加载 `.nnvocab` 词表文件
 2. **选择操作模式**：
    - **编码+解码验证** — 输入文本，查看编码再解码的完整流程
    - **仅编码** — 将文本编码为 token ID 序列

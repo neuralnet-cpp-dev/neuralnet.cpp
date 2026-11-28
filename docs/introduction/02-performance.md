@@ -1,6 +1,7 @@
 # 性能优化手段
 
 > **读者**：想了解本库架构/性能/算法的读者（调用者视角的总览）。总索引见 [`../README.md`](../README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：性能由五层手段叠加——自适应并行（`PARALLEL_THRESHOLD=524288`）+ latch 零分配线程池、`BLOCK_SIZE=64` 缓存分块、表达式 DSL 融合（GPU 折叠成单 kernel）、fold 单遍流式注意力（S 不物化）、`-O3 -march=native` 且**不用 `-ffast-math`**；收益与实测数字见文末汇总表。
 > **状态**：现行。
 本文档详细梳理 neuralnet.cpp 项目中的所有性能优化策略，涵盖 CPU 多线程、缓存优化、GPU 加速、内存管理、算法级优化等层面。
 
@@ -123,7 +124,7 @@ for i_block in range(0, M, BLOCK_SIZE):
 
 ### Release 模式编译标志
 
-> **不使用 `-ffast-math`**：为保证 NaN/Inf 传播与训练数值稳定性，项目明确禁用 `-ffast-math`。实际 Release 标志（Clang/GCC，权威来源 `CMakeLists.txt:77/79`）为 `-O3 -fno-math-errno -fno-trapping-math -funroll-loops -march=native`，另加工程告警集 `-fno-exceptions -Wall -Wextra -Wpedantic -Werror`（注意 **`-funroll-loops` 是启用的**；MSVC 分支为 `/O2 /fp:precise`——`/fp:fast` 会禁用 NaN 语义，实测 `precision_type_test` 的 NaN 断言在 `/fp:fast` 下被编译器折叠为假失败，与本铁律冲突，故 MSVC 固定用 precise）。
+> **不使用 `-ffast-math`**：为保证 NaN/Inf 传播与训练数值稳定性，项目明确禁用 `-ffast-math`。实际 Release 标志（Clang/GCC，权威来源 `CMakeLists.txt` 的 `RELEASE_FLAGS` 定义）为 `-O3 -fno-math-errno -fno-trapping-math -funroll-loops -march=native`，另加工程告警集 `-fno-exceptions -Wall -Wextra -Wpedantic -Werror`（注意 **`-funroll-loops` 是启用的**；MSVC 分支为 `/O2 /fp:precise`——`/fp:fast` 会禁用 NaN 语义，实测 `precision_type_test` 的 NaN 断言在 `/fp:fast` 下被编译器折叠为假失败，与本铁律冲突，故 MSVC 固定用 precise）。
 
 ```cmake
 # CMakeLists.txt（Clang/GCC；NN_ENABLE_NATIVE=ON 时含 -march=native）
@@ -297,8 +298,8 @@ class PositionalEncoding {
 ### 表达式模板（DSL）
 
 ```cpp
-// expr_dsl.hpp — 表达式写在 Layer 内；CPU 编译期模板求值 / GPU AOT 融合
-// 单次遍历、无临时矩阵（GPU 侧折叠成一条融合 kernel）
+// expr_dsl.hpp — 表达式写在 Layer 内；CPU 编译期模板求值 / GPU 运行期 JIT 融合
+// 单次遍历、无临时矩阵（GPU 侧折叠成一条融合 kernel，miss 时现编并写 .nnk）
 auto y = dsl::compute(engine, dsl::max(dsl::leaf(*x), Scalar{0}), rows, cols);
 auto z = dsl::compute(engine, dsl::leaf(*a) + dsl::leaf(*b) * dsl::leaf(*c), rows, cols);
 ```

@@ -2,9 +2,11 @@
 
 > **读者**：调用者（库使用者）——要在自己的 CMake 工程里用 neuralnet.cpp，或要在本仓
 > 加文件 / 加 shader / 加测试。总索引见 [`README.md`](README.md)。
+> **一句话结论**：接入只需 `add_subdirectory` + 链 `neuralnet::nn` 两行（C++26/GPU/SPIR-V
+> 头目录/告警选项全部经接口传递）；GPU 表达式走运行期 JIT + `.nnk` 缓存，**无需任何构建期注册**。
 >
 > 消费方的最小接入也可以看 [`../usage/05-consume-as-library.md`](../usage/05-consume-as-library.md)；
-> 本文是**完整版**：全部构建开关、GPU 语义、自研算子融合注册、跨平台与故障排查。
+> 本文是**完整版**：全部构建开关、GPU 语义、运行期 JIT、跨平台与故障排查。
 > **状态**：现行。
 
 ---
@@ -41,9 +43,9 @@ target_link_libraries(my_app PRIVATE neuralnet::nn)
 
 int main()
 {
-    auto engine_owner = nn::CpuEngine::create();
-    nn::CpuEngine& engine = *engine_owner;
-    nn::Model model = NN_UNWRAP(nn::build_mnist_mlp_model(engine));
+    auto engine_owner = nn::create_cpu_engine();   // 工厂（实现编在 libnn-cpu.so，经工厂拿）
+    nn::ComputeEngine& engine = *engine_owner;
+    nn::Model model = EX_UNWRAP(nn::build_mnist_mlp_model(engine));
     (void)model;
     return 0;
 }
@@ -77,7 +79,7 @@ target_link_libraries(my_app PRIVATE neuralnet::nn)
 - **GPU（若启用）**：宏 `NN_HAS_VULKAN`、`Vulkan::Vulkan` 链接、以及
   「shader 生成先于你的 TU 编译」的顺序依赖；
 - **库头需要的接口选项**：Clang 的 `-Wno-pass-failed` / `-fexperimental-library`、
-  MSVC 的 `/utf-8`、`/Zc:preprocessor`（否则 `NN_UNWRAP` / `NN_EXIT` 会被
+  MSVC 的 `/utf-8`、`/Zc:preprocessor`（否则 `EX_UNWRAP` / `EX_EXIT` 会被
   传统预处理器静默展开错）。
 
 > 你**不要**自己写任何 Vulkan 相关 CMake。源码里 `#ifdef NN_HAS_VULKAN` 分支即可。
@@ -195,7 +197,7 @@ include 路径全部来自 `target_include_directories`（`include/` +
 
 ## 8. 编译耗时
 
-本工程 header-only，单 TU 首次 parse `nn.hpp`（含 44 份原语 SPIR-V 嵌入头 + AOT 融合注册表，
+本工程 header-only，单 TU 首次 parse `nn.hpp`（含 44 份原语 SPIR-V 嵌入头，
 约 7MB 头文本）较慢——本机实测约 17.5s 无 PCH。src/ 全量模块化（P5，docs/internal/35 D8）
 后**共享 PCH 机制已整体删除**（D9），消费方经 `-fmodule-file` 从 BMI 取声明；落地提速项
 （默认开启，无需配置）：
@@ -207,7 +209,7 @@ include 路径全部来自 `target_include_directories`（`include/` +
 3. 编译器缓存探测扩到 ccache / sccache（可用 `-DNN_COMPILER_LAUNCHER=<path>` 指定），
    但**模块消费方一律绕开 launcher**（ccache 4.13 不支持标准 C++ modules，key 不含
    `-fmodule-file` 的 BMI 内容 → "BMI 重编 + 消费方源码没动"时会吐出旧 .o）；
-4. **BMI 是消费方 TU 的真实编译依赖**（P6 修复，2026-11-06）：`nn_use_modules` 经
+4. **BMI 是消费方 TU 的真实编译依赖**：`nn_use_modules` 经
    `OBJECT_DEPENDS` 把 pcm 挂进每个源文件编译边——`add_dependencies` 在 ninja 里是
    order-only（pcm mtime 变不触发 TU 重编）且 clang 的 `-MD` depfile 不记录 pcm，
    缺了它改公共头只重编 BMI、消费方 .o 保留旧实例化（陈旧代码）。
@@ -229,9 +231,9 @@ include 路径全部来自 `target_include_directories`（`include/` +
 
 ## 8.1 C++ 模块（粒度导入，无条件构建）
 
-自 2026-11-01 起本仓提供**粒度 C++20 模块**消费路径；P5（2026-11-06）铺满 **13 个域模块**
+本仓提供**粒度 C++20 模块**消费路径，铺满 **13 个域模块**
 （`nn.core` / `nn.kvrecord` / `nn.dataset` / `nn.tokenizer` + expr/engine/layer/loss/opt/
-model/train/domain/cli，DAG 叶子链 `core→kvrecord→dataset→tokenizer`、P4 新域全部 DEPS core），
+model/train/domain/cli，DAG 叶子链 `core→kvrecord→dataset→tokenizer`、新域全部 DEPS core），
 src/ 全量 import 化。动机与实测结论见 `research/modules-import-nn/README.md` §6
 （**非提速路径**，价值 = 标准符合性 + 精确依赖 + 摆脱 PCH）。
 
@@ -248,7 +250,7 @@ src/ 全量 import 化。动机与实测结论见 `research/modules-import-nn/RE
   `nn_use_modules(<目标> ${NN_ALL_MODULES})`：链接模块 INTERFACE + **`OBJECT_DEPENDS` 把
   BMI 挂进每个源文件编译边**（真实依赖，见 §8 第 4 条）+ 绕开 ccache launcher。
   残留 `#include <neuralnet.cpp/…>` 由 configure 期 `nn-gate` 门禁拦截（P6-2）。
-- **硬约束**：宏（`NN_TRY` / `NN_UNWRAP` 等）不可导出 → 消费方显式 include **宏岛头**
+- **硬约束**：宏（`EX_TRY` / `EX_UNWRAP` 等）不可导出 → 消费方显式 include **宏岛头**
   `exstl/error_macros.hpp`（P2/D3 拆出，`exstl/errors.hpp`/`exstl/assert.hpp` 经它提供宏）；
   STL 留在全局片段 → 消费方自带用到的 STL 头（缺了会报 "missing '#include'"）。`NN_EXPR_SCAN`
   宏收集链已随 P3 拆除（AOT 收集由运行期 JIT 预热替代，35 号 D4），无域再依赖该宏。
@@ -268,8 +270,8 @@ src/ 全量 import 化。动机与实测结论见 `research/modules-import-nn/RE
   `NN_BUILD_APPS=OFF` 时不构建模块消费方 TU，其自身编译器只需支持 C++26
   （Clang / GCC / MSVC 均可；MSVC 走 `/std:c++latest`）。
 - **MSVC**：消费方用 cl.exe 编译**自己的** TU 时，必须带 `/Zc:preprocessor`（已作为接口
-  选项随门面传递）。`cl.exe` 默认的传统预处理器会把 `NN_UNWRAP(x, msg)` 静默退化成
-  逗号表达式（条件恒真、检查永不触发），`NN_EXIT` 直接 `C3861`。
+  选项随门面传递）。`cl.exe` 默认的传统预处理器会把 `EX_UNWRAP(x, msg)` 静默退化成
+  逗号表达式（条件恒真、检查永不触发），`EX_EXIT` 直接 `C3861`。
 - **Clang + libc++**：`-Werror` 下 libc++ 会对「记录类型但从未使用」的局部变量报
   `-Wunused-variable`（libstdc++ 不报）——属真实死变量，删掉即可。
 - **`-fno-exceptions` 不传递**：库头不使用异常，消费方按自己的异常策略编译即可。

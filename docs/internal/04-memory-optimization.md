@@ -1,6 +1,6 @@
 # 显存优化计划（Memory Optimization）—— GPT + Vulkan/CPU 训练显存下探
 
-> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history.md`](../history/history.md)。
+> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
 > **状态**：现行。
 
 > 文档状态：**L1 激活重计算（梯度检查点）已实施 / L2 内存池整块归还 + 统计已实施**（L3 远期）。
@@ -35,7 +35,7 @@
 - 验收：`src/rapt_checkpoint_test.cpp` 并入 `rapt_test`，stride∈{1,2} 与全存基线**逐位一致（max_abs=0）**；GPU 侧 `rapt_offload_test` 与全存基线逐位一致。
 
 **L2 内存池整块归还 + 统计**
-- `MemoryPool`：`PoolStats` + `pool_debug_stats()`（块数/占用/空闲/碎片）、`release_idle_blocks()`（整块 `vkFreeMemory` + 从 `blocks_` 移除；`retain_free_bytes_` 保留阈值 + **空闲龄期**——只归还上次 release 以来未被子分配过的全闲块，稳态工作块每步复用不抖动，2026-11-15）、`set_retain_free_bytes()`。
+- `MemoryPool`：`PoolStats` + `pool_debug_stats()`（块数/占用/空闲/碎片）、`release_idle_blocks()`（整块 `vkFreeMemory` + 从 `blocks_` 移除；`retain_free_bytes_` 保留阈值 + **空闲龄期**——只归还上次 release 以来未被子分配过的全闲块，稳态工作块每步复用不抖动）、`set_retain_free_bytes()`。
 - `GpuBackend::release_idle_pool_blocks()`（先 `flush_pending_destroys()` 再归还）；`ComputeEngine` 提供 `release_idle_pool_blocks()` / `pool_stats()`；`GpuEngine` override。
   - **现行口径（M5）**：`pool_stats()` 不再有"CPU 返回空串"的空档——无池引擎（CPU）默认返回**宿主直配账本** `direct{ blocks=… live_bytes=… peak_bytes=… total_blocks=… total_bytes=… }`（`nn::host_alloc_ledger()`，在 `algebra_matrix.hpp` 的 `MatrixT` 分配/释放路径记账，relaxed 原子、元素热循环零参与）；`release_idle_pool_blocks()` 对 CPU 是**语义成立的 no-op**（直配无整块可归还）。两引擎同一动词、都非空，训练日志一套代码读两个引擎（17 §4.5）。
 - 接入：`text_train` 的 `--checkpoint-every N` 与每 step 末尾 `release_idle_pool_blocks()`（end_batch 提交完成、延迟销毁已 flush 后调用，安全）。
@@ -103,7 +103,7 @@ fp32 基线下激活、梯度、权重、优化器态全部 4B。
 
 ### 注意力形态（L3，语义复杂）
 
-注意力 forward 为**单 fold kernel**（`FoldSpec` 分块流式：QKᵀ/掩码/online softmax/ΣwV 逐块完成，S 在 kernel 内逐块存在、从不落显存，见算子融合文档"关键算法"章状态横幅），backward 为 R/X 表达式 + `batched_matmul`。该路径已消除 `BH·seq²` 物化，剩余驻留为逐层 Q/K/V 激活集（属 L1 激活重计算可覆盖范围）。**不手写** flash-attention 类融合 kernel：沿用现有自动融合/算子生成路径（fold 生成器即 AOT 结构驱动生成，非手写 kernel），由 L3 的自动融合优化统一推进。
+注意力 forward 为**单 fold kernel**（`FoldSpec` 分块流式：QKᵀ/掩码/online softmax/ΣwV 逐块完成，S 在 kernel 内逐块存在、从不落显存，见算子融合文档"关键算法"章状态横幅），backward 为 R/X 表达式 + `batched_matmul`。该路径已消除 `BH·seq²` 物化，剩余驻留为逐层 Q/K/V 激活集（属 L1 激活重计算可覆盖范围）。**不手写** flash-attention 类融合 kernel：沿用现有自动融合/算子生成路径（fold 生成器即运行期 JIT 按结构现编，非手写 kernel），由 L3 的自动融合优化统一推进。
 
 ### 分布式分片（超长序列，远期）
 
@@ -199,5 +199,5 @@ fp32 基线下激活、梯度、权重、优化器态全部 4B。
 ## 与既有约束的关系
 
 - **不破坏分层铁律**：L1/L2 只在 `Model`/`Layer` 契约与 `backend` 内存管理内实现，`ComputeEngine` 原语与 `expr_dsl` 不动。
-- **不破坏注册表/AOT**：L1/L2 不引入新 shader、不删改 `expr_registry`；不破坏主路径 JIT 兜底。
+- **不动 `.nnk` 缓存语义**：L1/L2 不引入新 shader、不改 `expr_spec_key` 结构；运行期 JIT 路径不受影响。
 - **不违背确定性**：全部路径保持定点、可复现；L1/L2 与精度设置正交（f16 混合精度另行记录在 05-mixed-precision，本文档账目为 fp32 口径）。

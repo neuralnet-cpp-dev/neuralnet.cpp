@@ -70,8 +70,8 @@ ctest --preset dev              # 或 ctest --test-dir build --output-on-failure
 ctest --test-dir build -R gradcheck   # 只跑匹配的
 ```
 
-**本地必须跑**：CI 目前只做「构建 + 打包可执行文件」（见 §6），**不跑 ctest**——
-那是 [`docs/internal/18-roadmap.md`](docs/internal/18-roadmap.md) 里 P0-1 的待办。所以测试是你自己的门禁。
+**本地必须跑**：CI 已在构建阶段真跑 `ctest`（见 §6），但无 GPU 的 runner 上需 Vulkan 的用例按 77 记 skip——
+所以**你本机的专项测试仍是你自己的门禁**，别指望 CI 兜住。
 
 改到下面这些区域时，请把对应专项测试一起跑（都在 ctest 里）：
 
@@ -96,8 +96,9 @@ NN_VULKAN_DEVICE=850M ./build/test/bitnet_struct_test --gpu     # 显式选卡
 ### 3.1 先记住这 5 条（其余见 `AGENTS.md` §5 的 14 条铁律）
 
 1. **不许 `throw` / `try` / `catch`**（`-fno-exceptions` 强制）。错误一律 `Result<T> = std::expected<T, Error>`，
-   手写错误检查用宏族：传播 `NN_TRY/NN_TRY_MSG/NN_TRY_CHECK`、终止 `NN_UNWRAP/NN_EXIT`、源头 `NN_FAIL`。
-   前置条件校验用 `NN_ASSERT_ALWAYS` / `NN_FATAL`（NDEBUG 下同样生效）。
+   错误检查一律走宏族（真源 `exstl/include/exstl/error_macros.hpp`）：传播 `EX_TRY/EX_TRY_MSG/EX_TRY_CHECK`、
+   解包+终止 `EX_UNWRAP`、解包+退出码 `EX_EXIT`、源头 `EX_FAIL`。
+   前置条件校验用 `EX_ASSERT_ALWAYS` / `EX_FATAL`（与构建类型无关，Release 下同样打印 file:line 后终止）。
 2. **不许 `new`/`delete`/裸指针所有权**：`std::vector` / `std::unique_ptr` / `std::span`。
 3. **不穿透分层**：Matrix(L1) 不写算法、Layer(L2) 不写底层计算、shader 里不写 ReLU/Softmax 这类算法。
 4. **张量存储不许绕过引擎**：建/读/写/reshape 一律走 `ComputeEngine`（`Tensor` 的存储访问器是私有的，
@@ -119,8 +120,8 @@ git clang-format --diff          # 只看会改什么
 clang-format -i path/to/new_file.hpp
 ```
 
-> 全仓已于 2026-10-31 按 `.clang-format` **统一格式化**（提交 `5854b98`），
-> 现有代码即基线；新增/改动代码用上面的增量方式保持一致即可。**请不要在功能 PR 里顺手格式化无关文件。**
+> 全仓按 [`.clang-format`](.clang-format) **统一格式化**，现有代码即基线；
+> 新增/改动代码用上面的增量方式保持一致即可。**请不要在功能 PR 里顺手格式化无关文件。**
 > 缩进/行尾/编码这类字符级约定由 [`.editorconfig`](.editorconfig) 与 [`.gitattributes`](.gitattributes) 统一（**全仓 LF**）。
 
 ### 3.3 提交信息

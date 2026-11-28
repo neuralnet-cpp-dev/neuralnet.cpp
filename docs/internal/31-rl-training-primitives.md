@@ -1,6 +1,9 @@
 # 31 — RL 训练原语与可组合训练基础设施
 
-> **读者**：项目开发者（本仓内部设计文档）。
+> **读者**：项目开发者（本仓内部设计文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：RL 能力落在**通用训练原语**上（`TensorSchema`/`NamedTensorSet`/`GradientBundle`、
+> schema 化 experience、可替换 `PolicyDistribution`、`TrainingGroupSession`、可替换 rollout 编排），
+> RL-0…RL-2b 全部已实施并随 `v1.12.0` 发布；新增 RL 表达式零登记（运行期 JIT + `.nnk`）。
 > **状态**：现行（**已实施，随 `v1.12.0` 发布**）。
 > **需求来源**：[GitHub issue #23](https://github.com/EthanPeng-2048/neuralnet.cpp/issues/23)。
 > **用户裁定（2026-10-23）**：当前主线切到 RL；f16 与训练性能项继续后移，不作为 RL 的前置。
@@ -411,7 +414,7 @@ CheckpointEnvelope
 7. categorical log-prob/entropy 与有限差分；
 8. 标准 preset 与手工组件组合在相同输入上数值一致；
 9. 自定义 experience 字段可被自定义 objective 读取，核心代码零分支；
-10. `scan_exprs` 覆盖所有运行期表达式结构；CPU 必跑，Vulkan 有 smoke；
+10. 运行期表达式结构在 GPU 首跑由 JIT 现编并写 `.nnk`（零登记）；CPU 必跑，Vulkan 有 smoke；
 11. 全部失败路径返回 `Result`，不依赖探针构建。
 
 ### RL-2 — 通用编排与多模型
@@ -514,8 +517,8 @@ provider 只固定 pipeline 自身 RNG/计数 section，消费者 buffer/replay 
   **46 pass + 21 skip**；
 - WSL g++ 15.2/libstdc++ 与 clang 24/libc++ / Release CPU-only：均为 **67/67**，
   其中 **48 pass + 19 skip**；
-- `scan_exprs`：库内 **158 条**融合表达式，RL 的 PPO clip/value、梯度选择和 reduction
-  路径均已进入注册表（预热）；
+- 融合表达式覆盖：RL 的 PPO clip/value、梯度选择和 reduction 路径均经 GPU 首跑 JIT 现编入 `.nnk`
+  （当时以 `scan_exprs` 预热登记计 158 条；该收集链已删除，现行 = 运行期 JIT + `model_warmup`）；
 - `rl_gpu_smoke_test` 覆盖 GAE、PPO preset、GRPO preset 的设备执行，通过。
 
 skip 均为既有条件门禁（无 GPU 构建的 GPU 用例、缺失 CLI app 的发现类用例、以及

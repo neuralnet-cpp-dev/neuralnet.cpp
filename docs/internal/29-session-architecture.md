@@ -1,6 +1,8 @@
 # 29 — Session 层：TrainingSession / TrainingGroupSession / InferenceSession
 
-> **读者**：项目开发者（本仓内部工作文档）。分册定位见 [`README.md`](README.md)。
+> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)。
+> **一句话结论**：`TrainingSession` 拥有 Model + Optimizer 并让二者同生共死（结构性消除 UAF），是
+> **唯一**的训练单步入口；`InferenceSession` 仍是设计占位，多模型场景用通用 `TrainingGroupSession`。
 > **状态**：现行（**P2a/P2b 已实施，随 `v1.10.0` 发布**）；
 > ✅ **P2b 已实施（2026-10-21，v1.10.0-rc0.1）**：`TrainingSession` 持有 `TrainState`；
 > 数据集经 `TextSampleSet`（样本 = 窗口）**直接接入训练工厂 `TextTrainer`**，CLI 退出训练循环
@@ -207,10 +209,10 @@ private:
 - **数据集直接接入训练工厂**（`text_trainer.hpp`）：
 
   ```cpp
-  auto dataset = NN_UNWRAP(nn::Dataset::open(path));
-  auto session = NN_UNWRAP(nn::TrainingSession::create(std::move(model), session_cfg));
-  auto trainer = NN_UNWRAP(nn::TextTrainer::create(std::move(session), dataset, recipe));
-  auto report  = NN_UNWRAP(trainer.fit());   // epoch×step / 累积 / 裁剪 / 评估
+  auto dataset = EX_UNWRAP(nn::Dataset::open(path));
+  auto session = EX_UNWRAP(nn::TrainingSession::create(std::move(model), session_cfg));
+  auto trainer = EX_UNWRAP(nn::TextTrainer::create(std::move(session), dataset, recipe));
+  auto report  = EX_UNWRAP(trainer.fit());   // epoch×step / 累积 / 裁剪 / 评估
   ```
 
   `TextTrainer` 拥有 Loss 与循环，接受 hooks（进度输出、梯度日志、探针、定期断点）。

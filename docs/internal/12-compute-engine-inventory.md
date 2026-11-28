@@ -1,6 +1,6 @@
 # 计算引擎现状盘点
 
-> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history.md`](../history/history.md)。
+> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
 > **状态**：现行。
 
 > 本文只记录**当前状态**：引擎接口清单、表达式求值机制、与目标形态的差距。
@@ -12,17 +12,16 @@
 > CPU 求值机制 **2 套**
 > （DSL 模板路径 + IR 解释器，见 §3）；ctest 注册数随新增用例增长（**完整枚举只写在 `docs/internal/18` §2**，
 > 此处不重复以免漂移）。
-> `error_macro_test`（错误处理宏族 `NN_UNWRAP`/`NN_EXIT`/`NN_TRY_MSG`/`NN_FAIL`）与 `kvrec_test`/`nnvocab_test`/`dataset_test`
+> `error_macro_test`（错误处理宏族 `EX_UNWRAP`/`EX_EXIT`/`EX_TRY_MSG`/`EX_FAIL`）与 `kvrec_test`/`nnvocab_test`/`dataset_test`
 > （统一数据集 KVRecord v2 / `.nnvocab` / `.nndataset`，见 `docs/internal/19`）均在主仓 `src/`（2026-11-01 子仓合并回主仓后回归主仓 ctest）；
 > `dsl_shape_infer_test` = `dsl::compute`/`compute_reduce` 的**无形状重载**（推导口径 + 负例）。
 >
-> 历史演进与收敛记录（计算类原语全量迁 DSL、算子收敛与遗留物
-> 清理、接口数字 58→49 / 直调 35→23 的过程）已移入 `docs/history/history.md`；**M4
-> 后直调 23→21**：`from_matrix`/`to_matrix` 退出 L2（铁律 #12 / 17 §3 D11，层自算辅助
-> 数据改走 `nn::upload_span/download_span`，它们是自由函数、不计入 `engine.<op>(` 口径）。
-> **IR-C（移除后已恢复）**：`begin_expr/end_expr` + `expr_graph.hpp` 现行，
-> P1/P2 已落地，`Adam::step`/`AdamW::step` 直调 `begin_expr`（直调 21→22）。移除期记录见
-> `docs/history/history.md`，定位修正与取舍见 `03-ir-optimization.md` §5.3。
+> 收敛口径：**计算类原语一律经 DSL**（`dsl::compute`/`compute_into`/`compute_reduce`），
+> 不经 Layer 直调；`from_matrix`/`to_matrix` 自 M4 起退出 L2（铁律 #12 / 17 §3 D11，层自算
+> 辅助数据改走 `nn::upload_span/download_span`，它们是自由函数、不计入 `engine.<op>(` 口径）。
+> **IR-C**（`begin_expr/end_expr` + `expr_graph.hpp`）为现行能力，`Adam::step`/`AdamW::step`
+> 直调 `begin_expr`；定位与取舍见 `03-ir-optimization.md` §5.3。
+> 演进与收敛过程记录见 `docs/history/history.md`。
 
 ---
 
@@ -35,7 +34,7 @@
 |------|------|
 | 纯 Matrix（无 Tensor） | `algebra_*` 在用，是 `Tensor` 的底层存储 + CPU 手写 kernel |
 | `forward_gpu` / `backward_gpu` 双实现 | 不存在（仅注释残留） |
-| eager（直接调引擎算子） | Layer 仍直调 **38 个**算子，且全部是基础设施 / 数据搬运 / 状态扫描 / fold 执行（结构自登记） / 三值打包 / 张量形变（见 §2.1）；计算类原语一律走 DSL |
+| eager（直接调引擎算子） | Layer 仍直调 **38 个**算子，且全部是基础设施 / 数据搬运 / 状态扫描 / fold 执行 / 三值打包 / 张量形变（见 §2.1）；计算类原语一律走 DSL |
 | `begin_expr` / `end_expr`（IR-C 录制图） | ✅ 现行（P1 机制 + P2 写穿多输出；`expr_graph.hpp`，见 §4.2/§4.3） |
 | `dsl::compute` | ✅ 当前主推，被 Layer 大量使用 |
 
@@ -63,14 +62,14 @@
 ### 2.1 被 Layer / Loss / Optimizer **直接调用**的算子：38 个
 
 （统计口径：`compute_layer*.hpp` + `compute_loss.hpp` + `compute_optimizer.hpp` +
-`model_container.hpp` + `compute_position_encoding.hpp` 中出现的 `engine.<op>(`，排除
-`engine_.reset(...)` 这类非算子调用；
+`model_container.hpp` + `compute_position_encoding.hpp` 中出现的 `engine.<op>(` 与
+`engine_.<op>(`（成员绑定形态），排除 `engine_.reset(...)` 这类非算子调用；
 复现：`bench/doc_inventory.ps1`）
 
 ```
-begin_batch, begin_expr, cast, cast_into, clone, col_reduce_max, col2im, copy_into,
+begin_batch, begin_expr, cast, cast_into, clone, col_reduce_max, col2im,
 create_offload_buffer, create_tensor, device, end_batch, eval_expr, flush_batch,
-gather_rows, get, grouped_reduce_sum, im2col, insert_rows, matmul_q, matmul_q_i8, matmul_q_t,
+gather_rows, grouped_reduce_sum, im2col, insert_rows, matmul_q, matmul_q_i8, matmul_q_t,
 offload_restore, offload_save, outer_col, quantize_i8, quantized_adamw_step,
 rearrange_3d, reshape, scale_inplace, scan_prefix_outer, scan_suffix_outer,
 scatter_add_rows, slice_rows, transpose, trit_pack_into, try_create_tensor,
@@ -87,12 +86,12 @@ clone、reshape、try_create_tensor、zero）、**数据搬运**（transpose/sli
 rearrange_3d/gather_rows/scatter_add_rows/im2col/col2im——DSL 表达式是"每输出元素
 独立计算"模型，搬运类的不规则索引/原子累加不属于它）、**状态扫描**（scan_prefix_outer/
 scan_suffix_outer/outer_col——顺序状态机，DSL 无此语义）、`eval_expr`（fold 执行
-路径：构造与登记同在**定义方**经 `FoldAnchor` 自登记——通用样例在 `expr_fold.hpp`、
+路径：`FoldSpec` 由**定义方**直接给出——通用样例在 `expr_fold.hpp`、
 注意力组合在 `compute_layer_attention.hpp`），`begin_expr`（IR-C
 录制段入口：`Adam::step`/`AdamW::step` 打开图录制，`ExprSegment` 守卫收口）。
 **三值/量化原语**（`matmul_q`/`matmul_q_t`/`matmul_q_i8`/`trit_pack_into`/`quantize_i8`/
 `unpack_i8`/`quantized_adamw_step`/`scale_inplace`/`col_reduce_max`——`BitLinear` 与
-int8/AdamW 量化路径的 op-level 原语，不进 DSL 注册表，见 `docs/internal/21` §4.12）。
+int8/AdamW 量化路径的 op-level 原语，不进 DSL 融合路径，见 `docs/internal/21` §4.12）。
 **`from_matrix`/`to_matrix` 自 M4 起退出本列**（铁律 #12：L2+ 禁用 Matrix 型 I/O
 动词），层自算辅助数据改走 `nn::upload_span/download_span/download_vector`
 （自由函数，不进 `engine.<op>(` 统计）。）
@@ -220,7 +219,7 @@ DSL 表达式，见 §2.1/§7.2），eager 只剩基础设施、不可约原语�
 
 | 差距 | 现状 | 说明 |
 |------|------|------|
-| A. Layer 直调算子 | **38 个**（全部为基础设施/张量形变/数据搬运/状态扫描/fold 执行（自登记）/IR-C 录制段开合/三值量化打包） | ✅ **计算类原语已全部退出 Layer 直调**：Layer 只写 DSL；保留的 38 个按 §7.2 分类属"必须保留为层可见原语"（见 §2.1）；M4 起 `from_matrix`/`to_matrix` 也已退出 L2 |
+| A. Layer 直调算子 | **38 个**（全部为基础设施/张量形变/数据搬运/状态扫描/fold 执行/IR-C 录制段开合/三值量化打包） | ✅ **计算类原语已全部退出 Layer 直调**：Layer 只写 DSL；保留的 38 个按 §7.2 分类属"必须保留为层可见原语"（见 §2.1）；M4 起 `from_matrix`/`to_matrix` 也已退出 L2 |
 | B. 求值机制 | **CPU 2 套 + GPU JIT** | ⚠️ 目标只剩 DSL + 引擎 lowering；余量 = 含归约/matmul 表达式仍走串行解释器（机制 2），即 §7.5 的 CPU lowering 缺口 |
 | C. 融合世代 | eager / dsl 并存 | eager 中待收敛的重复逐元素路径已清空，只剩 §7.2 ③ 不可约原语按设计公开；IR-C（图录制融合）现行（见 §4.2 与 `03-ir-optimization.md` §5.3） |
 | D. 死代码 | 无 | 无调用点接口已清空（历史清单见 `docs/history/history.md`） |

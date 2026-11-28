@@ -52,7 +52,7 @@
 |---|---|
 | 全局 `ThreadPool`（`exstl/threadpool.hpp` 单例） | 池本身线程安全；所有 CPU 引擎共享 → 多引擎并发 forward 会 oversubscribe，可通过环境/配置调池大小（见该头文件） |
 | 精度编译期特化表 / 剖析计数器（`core_profile.hpp`） | 内部有 mutex，线程安全（只影响诊断输出，不影响计算语义） |
-| AOT 融合注册表 | 构建期生成、运行期只读 → 安全 |
+| `.nnk` 算子缓存（运行期 JIT 落盘，`NN_KERNEL_CACHE_PATH`） | 写入 = 原子替换（temp+rename），POSIX 进程间另有 `.lock` 排他 flock（锁内合并并发落盘），Windows 侧仅原子替换；同引擎的首次现编/建管线仍受规则 1 约束（必须串行） |
 
 ## 5. 服务化下游的设计模板
 

@@ -5,9 +5,9 @@
 > P0（安全修复）/ P1（v3 core）/ P3（backend 弱缓存）已完成并全绿；Session 层 P2a/P2b 见
 > [`29`](29-session-architecture.md)（**P2b 已于 2026-10-21 落地，v1.10.0-rc0.1**）；P4 文档收尾随本分支。决策记录见 §3；Session 层（原第 3 项）拆到
 > [`29-session-architecture.md`](29-session-architecture.md)。
-> **替代关系**：本文取代 [`../development/07-engine-ownership.md`](../development/07-engine-ownership.md)
-> 与 [`../development/07-engine-ownership.md`](../development/07-engine-ownership.md) 里"Tensor 保存
-> EngineId provenance"的部分；实施完成后 08/09 按本文重写（见 §5 P4）。
+> **与 07 的关系**：生命周期契约的**唯一真源** = [`../development/07-engine-ownership.md`](../development/07-engine-ownership.md)
+> （已按本文重写为 v3，含设备域派生、入口域检查、backend weak 缓存、失败语义与迁移）；本文是
+> **设计与决策记录**（D1–D7 的取舍与分期），对外契约以 07 为准。
 > 执行排序见 [`27-execution-plan.md`](27-execution-plan.md)；裁定台账见 [`18-roadmap.md`](18-roadmap.md) §4.2 P1-8。
 
 ## 1. 一句话
@@ -26,7 +26,7 @@
 |---|---|---|---|
 | D1 | **绑定检查没有比较 `this`**：`bind_check_` 只让操作数互相比较（首个 bound 作基准），从不验证操作数属于当前引擎 ⇒ 单操作数入口可让外来 GPU 张量进入任意引擎；`GpuEngine::import_impl` 对 `src.is_gpu()` 直接返回别名，跨 backend 传张量是 UB | 高 | `compute_engine.hpp` 的 `bind_check_one_`；`compute_gpu_engine.hpp` 的 `import_impl`；全仓无 mixed-engine 拒绝测试 |
 | D2 | **provenance 传播机器是持续维护税**：core_engine_id.hpp 83 行；`stamp_` 35 处；`adopt` 18 处；`bind_check_` 42 处；`NN_BIND_DEBUG` 3 处 + CI 第二轮 ctest。新增回退路径必须记得 stamp（历史上 RV-06、v1.9 f16 回退 cast 两次补漏） | 高 | 计数见 `bench/doc_inventory.ps1` 之外的 grep 口径；`docs/history/history.md` 对应条目 |
-| D3 | **Optimizer 的 owner 契约是假的**：`params_/grads_` 是非拥有 `TensorRef` 指向 Model/Layer 成员 Tensor；Model 先析构 ⇒ `step()` UAF；两份文档却写"优化器晚于 Model 存活也安全" | 高 | `compute_optimizer.hpp`；`07-engine-ownership.md`、`07-engine-ownership.md`；`layer_lifetime_test` 未覆盖 |
+| D3 | **Optimizer 的 owner 契约是假的**：`params_/grads_` 是非拥有 `TensorRef` 指向 Model/Layer 成员 Tensor；Model 先析构 ⇒ `step()` UAF；v3 前的 07 号把这条写成"优化器晚于 Model 存活也安全" | 高 | `compute_optimizer.hpp`；`../development/07-engine-ownership.md`；`layer_lifetime_test` 未覆盖 |
 | D4 | **activation offload 状态机缺口**：`export_activations` 在 `offloaded_` 为真时静默 `return {}`，只有 import 清标志 ⇒ 两次 forward 之间可能静默用上一步 slab；slab 以 f32 记账，f16/t1_58 + offload 无配置期拒绝、无测试 | 中高 | `compute_layer_base.hpp` 的 `ActivationOffloader`；`cli/text_train_config.hpp` 未校验组合 |
 | D5 | **GPU 后端生命周期不具确定性**：`GpuBackend::shared()` 的函数局部 static 强引用使 Vulkan 资源活到进程退出；`instance()` 叠加第二层 static，16 个调用点 | 中 | `backend/compute_vk_backend.hpp`；`07-engine-ownership.md` 声称 RAII 即时回收 |
 | D6 | **录制段生命周期**：`ExprSegment` 持裸 `ComputeEngine&`（作用域内丢引擎句柄 ⇒ 析构 UAF）；跨线程 `end_expr` 静默 no-op | 中 | `compute_engine.hpp` 的 `ExprSegment`；`compute_gpu_engine.hpp` 的 `end_expr` |
@@ -168,5 +168,4 @@
 - 执行排序：[`27-execution-plan.md`](27-execution-plan.md)
 - 裁定台账：[`18-roadmap.md`](18-roadmap.md) §4.2 P1-8
 - 现行底层契约：[`17-unified-tensor-engine.md`](17-unified-tensor-engine.md)
-- 现行生命周期文档（将被本文取代）：[`../development/07-engine-ownership.md`](../development/07-engine-ownership.md)、
-  [`../development/07-engine-ownership.md`](../development/07-engine-ownership.md)
+- 生命周期契约唯一真源（v3，已按本文重写）：[`../development/07-engine-ownership.md`](../development/07-engine-ownership.md)

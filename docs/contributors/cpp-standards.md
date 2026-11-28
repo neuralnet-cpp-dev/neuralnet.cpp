@@ -44,7 +44,8 @@ std::array<int, 100> data;
 
 ```cpp
 // 复杂接口
-void train(Matrix& W, Matrix& b, const Matrix& X, double lr, int epochs, bool verbose, ...);
+void train(std::vector<Tensor>& params, const Tensor& inputs, Scalar lr, int epochs,
+           bool verbose, ...);
 
 // 简洁接口
 model.train(dataset, config);
@@ -63,9 +64,9 @@ model.train(dataset, config);
 **目标：** 每个模块只通过简洁的公有接口对外提供服务。修改某个模块的内部实现（如 Matrix 的存储格式、ThreadPool 的调度策略）不应引发其他模块的连锁修改。即 **改一个模块只需改一个头文件**。
 
 ```cpp
-// 违反隔离：上层模块直接穿透接口、访问底层数据结构
-auto m_span = matrix.span();            // 泄露了内部 std::span 视图
+// 违反隔离：上层模块直接访问底层存储的容器与裸指针
 matrix.data().begin();                  // 泄露了内部 std::vector&
+matrix.data_ptr();                      // 不存在——接口不提供裸指针（只有 span()）
 
 // 遵循隔离：上层模块只调用 Matrix 暴露的语义化操作
 matrix.add_inplace(other);              // Matrix 自己封装算术操作
@@ -77,7 +78,7 @@ matrix.multiply_to(result, other);      // Matrix 自己封装矩阵乘
 
 | 规则 | 说明 |
 |------|------|
-| **不穿透接口** | 上层模块不应直接访问下层模块的底层数据结构（如 `.data()`、`.span()`） |
+| **不穿透接口** | 上层模块不应直接访问下层模块的底层数据结构（如 `.data()`）；`Matrix::span()` 是**公开只读/可写视图 API**，使用方限定为 Matrix 内核与表达式 DSL 叶子（§3.2.4），算法层不得用它替代语义 API |
 | **不假设实现** | 上层模块不应依赖下层模块的内部类型（如假定数据存储在 `std::vector` 中） |
 | **自包含修改** | 修改模块内部实现（如换存储格式、换并行策略），只需修改该模块的头文件 |
 
@@ -108,9 +109,9 @@ auto sm_res = softmax_.forward(attn_[h]);  // Layer 调用 Layer
 | 规则 | 说明 |
 |------|------|
 | **Matrix 不写算法** | Matrix 提供纯数学运算原语，不包含神经网络的前向/反向传播逻辑、激活函数、损失函数、优化器等具体算法 |
-| **Layer 表达算法** | Layer 通过表达式 DSL（`dsl::compute` / `dsl::compute_into` / `dsl::compute_reduce`）或 Matrix 语义 API 表达算法 |
+| **Layer 表达算法** | Layer 用 `Tensor` + 引擎原语/表达式 DSL（`dsl::compute` / `dsl::compute_into` / `dsl::compute_reduce`）表达算法；**L2+ 头文件里不得出现 `Matrix` 类型**（铁律 #12） |
 | **Layer 可组合** | Layer 可以包含并调用其他 Layer（如 Attention 内部使用 Softmax） |
-| **并行对上层透明** | 并行策略是内部实现细节，上层通过 Matrix API 或表达式 DSL 间接享受并行加速 |
+| **并行对上层透明** | 并行策略是内部实现细节，上层通过引擎原语或表达式 DSL 间接享受并行加速 |
 
 ---
 
@@ -168,9 +169,9 @@ void process(const double* data, std::size_t size);
 #### 3.2.4 使用 std::span 访问矩阵数据
 
 ```cpp
-// 推荐：使用 span() 访问矩阵数据（C++20 零开销抽象）
-auto data = matrix.span();          // std::span<double>
-auto cdata = const_matrix.span();   // std::span<const double>
+// Matrix（L1）的连续数据视图：C++20 零开销抽象，覆盖全部裸指针访问场景
+auto data = matrix.span();          // std::span<Scalar>
+auto cdata = const_matrix.span();   // std::span<const Scalar>
 
 // 在 lambda 中捕获 span（类型安全，编译期大小检查）
 auto func = [data](std::size_t i) noexcept {
@@ -179,6 +180,11 @@ auto func = [data](std::size_t i) noexcept {
 
 // 不要找 data_ptr()——接口只有 span()（零开销抽象，覆盖所有裸指针访问场景）
 ```
+
+**使用方限定**：`span()` 服务的调用方是 Matrix 内核、表达式 DSL 叶子（L1）以及引擎 verb 的 `std::span` 形参。
+**L2+（Layer / Loss / Optimizer / Model）不得用 `span()` 绕过语义 API**——那里一律 `Tensor` + 引擎原语/`dsl`；
+层自算的辅助数据（索引/掩码/位置编码等）走宿主桥 `nn::upload_span` / `nn::download_span` / `nn::download_vector`
+（铁律 #12，见 [`../../AGENTS.md`](../../AGENTS.md) §5）。
 
 #### 3.2.5 预分配缓冲区模式
 
@@ -230,17 +236,18 @@ graph TB
         IO["model_serialization.hpp"]
     end
     subgraph "L2 计算层"
+        ENG["compute_engine.hpp<br/>（引擎接口：Tensor + 原语）"]
         LAY["compute_layer.hpp"]
         LOSS["compute_loss.hpp"]
         OPT["compute_optimizer.hpp"]
     end
     subgraph "L1 代数层"
         MAT["algebra_matrix.hpp"]
-        ALG["algebra_ops/span.hpp"]
+        ALG["algebra_ops.hpp / algebra_span.hpp"]
     end
     subgraph "L0 硬件层"
         CFG["core_config.hpp"]
-        TP["core_threadpool.hpp"]
+        TP["exstl/threadpool.hpp"]
     end
 
     SRC -->|"构建/训练/推理"| GPT & MNIST
@@ -249,9 +256,10 @@ graph TB
     GPT & MNIST -->|"ModelSpec"| MS
     MDL -->|"Layer::forward()"| LAY
     IO --> MDL & MS
-    LAY -->|"Matrix API / dsl"| MAT & ALG
-    LOSS -->|"Matrix API"| MAT
-    OPT -->|"Matrix API"| MAT
+    LAY -->|"Tensor + 引擎原语 / dsl"| ENG
+    LOSS -->|"Tensor + 引擎原语"| ENG
+    OPT -->|"Tensor + 引擎原语 / dsl"| ENG
+    ENG -->|"CPU 实现落在 M/span 原语上"| MAT & ALG
     MAT -->|"自适应并行"| CFG
     ALG -->|"nn::parallel_for_blocks"| CFG
     CFG --> TP
@@ -262,20 +270,21 @@ graph TB
 | **L5 交互层** | `src/*.cpp` | 用户入口 |
 | **L4 构建层** | `domain_gpt.hpp`, `domain_mnist.hpp` | 模型工厂（组装层为模型） |
 | **L3 实现层** | `model_container.hpp`, `model_spec.hpp`, `model_serialization.hpp` | 模型容器 + 序列化 |
-| **L2 计算层** | `compute_layer.hpp`, `compute_loss.hpp`, `compute_optimizer.hpp` | 层/损失/优化器定义（**算法所在层**） |
-| **L1 代数层** | `algebra_matrix.hpp`, `algebra_ops/span.hpp` | 矩阵运算原语（**不含任何算法**） |
+| **L2 计算层** | `compute_engine.hpp`, `compute_layer.hpp`, `compute_loss.hpp`, `compute_optimizer.hpp` | 引擎接口（`Tensor` + op 级原语）+ 层/损失/优化器定义（**算法所在层**，只出现 `Tensor`） |
+| **L1 代数层** | `algebra_matrix.hpp`, `algebra_ops.hpp`, `algebra_span.hpp` | 矩阵运算原语（**不含任何算法**） |
 | **L0 硬件层** | `core_config.hpp`, `exstl/threadpool.hpp` | 并行策略 |
 
-> 层级仅供参考，不强制限制调用方向。**唯一硬约束：Matrix 不得包含任何神经网络算法**（ReLU/GeLU/Softmax/LayerNorm/CrossEntropy/Adam/SGD 等必须放在 L2 计算层）。
+> **依赖方向必须单向**：上层只依赖下层的公有接口，**禁止下层依赖上层、禁止同层跨模块直接依赖**——上图的箭头即唯一合法方向，口径与 [`../../AGENTS.md`](../../AGENTS.md) §4 一致。除依赖方向外，另一条硬约束是 **Matrix 不得包含任何神经网络算法**（ReLU/GeLU/Softmax/LayerNorm/CrossEntropy/Adam/SGD 等必须放在 L2 计算层）。
+
 
 ### 4.2 禁止的反模式
 
 #### 4.2.1 上层直接操作底层数据结构
 
 ```cpp
-// 禁止：Optimizer 直接获取 Matrix 的底层 vector 并迭代
-auto &p_vec = p.data();       // 泄露 std::vector<Scalar>&！
-auto &g_vec = g.data();
+// 禁止：绕过引擎直接摸张量的底层存储，手写 zip 循环做参数更新
+auto &p_vec = p.data();       // 泄露 std::vector<Scalar>&（Tensor 的存储访问器是私有的，
+auto &g_vec = g.data();       //   绕过去编译不过；铁律 #11）
 nn::parallel_for_blocks(zip_view.begin(), zip_view.end(), [...]);
 
 // 正确：用表达式 DSL 的原地目标传递表达算法（零分配、单 kernel）
@@ -374,7 +383,7 @@ auto m_new = dsl::compute(engine_,
 
 | 修改场景 | 预期只改 | 当前状态 |
 |----------|----------|----------|
-| Matrix 换存储格式（如 `vector` → 自定义 allocator） | `algebra_matrix.hpp` | 已满足（上层只通过 `span()` / 语义 API 访问） |
+| Matrix 换存储格式（如 `vector` → 自定义 allocator） | `algebra_matrix.hpp` | 已满足（上层只经引擎原语/语义 API 访问；`span()` 的使用方限定见 §3.2.4） |
 | 自适应并行策略更换（如线程池 → TBB） | `core_config.hpp` | 已满足（上层不直接调 `nn::parallel_for_blocks` / `nn::parallel_for_samples`） |
 | Layer 新增一种激活函数 | `compute_layer.hpp` | 已满足 |
 | Optimizer 新增一种优化器 | `compute_optimizer.hpp` | 已满足 |
@@ -391,21 +400,22 @@ auto m_new = dsl::compute(engine_,
 ```
 include/neuralnet.cpp/
 │
-│  ┌─ L0 硬件层 ──────────────────────────────────────┐
+│  ┌─ L0 硬件层（foundation 在扁平 submodule exstl/）──┐
 ├── core_config.hpp           # 全局配置、Scalar 类型、自适应并行（仅 CPU）
-├── core_threadpool.hpp  # 线程池实现
-├── core_errors.hpp      # Result<T> = std::expected<T, Error>
-├── core_assert.hpp      # 断言宏
+│   exstl/include/exstl/threadpool.hpp      # 线程池实现
+│   exstl/include/exstl/errors.hpp          # Result<T> = std::expected<T, Error>
+│   exstl/include/exstl/error_macros.hpp    # 错误宏族 EX_* 与 EX_ASSERT_ALWAYS / EX_FATAL
 │
 │  ┌─ L1 代数层 ──────────────────────────────────────┐
 ├── algebra_matrix.hpp       # 矩阵运算（内部自动并行分派，上层无感）
 ├── algebra_ops.hpp          # 逐元素算子定义（表达式 DSL 复用）
 ├── algebra_span.hpp         # Span 抽象
 │
-│  ┌─ L2 计算层 ──────────────────────────────────────┐
+│  ┌─ L2 计算层（引擎接口在子仓抽象层）────────────────┐
 ├── compute_layer.hpp      # 层基类和实现（Linear/ReLU/GeLU/GPT...）
 ├── compute_loss.hpp       # 损失函数（MSE/CrossEntropy）
-├── compute_optimizer.hpp  # 优化器（SGD/Adam）
+├── compute_optimizer.hpp  # 优化器（真源 = kOptimizerTable）
+│   engine/abstraction/include/neuralnet.cpp/compute_engine.hpp   # ComputeEngine 接口 + Tensor + Host 桥
 │
 │  ┌─ L3 实现层 ──────────────────────────────────────┐
 ├── model_container.hpp    # 模型容器（Layer 序列 + 前后传播 + 非模板工厂 API）
@@ -505,9 +515,9 @@ class Matrix {
 #### 5.3.4 使用 std::reference_wrapper 避免拷贝
 
 ```cpp
-// 传递引用而非拷贝
-void update(std::vector<std::reference_wrapper<Matrix>> params,
-            std::vector<std::reference_wrapper<Matrix>> grads);
+// 传递引用而非拷贝（L2 的参数/梯度集合是 Tensor，不是 Matrix，见铁律 #12）
+void update(std::vector<std::reference_wrapper<Tensor>> params,
+            std::vector<std::reference_wrapper<const Tensor>> grads);
 ```
 
 ### 5.4 模块化检查清单
@@ -544,14 +554,27 @@ static_assert(BLOCK_SIZE * BLOCK_SIZE * sizeof(double) <= 32768,
 #### 6.2.1 预分配缓冲区
 
 ```cpp
-// 预分配避免热路径中的内存分配
+// 预分配避免热路径中的内存分配。L2 层的缓冲一律是 Tensor（Matrix 只作宿主 I/O 载体），
+// 分配走引擎（内存池），形状固定就在 init 期一次性建好。
 class Linear : public Layer {
-    Matrix product_buf_;    // 预分配的中间结果缓冲区
-    Matrix grad_WT_buf_;    // 预分配的梯度缓冲区
+    Tensor w_;        // init_impl 里建：(out_features, in_features)，InitSpec 声明初始化分布
+    Tensor b_;
+    Tensor grad_w_;   // 梯度缓冲惰性建（首次 param_gradients()/backward() 才分配）
 
-    void forward(const Matrix& input) override {
-        // 使用预分配缓冲区，避免 new/delete
-        multiply_to(product_buf_, weights_);
+    [[nodiscard]] exstl::Result<void> init_impl(ComputeEngine& engine) override
+    {
+        w_ = engine.create_tensor(out_features_, in_features_, p_.param,
+                                 InitSpec::uniform(-limit, limit, kInitSeed));
+        b_ = engine.create_tensor(out_features_, 1, p_.param, InitSpec::zero());
+        return {};
+    }
+
+    [[nodiscard]] exstl::Result<Tensor> forward(const Tensor& input) override
+    {
+        // 单条表达式：中间量不物化（融合成一次求值），输出形状由表达式推导
+        return dsl::compute(engine_ref(),
+                            dsl::matmul(w_, input, false, false) + dsl::row_broadcast(b_),
+                            p_.compute);
     }
 };
 ```
@@ -559,17 +582,23 @@ class Linear : public Layer {
 #### 6.2.2 栈上小对象优化
 
 ```cpp
-// 小对象使用 std::array（栈分配）
+// 小对象使用 std::array（栈分配）；L2 的输入输出是 Tensor，栈缓冲只承载宿主侧辅助数据
 class CrossEntropyLoss : public Loss {
-    [[nodiscard]] double compute(const Matrix& predicted, const Matrix& target) const override {
-        if (num_classes <= 128) {
-            // 小对象：栈上分配，避免堆分配
-            std::array<double, 128> log_probs;
-            // ...
-        } else {
-            // 大对象：堆分配
-            std::vector<double> log_probs(num_classes);
-        }
+    // 大规模词表禁止物化 one-hot：稀疏入口用整数标签 + loss_mask（铁律 #9）
+    [[nodiscard]] exstl::Result<Tensor> forward_sparse_sum(ComputeEngine& engine,
+                                                          const Tensor& logits,
+                                                          std::span<const std::size_t> labels,
+                                                          std::span<const Scalar> loss_mask,
+                                                          std::size_t vocab_size,
+                                                          std::size_t& num_valid_out)
+    {
+        std::array<Scalar, 128> stack_buf{};          // 小规模：栈上分配，不碰堆
+        std::vector<Scalar> heap_buf;                 // 大规模：vector 托管（无 new/delete）
+        if (labels.size() > stack_buf.size()) heap_buf.resize(labels.size());
+        std::span<Scalar> buf =
+            heap_buf.empty() ? std::span<Scalar>(stack_buf) : std::span<Scalar>(heap_buf);
+        EX_TRY_CHECK(download_span(engine, logits, buf));   // 宿主侧数值走宿主桥，不经 Matrix
+        // ... 在 buf 上计算
     }
 };
 ```
@@ -603,7 +632,7 @@ void matrix_multiply(Matrix& result, const Matrix& a, const Matrix& b) {
 #### 6.2.4 并行化
 
 ```cpp
-// 并行策略内置于 core_config.hpp / core_threadpool.hpp，**没有用户可替换的 policy 类型**：
+// 并行策略内置于 core_config.hpp / exstl/include/exstl/threadpool.hpp，**没有用户可替换的 policy 类型**：
 //   小数据（< PARALLEL_THRESHOLD=524288）串行；大数据走全局线程池。
 // 上层只需调用（样本级 / 块级两个入口）：
 nn::parallel_for_samples(n, [&](std::size_t i) noexcept { /* 第 i 个样本 */ });
@@ -619,8 +648,8 @@ nn::parallel_for_blocks(idx.begin(), idx.end(), [&](std::size_t b) noexcept { /*
 }
 
 // [[nodiscard]] 标注：避免忽略返回值
-[[nodiscard]] Matrix transpose() const;
-[[nodiscard]] double compute_loss(const Matrix& predicted, const Matrix& target) const;
+[[nodiscard]] MatrixT<Precision::F32> transpose() const;
+[[nodiscard]] Result<Tensor> compute_loss(const Tensor& predicted, const Tensor& target);
 
 // inline 标注：小函数使用 inline
 [[nodiscard]] constexpr std::size_t rows() const noexcept { return rows_; }
@@ -730,7 +759,7 @@ const std::vector<int>& vec;  // 推荐
 
 **全项目禁止使用 throw/try/catch**，统一使用 C++23 的 `std::expected<T, E>` 进行错误传播。
 
-#### 基础类型定义（core_errors.hpp）
+#### 基础类型定义（`exstl/include/exstl/errors.hpp`）
 
 ```cpp
 struct Error {
@@ -744,41 +773,43 @@ using Result = std::expected<T, Error>;
 
 ```cpp
 // 所有公共 API 使用 Result<T> 返回错误
-Result<Matrix> forward(const Matrix& input);
+Result<Tensor> forward(const Tensor& input);
 Result<void> save_model(const std::string& path, Model& model);
 Result<ModelSpec> peek_model_spec(const std::string& path);
 
 // ❌ 禁止：不带错误通道的裸返回
-Matrix forward(const Matrix& input);
+Tensor forward(const Tensor& input);
 void save_model(...);
 ```
 
 #### 错误返回模式
 
 ```cpp
-// 返回错误
-return std::unexpected(Error{"Invalid matrix dimensions"});
+// 返回错误（源头写法 = EX_FAIL 宏）
+EX_FAIL("invalid tensor shape");
 
 // 成功返回（隐式构造）
-return matrix;        // T 类型
+return tensor;        // T 类型
 return {};            // void
 ```
 
 #### 调用方检查模式
 
-```cpp
-// 模式 1：检查后使用
-auto result = model.forward(input);
-if (!result) {
-    std::cerr << "Error: " << result.error().message << '\n';
-    return 1;
-}
-auto output = *result;
+错误检查一律走宏族（定义见 `exstl/include/exstl/error_macros.hpp`，语义见 [`../../AGENTS.md`](../../AGENTS.md) §5 铁律 #1），不手写 `if (!r) return std::unexpected(r.error());`。
 
-// 模式 2：链式传播（适用于中间层）
-auto r = layer.forward(input);
-if (!r) return std::unexpected(r.error());  // 向上传播
-return *r;
+```cpp
+// 模式 1：解包 + 终止（CLI/参数错误/不可恢复点）：失败打印 file:line 后 abort
+auto output = EX_UNWRAP(model.forward(input), "model.forward");
+
+// 模式 2：传播（库内中间层）：失败即 return std::unexpected(error)
+EX_TRY(output, layer.forward(input));
+return output;
+
+// 模式 3：只要成功/失败信号时
+EX_TRY_CHECK(layer.init(engine));
+
+// CLI 需要保住退出码时用 EX_EXIT(expr, code)
+EX_EXIT(load_model(path, model), 2, "load model");
 ```
 
 ### 9.2 构造函数中的验证
@@ -789,7 +820,7 @@ return *r;
 // 策略 1：工厂函数（推荐用于公共 API）
 class Layer {
     [[nodiscard]] static Result<Layer> create(std::size_t in, std::size_t out) {
-        if (in == 0) return std::unexpected(Error{"in_features must be > 0"});
+        if (in == 0) EX_FAIL("in_features must be > 0");
         return Layer(in, out);
     }
 };
@@ -797,16 +828,17 @@ class Layer {
 // 策略 2：延迟验证（适用于内部组件）
 class Optimizer {
     Result<void> step(...) {
-        if (params_.size() != grads_.size())
-            return std::unexpected(Error{"params/grads size mismatch"});
+        if (params_.size() != grads_.size()) EX_FAIL("params/grads size mismatch");
         // ... 实际更新逻辑
         return {};
     }
 };
 
-// 策略 3：assert（仅用于编程错误，debug 模式捕获）
-// 适用于运算符重载中不可能发生的维度不匹配
-assert(false && "matrix multiplication dimension mismatch");
+// 策略 3：EX_ASSERT_ALWAYS / EX_FATAL（无条件终止，与构建类型无关）
+// 适用于「断言后仍会使用被校验对象」的点位（解引用/索引/除零/继续按错误形状算）：
+// 失败即打印 file:line 并终止，不允许在 Release 里继续走错误路径
+EX_ASSERT_ALWAYS(cols_ == other.rows(), "matrix multiplication dimension mismatch");
+// 纯诊断用途（失败也不影响后续正确性）才用 EX_ASSERT —— 它在 NDEBUG 下展开为空
 ```
 
 ### 9.3 热路径中的错误处理
@@ -817,8 +849,8 @@ assert(false && "matrix multiplication dimension mismatch");
     return data_[index(row, col)];
 }
 
-// 使用 assert 检查编程错误（debug 模式有效，release 模式编译掉）
-assert(rows_ == other.rows() && "dimension mismatch");
+// 前置条件校验用 EX_ASSERT_ALWAYS（失败即打印 file:line 后终止，Release 同样生效）
+EX_ASSERT_ALWAYS(rows_ == other.rows(), "dimension mismatch");
 
 // 使用 if constexpr 在编译期分支
 if constexpr (std::is_same_v<Policy, SeqPolicy>) {
@@ -832,6 +864,8 @@ if constexpr (std::is_same_v<Policy, SeqPolicy>) {
 
 - [ ] 所有公共 API 是否使用 `Result<T>` 返回错误？
 - [ ] 是否禁止使用 throw/try/catch？
+- [ ] 错误检查是否走宏族（`EX_TRY` / `EX_TRY_CHECK` / `EX_UNWRAP` / `EX_EXIT` / `EX_FAIL`），而非手写 `if (!r) return std::unexpected(...)`？
+- [ ] 前置条件是否用 `EX_ASSERT_ALWAYS` / `EX_FATAL`（裸 `assert` 在 Release 下展开为空，不得用于后续仍会使用被校验对象的点位）？
 - [ ] 热路径是否标注 noexcept？
 - [ ] 构造函数验证是否使用工厂函数或延迟验证？
 - [ ] 错误信息是否清晰描述问题？
@@ -851,12 +885,12 @@ if constexpr (std::is_same_v<Policy, SeqPolicy>) {
 // ── 函数描述 ──
 // 详细说明函数的功能、参数和返回值
 //
-// @param input 输入矩阵
-// @return 输出矩阵
-[[nodiscard]] Matrix forward(const Matrix& input) const;
+// @param input 输入张量（列方向 = batch，形状 (in_features, batch)）
+// @return 输出张量；维度不匹配时返回 Error
+[[nodiscard]] Result<Tensor> forward(const Tensor& input);
 
-// ── 转置（返回新矩阵） ──
-[[nodiscard]] Matrix transpose() const;
+// ── 转置（返回新矩阵，L1 代数层自身的原语） ──
+[[nodiscard]] MatrixT<Precision::F32> transpose() const;
 ```
 
 ### 10.2 Doxygen 风格（可选）
@@ -865,10 +899,10 @@ if constexpr (std::is_same_v<Policy, SeqPolicy>) {
 /**
  * @brief 计算前向传播
  *
- * @param input 输入数据矩阵
- * @return 计算结果矩阵；维度不匹配时返回 Error（本项目无异常，不使用 @throws）
+ * @param input 输入张量（列方向 = batch）
+ * @return 计算结果张量；形状不匹配时返回 Error（本项目无异常，不使用 @throws）
  */
-[[nodiscard]] Result<Matrix> forward(const Matrix& input) const;
+[[nodiscard]] Result<Tensor> forward(const Tensor& input) const;
 ```
 
 ### 10.3 文档检查清单

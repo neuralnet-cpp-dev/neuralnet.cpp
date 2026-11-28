@@ -1,9 +1,9 @@
 # IR 优化（IR Optimization）—— 为融合算子引入中间表示
 
-> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history.md`](../history/history.md)。
+> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
 > **状态**：现行。
 
-> 目标：在**不推翻现有 AOT 注册表机制**的前提下，把 `ExprSpec` 从"直通轻量 IR"演进为带优化 pass 的规范 IR，分阶段提升开发便利与代码质量。
+> 目标：在**不改动既有 `.nnk` 缓存 key 语义**的前提下，把 `ExprSpec` 从"直通轻量 IR"演进为带优化 pass 的规范 IR，分阶段提升开发便利与代码质量。
 > 状态：现行优化链 = **IR-A（canonicalize：DCE/常量折叠/代数化简/稳定重编号）+ IR-B（CSE + 寄存器分配 liveness）+ IR-C（图 IR + `begin_expr/end_expr` 融合分析）+ IR-D（后端 emitter 抽象）**，分别由 `expr_opt.hpp` / `expr_graph.hpp` / `expr_emitter.hpp` 承载；**IR-C 已恢复并通用化（P1 机制 + P2 写穿多输出 + Adam 接线，见 §5.3）**。
 > 关联文档：`02-operator-fusion.md`（算子融合）、`../contributors/cpp-standards.md`（分层铁律）、`../contributors/pitfalls.md`。
 
@@ -26,9 +26,9 @@
 当前融合算子生成流水线为四段：
 
 ```
-Layer 内联表达式 → to_expr_spec 折叠 → ExprSpec → glsl_gen → GLSL → glslc → SPIR-V → fused_registry.hpp
-                    （前端）                （IR）        （后端）
-运行时：fold → expr_spec_key → find_fused(key) → dispatch（注册表命中；miss 主路径 JIT 兜底）
+Layer 内联表达式 → to_expr_spec 折叠 → ExprSpec → glsl_gen → GLSL → kernelgen（内嵌 glslang）→ SPIR-V
+                    （前端）                （IR）        （后端，运行期 JIT）
+运行时：fold → expr_spec_key → 查 .nnk 缓存 → miss 则 JIT 现编并落盘 → dispatch
 ```
 
 `ExprSpec` 是事实上的轻量 IR：SSA 式扁平指令表、内存访问视图、可序列化（NNEXP）、跨后端、确定性结构 key。它**自带一组确定性优化 pass**（IR-A/IR-B，`expr_opt.hpp`）：折叠产出的指令序列先经 `canonicalize_expr_spec` 规范化再算 key，`glsl_gen` 只消费 canonical 形态。
@@ -39,9 +39,9 @@ Layer 内联表达式 → to_expr_spec 折叠 → ExprSpec → glsl_gen → GLSL
 2. **无死代码消除、无常量折叠、无代数化简**，shader 携带冗余计算 → 现由 canonicalize 链处理。
 3. **无寄存器分配**，`num_regs` 线性增长，受 `EXPR_MAX_REGS` 约束 → 现由活跃性分配复用。
 4. **后端耦合**：`glsl_gen` 为 GLSL 专用，无法"一份 IR 多后端"（CUDA 后端已整体移除）→ IR-D emitter 抽象，当前注册的只有 GLSL。
-5. **跨表达式融合**：已由 IR-C 落地（`begin_expr/end_expr` + `expr_graph.hpp` 图 IR，P1 链 / P2 分量融合，§5.3）；不需要跨表达式写穿的场景仍可直接写成单个 `dsl::compute`（单个 AOT 融合 kernel）。
+5. **跨表达式融合**：已由 IR-C 落地（`begin_expr/end_expr` + `expr_graph.hpp` 图 IR，P1 链 / P2 分量融合，§5.3）；不需要跨表达式写穿的场景仍可直接写成单个 `dsl::compute`（单个融合 kernel）。
 
-本文记录 IR 优化 pass 的设计与当前实现，核心约束是**不破坏注册表的确定性 key 匹配**。
+本文记录 IR 优化 pass 的设计与当前实现，核心约束是**不破坏 `.nnk` 缓存 key 的确定性匹配**。
 
 ---
 
@@ -64,7 +64,7 @@ IR 属于"引擎/工具内部"，**完全落在红线允许区**，且强化"引
 
 1. **规范性**：把 `ExprSpec` 正式确立为 IR 规范，写清语义、上限、序列化。
 2. **可优化性**：提供确定性优化 pass（DCE、常量折叠、CSE、寄存器分配、代数化简）。
-3. **注册表兼容**：key 定义在 **canonical（优化后）IR** 上，scan 与 runtime 两端一致。
+3. **key 兼容**：key 定义在 **canonical（优化后）IR** 上，生成侧与执行侧两端一致（同一份代码路径，无构建期预生成）。
 4. **跨后端**：IR → 多 emitter（GLSL / CPU），可选扩展。
 5. **可扩展性**：单表达式 IR 与图 IR 分层——跨表达式融合（IR-C 图 IR）**现行**（§5.3），可安全融合的层由 `begin_expr/end_expr` 显式录制。
 
@@ -174,7 +174,7 @@ IR → GlslEmitter（当前唯一注册后端）
 - `GlslEmitter`（`expr_glsl_gen.hpp` 的 generate_glsl/generate_glsl_reduce 封装）。
 - 生成阶段 经 emitter 注册表选择后端（默认 glsl）；`--list-backends` 展示可用后端。
 
-> **当前只有 `glsl` 一个注册后端**（`GlslEmitter`）；`scan_exprs --list-backends` 可列出。
+> **当前只有 `glsl` 一个注册后端**（`GlslEmitter`）；注册表在 `expr_emitter.hpp`，可列出已注册后端。
 > 接口 + 注册表即 IR-D 的全部交付：新后端实现 `ExprEmitter` 并注册即可，运行时无需包含该头（与 `glsl_gen` 一致）。
 
 ---
@@ -207,7 +207,7 @@ canonicalization 与优化 pass 的验证重点：
 2. **语义等价**：canonical 前后 CPU 求值结果一致（容差内）；优化不改变浮点语义。
 3. **现有测试全量回归**：`expr_cpu_test` / `expr_gpu_test` / gradcheck 系列 / GPT、MNIST 训练冒烟（CPU + GPU）。
 4. **上限压力测试**：构造超输入/超寄存器用例，验证 CSE + 寄存器分配后落入限制内。
-5. **注册表覆盖**：新增优化后，scan 覆盖的路径仍能命中（key 定义在 canonical IR 上，两端一致）。
+5. **覆盖率**：新增优化后既有结构仍能命中（key 定义在 canonical IR 上，生成侧与执行侧一致）。
 
 ---
 

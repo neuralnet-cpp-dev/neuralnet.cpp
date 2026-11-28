@@ -1,6 +1,7 @@
 # neuralnet.cpp 创新设计总览
 
 > **读者**：想了解本库架构/性能/算法的读者（调用者视角的总览）。总索引见 [`../README.md`](../README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：创新集中在三处——引擎化（一份 Layer 双后端跑）+ 铁律式职责划分（引擎只认结构、不认算法名），以及把表达式当"可编译语言"的**运行期 JIT 表达系统**（纯结构 key → `.nnk` 缓存 → miss 现编，新增表达式零登记）；由此派生出三粒度融合、fold 单遍注意力与三级显存体系。
 > **状态**：现行。
 本文档汇总本项目中所有具有**原创性或系统性思考**的设计。它不是架构/性能/融合等专项文档的重复，而是从"为什么这么做、创新点在哪、带来什么收益"的角度，把这些设计串成一张全景图。
 
@@ -16,7 +17,7 @@
 |------|---------|--------|
 | **架构** | 分层引擎化 | 一次编写 Layer，CPU/GPU 零修改双跑 |
 | **架构** | 铁律式职责划分 | 算法留 Layer、原语进引擎、Shader 是内部实现 |
-| **编译** | AOT 注册表表达系统（JIT 兜底） | 表达式文本唯一、构建期扫描生成、运行时按 key 精确分发；主路径未命中 JIT 现编 |
+| **编译** | 运行期 JIT 表达系统 | 表达式文本唯一、结构 key 查 `.nnk` 缓存、miss 现编；新增表达式零登记 |
 | **性能** | 自适应并行 + 零分配线程池 | 自适应并行、消除每次任务的堆分配 |
 | **性能** | 表达式模板零临时矩阵 | `a + b * c` 不物化中间结果 |
 | **显存** | 结构融合（而非手写 kernel） | 三粒度融合：逐元素链 / matmul+归约 / fold 流式注意力 |
@@ -34,12 +35,16 @@
 
 ### 1.1 引擎化架构（Engine-Based）
 
-**创新点**：让 `Layer::forward/backward` 只写一次，通过传入的 `ComputeEngine` 自动适配 CPU / GPU 双后端，而不是像多数教学框架那样为每后端各写一份。
+**创新点**：让 `Layer::forward/backward` 只写一次，通过 `init()` 绑定的 `ComputeEngine` 自动适配 CPU / GPU 双后端，而不是像多数教学框架那样为每后端各写一份。
 
 ```cpp
 class Layer {
-    virtual Result<Tensor> forward(ComputeEngine& engine, const Tensor& input) = 0;
-    virtual Result<Tensor> backward(ComputeEngine& engine, const Tensor& grad) = 0;
+protected:
+    ComputeEngine* engine_ = nullptr;   // init(engine) 时绑定
+public:
+    virtual Result<void> init(ComputeEngine& engine);      // NVI：转各层 init_impl
+    virtual Result<Tensor> forward(const Tensor& input) = 0;
+    virtual Result<Tensor> backward(const Tensor& grad_output) = 0;
 };
 ```
 
@@ -69,9 +74,10 @@ Shader / 融合逻辑是引擎内部实现，用户不可见
 
 ---
 
-## 2. AOT 注册表表达系统（Compiler-Style，主路径 JIT 兜底）
+## 2. 运行期 JIT 表达系统（Compiler-Style）
 
-这是本项目**最具工程创新性**的设计，把"表达式"当成一门可编译的语言：
+这是本项目**最具工程创新性**的设计，把"表达式"当成一门可编译的语言：表达式写在
+C++ 源码里，结构由引擎折叠得出，kernel 在**首次执行时**现编并缓存。
 
 ### 2.1 单一来源（Single Source of Truth）
 
@@ -83,13 +89,13 @@ Shader / 融合逻辑是引擎内部实现，用户不可见
 Layer 内联表达式 → to_expr_spec 折叠 → ExprSpec（扁平 SSA IR）
     → expr_spec_key（规范结构 key）→ 查 .nnk 缓存（KVRecord v2）
     → miss：libnn-kernelgen 合成 GLSL → SPIR-V → 写 .nnk / 建 pipeline
-运行时：fold → key → 缓存命中即 dispatch；miss 由运行期 JIT 现编（model_warmup 可预热）
+运行时：fold → key → 缓存命中即 dispatch；miss 现编（model_warmup 可预热）
 ```
 
 **创新点**：
-- **运行期 JIT（唯一路径）**：GPU 首次执行某结构时现编并写 `.nnk`，`nn::model_warmup()` 提前预热；构建期 AOT 收集/生成链已整体删除（`818a63a`/`cd92ab1`，历史见 `docs/history/history.md`）。
+- **运行期 JIT（唯一路径）**：GPU 首次执行某结构时现编并写 `.nnk`，`nn::model_warmup()` 提前预热；本仓与引擎子仓都不含任何构建期表达式收集/注册链。
 - **表达式是唯一真源**：结构由 Layer 内联表达式折叠得到（派生物），不存在手工维护的 kernel 清单或注册表。
-- **未命中策略**：GPU 上未命中缓存即 JIT 现编；JIT 不可用且缓存 miss 时硬报错，绝不静默回退 CPU，保持项目"不降级"哲学。
+- **未命中策略**：GPU 上未命中缓存即 JIT 现编；JIT 不可用（生成器缺失）时引擎明确报错，绝不静默回退 CPU，保持项目"不降级"哲学。
 
 ### 2.3 确定性 key 铁律
 
@@ -123,17 +129,17 @@ matmul 不是孤立原语，而是表达式的**一段**：`dsl::matmul(a, b[, t
 
 - softmax 分子分母 = `matmul` 段 + `col_reduce_*` 归约段，一条 `dsl::compute_reduce`；
 - 注意力 forward = `FoldSpec`（QKᵀ/掩码/online softmax/ΣwV 分块流式，见 §4）；
-- 运行时参数不进 AOT key：`batch`（dispatch z）、`rparam` 标量（如 `1/√d_k`、alpha）；
-  转置标志进 key（生成期按分组定死）。
+- 运行时参数与转置标志都不进 key：`batch`（dispatch z）、`rparam` 标量（如 `1/√d_k`、alpha）、
+  `matmul` 的 `transA/transB`（走 `mm_trans` push constant，shader 内两条加载路径）。
 
 引擎原语只暴露结构语义（matmul / 归约 / 数据搬运），`ComputeEngine` 接口里不会出现
 attention / softmax / layernorm 这类算法名。
 
 ### 3.4 形状无关融合（关键创新）
 
-RoPE 的 `RowMod/RotateHalf` 参数如果以**结构常量**折进 key，每个 `d_k` 就要一个新融合 shader → 注册表无法穷举。
+RoPE 的 `RowMod/RotateHalf` 参数如果以**结构常量**折进 key，每个 `d_k` 就要一个新 kernel → 缓存条目按形状爆炸。
 
-**解决**：把形状相关参数（mod/block）从 key 里**拿出来变成运行时 push constant**。结构相同、形状不同共享同一融合 shader——任意 `d_k`（含非 2 的幂）都全融合，零额外显存。这是"AOT 注册表"与"形状多变"矛盾的一个优雅解法。
+**解决**：把形状相关参数（mod/block）从 key 里**拿出来变成运行时 push constant**。结构相同、形状不同共享同一 kernel——任意 `d_k`（含非 2 的幂）都全融合，零额外显存。这是"结构 key 为身份"与"形状多变"矛盾的一个优雅解法。
 
 ---
 
@@ -189,8 +195,8 @@ RoPE 的 `RowMod/RotateHalf` 参数如果以**结构常量**折进 key，每个 
 
 - **IR-A canonicalize**：DCE + 常量折叠 + 代数化简 + 稳定重编号（保守、不改变浮点语义）。
 - **IR-B CSE + 寄存器分配**：哈希指令去重，liveness 线性扫描确定性贪心分配寄存器。
-- **IR-C 图 IR + 融合分析**：**现行**——`engine.begin_expr()/end_expr()` + `ExprSegment` RAII 守卫 + `expr_graph.hpp` 做图级跨表达式融合：**P1 链**（单输出逐元素链、允许 matmul 头段）与 **P2 分量**（纯逐元素 F32 同形状节点按依赖边连通成组，多消费者/菱形不再是边界，成员输出全部写穿 = `ExprSpec.extras`，≤4）。GPU 真录制（`execute_fused_graph`），CPU 普通运行 no-op，`NN_EXPR_SCAN` 下构建期扫描与运行期融合一致（注册表两端一致）。首个生产调用方是 Adam/AdamW——每参数张量的 m/v 写穿 + delta + `p += delta` 收敛为**一个多输出 kernel**；`NN_PROFILE` 实测（GPU 40HX，GPT d_model=64/4 层/heads=4/seq=256/batch=64，`adam`，20 步）设备 kernel **266 → 66.5 每步**、设备时间 **0.57 → 0.23 ms/step**。不需要写穿的长链仍可直接写成一个 `dsl::compute`。历史取舍见 `docs/history/history.md`。
-- **IR-D emitter 抽象**：`ExprEmitter` 接口 + 注册表，一份 canonical IR 可产出多后端代码（后端实现按接口注册；当前注册的只有 `glsl` 后端）。
+- **IR-C 图 IR + 融合分析**：**现行**——`engine.begin_expr()/end_expr()` + `ExprSegment` RAII 守卫 + `expr_graph.hpp` 做图级跨表达式融合：**P1 链**（单输出逐元素链、允许 matmul 头段、**允许 fold 头接逐元素尾链**）与 **P2 分量**（纯逐元素 F32/F16 同形状节点按依赖边连通成组，多消费者/菱形不再是边界，成员输出全部写穿 = `ExprSpec.extras`，≤64；预算超限分裂多 kernel）。GPU 真录制（`execute_fused_graph`），CPU 普通运行 no-op。首个生产调用方是 Adam/AdamW——每参数张量的 m/v 写穿 + delta + `p += delta` 收敛为**一个多输出 kernel**；`NN_PROFILE` 实测（GPU 40HX，GPT d_model=64/4 层/heads=4/seq=256/batch=64，`adam`，20 步）设备 kernel **266 → 66.5 每步**、设备时间 **0.57 → 0.23 ms/step**。不需要写穿的长链仍可直接写成一个 `dsl::compute`。P3 起同结构多实例按组键合并成一次批量派发（`NN_IRC_NO_BATCH=1` 关闭，`NN_IRC_TRACE=1` 观测）。历史取舍见 `docs/history/history.md`。
+- **IR-D emitter 抽象**：`ExprEmitter` 接口 + 后端注册表，一份 canonical IR 可产出多后端代码（当前注册的只有 `glsl` 后端）。
 
 ### 6.3 关键不变量
 
@@ -284,8 +290,8 @@ f32 以控制数值风险；BF16/F64 为"使用即报错"的保留值）。数�
 |------|------|
 | **合规红线先行** | 每次设计与改动（融合/IR/显存）都先写"不可逾越红线"表，再谈实现 |
 | **结构 > 命名的哲学** | 引擎认结构不认算法名，是融合与 IR 能落地的共同前提 |
-| **AOT 注册表 + JIT 兜底** | 不静默回退 CPU；主路径未命中 JIT 现编 |
-| **恶意保守的正确性安全网** | GPU 融合未命中 = 硬报错（铁律 7，暴露扫描覆盖缺口、绝不静默降级）；融合路径与 CPU 参考数值一致并互相验证 |
+| **结构 key + 运行期 JIT** | 不静默回退 CPU；结构相同即复用缓存 kernel，形状/标量走运行期参数 |
+| **恶意保守的正确性安全网** | 混合精度下的未登记复合结构、跨链批量不可用的场景一律**逐成员降级派发**（可观测、非错误，`NN_IRC_TRACE=1` 可见）；GPU 与 CPU 参考数值一致并互相验证 |
 | **数值确定性** | 定点可复现、优化 pass 不改变浮点语义；默认 f32，f16 须显式 `PrecisionProfile` |
 | **可验证增量里程碑** | M1-M6 每步有独立测试验证（gradcheck / CPU 对照），先小层数回归再全面放开 |
 

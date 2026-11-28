@@ -1,9 +1,8 @@
 # 训练包：跨设备复现训练
 
 > **读者**：要用本库跑训练/推理的调用者。总索引见 [`../README.md`](../README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
+> **一句话结论**：`.nnpkg` 用一个文件记录超参与训练集，一条命令在任意设备上按同一超参训练；包内只声明 `cpu` / `gpu` 两种设备（**本项目不支持 CUDA**）。
 > **状态**：现行。
-**用一个文件记录超参与训练集，用一条命令在任意设备上按超参训练，
-方便在多台设备上做训练/测试/对比。**
 
 ---
 
@@ -92,7 +91,7 @@ python train_pkg.py pack runs/gpt.json -o runs/gpt.nnpkg --compress zstd
 python train_pkg.py info runs/gpt.nnpkg     # 查看包内配置/数据/校验和
 python train_pkg.py train runs/gpt.nnpkg    # 自动解包 + 校验 + 训练
 python train_pkg.py train runs/gpt.nnpkg --device gpu    # 按设备覆盖
-python train_pkg.py train runs/gpt.nnpkg --save runs/gpt.bin
+python train_pkg.py train runs/gpt.nnpkg --save runs/gpt.nnmodel
 ```
 
 `train` 会解包到 `<包路径>.d/` 缓存目录（manifest 未变则复用，不重复解压），
@@ -111,7 +110,7 @@ python train_pkg.py info runs/gpt.nnpkg --list                    # 列出包内
 
 1. 填好当前页面的所有超参与数据路径
 2. 点「导出训练包」，选择保存位置（`.nnpkg`）
-3. 自动把配置 + 训练集（MNIST 是数据集目录、GPT 是文本/词表）打包压缩
+3. 自动把配置 + 训练集（MNIST 是数据集目录、GPT 是 `.nndataset` 数据集文件）打包压缩
 4. 把文件拷到其他设备，用 `python train_pkg.py train xxx.nnpkg` 即可复现
 
 MNIST 与 GPT 各自独立导出，互不影响。
@@ -129,4 +128,6 @@ MNIST 与 GPT 各自独立导出，互不影响。
 - `hyperparameters` 的键名直接对应 `cli_controllers` 各控制器参数
   （`MnistTrainController` / `GptTrainController`），未知键会被忽略。
 - 依赖：仅 `cli_controllers.py`（同目录）；zstd 为可选增强。
-- `--device` 取值 `cpu` / `gpu`（默认取配置里的 `device`）；CLI 同时接受 `cuda`，但引擎没有 CUDA 后端，该值不会启用 GPU，效果等同 `cpu`。
+- `--device` 取值 `cpu` / `gpu`（默认取配置里的 `device`；argparse `choices` 校验，其他值直接报错）。
+  **本项目不支持 CUDA**（无 CUDA 后端，CLI 无 `--cuda`）：配置里 `device` 写 `cuda` 会报「未知设备」，
+  旧包超参里遗留的 `cuda` 字段则被显式忽略。

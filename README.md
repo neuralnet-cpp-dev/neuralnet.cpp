@@ -26,7 +26,7 @@
 ```bash
 git clone git@github.com:neuralnet-cpp-dev/neuralnet.cpp.git
 cd neuralnet.cpp
-cmake --preset dev && cmake --build --preset dev        # 需要 CMake ≥3.30 + Ninja + C++26 编译器
+cmake --preset dev && cmake --build --preset dev        # 需要 CMake ≥3.30 + Ninja + GNU 驱动 Clang
 ```
 
 训练你的第一个模型（MNIST，默认数据目录 `datasets/mnist_data/`）：
@@ -36,17 +36,18 @@ cmake --preset dev && cmake --build --preset dev        # 需要 CMake ≥3.30 +
 ./build/dev/mnist_infer my_digit.csv --model mnist_model.nnmodel
 ```
 
-把它当库用——三行核心代码构建一个 MLP：
+把它当库用——几行核心代码构建一个 MLP：
 
 ```cpp
 #include <neuralnet.cpp/nn.hpp>
 
-auto engine = nn::CpuEngine::create();                  // GPU: nn::GpuBackend::shared()
-nn::Model model(*engine);
-model.add<nn::Linear>(784, 128);                        // add<T>(args...) 返回 Result<void>，
-model.add<nn::ReLU>();                                 //   构造后自动 init(engine)
-model.add<nn::Linear>(128, 10);
+auto engine = nn::create_cpu_engine();                  // GPU: nn::create_gpu_engine("")（空串 = 自动选卡）
+nn::Model model(*engine);                               // add<T>(args...) 返回 Result<void>，
+if (!model.add<nn::Linear>(784, 128)) return 1;         //   构造后自动 init(engine)；
+if (!model.add<nn::ReLU>()) return 1;                   //   库内写法用 EX_UNWRAP / EX_TRY 宏族
+if (!model.add<nn::Linear>(128, 10)) return 1;
 auto pred = model.forward(input);                       // engine 在 Model 内自动传递
+if (!pred) return 1;                                    // 失败即 Result 错误，不带异常
 ```
 
 <details>
@@ -68,10 +69,10 @@ auto pred = model.forward(input);                       // engine 在 Model 内�
 
 | 亮点 | 说明 |
 |------|------|
-| **从零实现，全程可读** | 计算引擎、表达式 DSL、AOT kernel 融合 + 运行期 JIT 兜底、Vulkan 后端、BPE 分词器、训练循环全部自研——想搞懂"框架底层发生了什么"，每一层都有源码与文档 |
-| **CPU / Vulkan GPU 双后端** | 同一套模型代码切换后端；GPU 侧表达式录制 → AOT 融合单 kernel（未命中走运行期 JIT 现编）；f16 混合精度 |
+| **从零实现，全程可读** | 计算引擎、表达式 DSL、运行期 JIT 算子生成（`.nnk` 缓存）、Vulkan 后端、BPE 分词器、训练循环全部自研——想搞懂"框架底层发生了什么"，每一层都有源码与文档 |
+| **CPU / Vulkan GPU 双后端** | 同一套模型代码切换后端；GPU 侧表达式折叠成 `ExprSpec` 后**按结构 key 运行期现编 kernel**（首次执行落 `.nnk` 缓存，`nn::model_warmup()` 可预热）；f16 混合精度 |
 | **C++26 抽象层 header-only + 双引擎 .so** | 消费侧只 include 抽象层头 + 工厂 + 链 `libnn-cpu.so` / `libnn-gpu.so`；`FetchContent` / `add_subdirectory` 接入；零手动内存管理 |
-| **训练 + 推理闭环** | MLP / CNN / ViT / Transformer / GPT；SGD/Adam/AdamW/Muon；`.nnpkg` 训练包跨设备复现；GUI 图形界面 |
+| **训练 + 推理闭环** | MLP / CNN / ViT / Transformer / GPT；优化器目录由 `nn::optimizer_names()` 提供（真源 = `kOptimizerTable`，含 SGD / Adam / AdamW / Muon 与量化状态变体）；`.nnpkg` 训练包跨设备复现；GUI 图形界面 |
 | **RL 与可组合训练** | GAE、REINFORCE/PPO/GRPO、具名多输出、多模型 Session 与可替换 rollout pipeline |
 | **严谨的工程口径** | 数值梯度自检、CPU/GPU 位级一致门禁、可引用的研究档案（每个结论带证据 + 重跑命令 + 边界，见 [`research/`](research/README.md)） |
 
@@ -102,8 +103,9 @@ auto pred = model.forward(input);                       // engine 在 Model 内�
 
 | 组件 | 要求 |
 |------|------|
-| 编译器 | 任意 C++26 编译器（Clang / GCC / MSVC 均可；CI 主矩阵 = Clang） |
+| 编译器 | **GNU 驱动 Clang**（C++26）。`src/` 全量走 C++ 模块（`--precompile` + `-fmodule-file`），**GCC / cl.exe / clang-cl 无法构建本仓**，见 [CONTRIBUTING.md](CONTRIBUTING.md) §1 |
 | 构建 | CMake ≥ 3.30 + Ninja（预设：`cmake --preset dev` 等，见 [CMakePresets.json](CMakePresets.json)） |
+| 标准库 | 跟随编译器默认选择，但**编译与链接两侧必须一致**（否则链接期大量 `std::__cxx11::*` 未定义） |
 | GPU（可选） | Vulkan SDK；无 GPU 用 `--preset cpu` 纯 CPU 构建 |
 | GUI（可选） | Python 3.10+ + `pip install customtkinter pillow` |
 
@@ -112,9 +114,12 @@ auto pred = model.forward(input);                       // engine 在 Model 内�
 
 ```
 neuralnet.cpp/
-├── include/neuralnet.cpp/   ← 消费侧头（nn.hpp 统一聚合入口）+ engine/ 子模块（抽象层 + 双引擎 .so 源）
+├── include/neuralnet.cpp/   ← 消费侧头（nn.hpp 统一聚合入口）
+├── engine/                  ← 子模块 compute.neuralnet.cpp：抽象层头 + 双引擎实现（LGPL）
+│   ├── abstraction/include/ ←   MIT 抽象层：ComputeEngine 接口 / Tensor / expr DSL / 工厂
+│   ├── engine/include/      ←   LGPL 引擎实现 + 运行期 JIT 生成器（libnn-cpu.so / libnn-gpu.so）
+│   └── engine/shaders/      ←   GPU 手写原语 shader（matmul / scan / trit_pack 等）
 ├── src/                     ← 可执行入口：mnist/text 训练与推理、tokenizer、数据集工具
-├── shaders/                 ← GPU compute shader（AOT 融合产物 + 手写原语）
 ├── docs/                    ← 文档总索引（docs/README.md）：usage / development / contributors / internal / history
 ├── research/                ← 可引用的研究档案（定义基线 / 实测结论 / 明确标注的 TODO）
 ├── gui.py                   ← 图形化操作界面（CustomTkinter）

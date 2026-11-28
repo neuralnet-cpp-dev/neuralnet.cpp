@@ -4,8 +4,7 @@
 > 背景实测报告（接入契约、7 个摩擦点的库外视角）见 [`09-custom-layer-ergonomics.md`](09-custom-layer-ergonomics.md)；
 > 引擎原语清单见 [`../usage/03-compute-engine-usage.md`](../usage/03-compute-engine-usage.md)；
 > 多精度语义契约见 [`05-mixed-precision.md`](05-mixed-precision.md)。
->
-> 本文的三步路径与示例层**经实测**：示例 `LowRankAdapter` 通过数值梯度检查
+> **一句话结论**：本文的三步路径与示例层**经实测**——示例 `LowRankAdapter` 通过数值梯度检查
 > （`max|num−an| = 4.7e-06`）并能训练收敛（`loss 0.0615 → 0.000116`，50 步 Adam）。
 > **状态**：现行。
 
@@ -52,8 +51,8 @@ private:
         nn::ComputeEngine& engine = engine_ref();
         grad_a_ = engine.create_tensor(rank_, dim_, p_.param, nn::InitSpec::zero());
         grad_b_ = engine.create_tensor(dim_, rank_, p_.param, nn::InitSpec::zero());
-        // 本函数返回 void → 用 NN_UNWRAP（终止式），不能用 NN_FAIL（返回语义）
-        NN_UNWRAP(grad_a_.valid() && grad_b_.valid(),
+        // 本函数返回 void → 用 EX_UNWRAP（终止式），不能用 EX_FAIL（返回语义）
+        EX_UNWRAP(grad_a_.valid() && grad_b_.valid(),
                  "LowRankAdapter: 梯度缓冲初始化失败");
     }
 
@@ -71,9 +70,9 @@ public:
             std::sqrt(6.0f / static_cast<nn::Scalar>(dim_ + rank_));
         a_ = engine.create_tensor(rank_, dim_, p_.param,           // 精度用 p_.param
                                   nn::InitSpec::uniform(-limit, limit, nn::kInitSeed));
-        if (!a_.valid()) NN_FAIL("LowRankAdapter: a 初始化失败");
+        if (!a_.valid()) EX_FAIL("LowRankAdapter: a 初始化失败");
         b_ = engine.create_tensor(dim_, rank_, p_.param, nn::InitSpec::zero());
-        if (!b_.valid()) NN_FAIL("LowRankAdapter: b 初始化失败");
+        if (!b_.valid()) EX_FAIL("LowRankAdapter: b 初始化失败");
         return {};
     }
 
@@ -107,14 +106,14 @@ public:
     [[nodiscard]] nn::Result<nn::Tensor> forward(const nn::Tensor& input) override
     {
         nn::ComputeEngine& engine = engine_ref();
-        if (input.rows() != dim_) NN_FAIL("LowRankAdapter: input 形状不匹配");
+        if (input.rows() != dim_) EX_FAIL("LowRankAdapter: input 形状不匹配");
         // checkpoint 模式：不得保留中间激活（否则梯度检查点白开）
         if (!checkpoint_mode_) x_cache_ = input;
 
         // 表达式①：h = A·x —— 一个表达式至多一个 matmul，故必须分两次 compute
         auto h = nn::dsl::compute(engine, nn::dsl::matmul(a_, input, false, false),
                                   rank_, input.cols(), p_.compute);
-        NN_TRY_CHECK(h);
+        EX_TRY_CHECK(h);
         if (!checkpoint_mode_) h_cache_ = *h;
 
         // 表达式②：out = x + B·h（残差恒等路径）
@@ -127,20 +126,20 @@ public:
     {
         nn::ComputeEngine& engine = engine_ref();
         if (!x_cache_.valid() || !h_cache_.valid())
-            NN_FAIL("LowRankAdapter: 缓存缺失（checkpoint 模式需先 forward_recompute）");
+            EX_FAIL("LowRankAdapter: 缓存缺失（checkpoint 模式需先 forward_recompute）");
         ensure_grad_();
 
         // gb = B^T·g → (rank, B)
-        NN_TRY(gb, nn::dsl::compute(engine, nn::dsl::matmul(b_, grad_output, true, false),
+        EX_TRY(gb, nn::dsl::compute(engine, nn::dsl::matmul(b_, grad_output, true, false),
                                     rank_, grad_output.cols(), p_.compute));
         // grad_a += gb·x^T → (rank, dim)
         auto acc_a = nn::dsl::compute_into(engine,
             nn::dsl::leaf(grad_a_) + nn::dsl::matmul(*gb, x_cache_, false, true), grad_a_);
-        NN_TRY_CHECK(acc_a);
+        EX_TRY_CHECK(acc_a);
         // grad_b += g·h^T → (dim, rank)
         auto acc_b = nn::dsl::compute_into(engine,
             nn::dsl::leaf(grad_b_) + nn::dsl::matmul(grad_output, h_cache_, false, true), grad_b_);
-        NN_TRY_CHECK(acc_b);
+        EX_TRY_CHECK(acc_b);
         // grad_x = g + A^T·gb → (dim, B)
         return nn::dsl::compute(engine,
             nn::dsl::leaf(grad_output) + nn::dsl::matmul(a_, *gb, true, false),
@@ -160,11 +159,11 @@ public:
 ### 接入与训练（与内置层逐字一致）
 
 ```cpp
-auto engine_owner = nn::CpuEngine::create();
-nn::CpuEngine& engine = *engine_owner;
+auto engine_owner = nn::create_cpu_engine();   // 工厂（实现编在 libnn-cpu.so，经工厂拿）
+nn::ComputeEngine& engine = *engine_owner;
 nn::Model model(engine);
-NN_UNWRAP(model.add<nn::Linear>(28, 3));
-NN_UNWRAP(model.add<demo::LowRankAdapter>(3, 2));   // dim=3, rank=2
+EX_UNWRAP(model.add<nn::Linear>(28, 3));
+EX_UNWRAP(model.add<demo::LowRankAdapter>(3, 2));   // dim=3, rank=2
 
 auto opt = nn::create_optimizer("adam", engine, model.parameters(),
                                 model.param_gradients(), 1e-2f);
@@ -231,9 +230,9 @@ auto opt = nn::create_optimizer("adam", engine, model.parameters(),
 
 ```cpp
 // 上传：(rows, cols, P) 新建张量；f16 目标按 RNE 舍入，与 from_matrix 同口径
-nn::Tensor pos = NN_UNWRAP(nn::upload_span(engine, seq, d_model, p_.param, std::span(enc)));
+nn::Tensor pos = EX_UNWRAP(nn::upload_span(engine, seq, d_model, p_.param, std::span(enc)));
 // 下载：张量 → 既有标量缓冲；f16 先升 f32（无损）
-NN_UNWRAP(nn::download_span(engine, *t, std::span(out)));
+EX_UNWRAP(nn::download_span(engine, *t, std::span(out)));
 ```
 
 适用范围只限**层自算的小规模辅助数据**；数据集、预训练权重、落盘等大批量 I/O 走 I/O 层的
@@ -248,29 +247,29 @@ NN_UNWRAP(nn::download_span(engine, *t, std::span(out)));
 对每个参数抽样若干元素做中心差分：
 
 ```cpp
-auto engine_owner = nn::CpuEngine::create();
-nn::CpuEngine& engine = *engine_owner;
+auto engine_owner = nn::create_cpu_engine();   // 工厂（实现编在 libnn-cpu.so，经工厂拿）
+nn::ComputeEngine& engine = *engine_owner;
 nn::Model model(engine);
-NN_UNWRAP(model.add<nn::Linear>(4, 3));
-NN_UNWRAP(model.add<demo::LowRankAdapter>(3, 2));   // 换成你的层
+EX_UNWRAP(model.add<nn::Linear>(4, 3));
+EX_UNWRAP(model.add<demo::LowRankAdapter>(3, 2));   // 换成你的层
 
 const std::size_t in_dim = 4, dim = 3, batch = 4;
-nn::Tensor x = NN_UNWRAP(engine.try_create_tensor(in_dim, batch, nn::Precision::F32,
+nn::Tensor x = EX_UNWRAP(engine.try_create_tensor(in_dim, batch, nn::Precision::F32,
                                                  nn::InitSpec::uniform(-1.f, 1.f, 7)));
-nn::Tensor zero = NN_UNWRAP(engine.try_create_tensor(dim, batch, nn::Precision::F32,
+nn::Tensor zero = EX_UNWRAP(engine.try_create_tensor(dim, batch, nn::Precision::F32,
                                                     nn::InitSpec::zero()));
 nn::MSELoss mse;
 auto loss_once = [&]() -> double {
-    nn::Tensor out = NN_UNWRAP(model.forward(x));
-    return static_cast<double>(NN_UNWRAP(mse.forward(engine, out, zero)));
+    nn::Tensor out = EX_UNWRAP(model.forward(x));
+    return static_cast<double>(EX_UNWRAP(mse.forward(engine, out, zero)));
 };
 
 // 1. 解析梯度：一次 forward + backward
-NN_UNWRAP(model.zero_grad());
-nn::Tensor out = NN_UNWRAP(model.forward(x));
-(void)NN_UNWRAP(mse.forward(engine, out, zero));
-nn::Tensor gout = NN_UNWRAP(mse.backward());
-(void)NN_UNWRAP(model.backward(gout));
+EX_UNWRAP(model.zero_grad());
+nn::Tensor out = EX_UNWRAP(model.forward(x));
+(void)EX_UNWRAP(mse.forward(engine, out, zero));
+nn::Tensor gout = EX_UNWRAP(mse.backward());
+(void)EX_UNWRAP(model.backward(gout));
 
 // 2. 逐参数抽样做中心差分
 auto params = model.parameters();
@@ -282,20 +281,20 @@ for (std::size_t pi = 0; pi < params.size(); ++pi)
     nn::Tensor& P = params[pi].get();
     nn::Tensor& G = grads[pi].get();
     std::vector<nn::Scalar> pv(P.size()), gv(G.size());
-    NN_UNWRAP(engine.read(P, std::span(pv)));
-    NN_UNWRAP(engine.read(G, std::span(gv)));
+    EX_UNWRAP(engine.read(P, std::span(pv)));
+    EX_UNWRAP(engine.read(G, std::span(gv)));
     for (std::size_t k = 0; k < std::min<std::size_t>(P.size(), 4); ++k)
     {
         const std::size_t idx = (k * 5 + 1) % P.size();
         const nn::Scalar orig = pv[idx];
         pv[idx] = nn::Scalar(static_cast<double>(orig) + eps);
-        NN_UNWRAP(engine.write(P, std::span(pv)));
+        EX_UNWRAP(engine.write(P, std::span(pv)));
         const double lp = loss_once();
         pv[idx] = nn::Scalar(static_cast<double>(orig) - eps);
-        NN_UNWRAP(engine.write(P, std::span(pv)));
+        EX_UNWRAP(engine.write(P, std::span(pv)));
         const double lm = loss_once();
         pv[idx] = orig;
-        NN_UNWRAP(engine.write(P, std::span(pv)));
+        EX_UNWRAP(engine.write(P, std::span(pv)));
         const double num = (lp - lm) / (2.0 * eps);
         max_err = std::max(max_err, std::fabs(num - static_cast<double>(gv[idx])));
     }
@@ -310,7 +309,7 @@ std::printf("gradcheck: max|num-an| = %.3e\n", max_err);   // 应 << 1e-3
 
 ## 4. GPU 检查清单（CPU 通过 ≠ GPU 通过）
 
-自定义层的新结构**不需要任何构建期登记**：表达式执行全程运行期 JIT（构建期收集链已删除）。把它跑到 GPU 上：
+自定义层的新结构**不需要任何构建期登记**：表达式执行全程运行期 JIT。把它跑到 GPU 上：
 
 1. **先保证 CPU 上通过**（含上面的数值梯度检查）；
 2. **GPU 执行（运行期 JIT，无需 CMake）**：结构在 GPU `eval_expr` miss 时按
@@ -323,7 +322,7 @@ std::printf("gradcheck: max|num-an| = %.3e\n", max_err);   // 应 << 1e-3
 
 写一个"自定义表达式在 GPU 上对拍 CPU"的验证/演示程序时，按这些点写可一次通过：
 
-1. **引擎以 `shared_ptr` 持有，传给 `dsl::compute` 时解引用**：`auto gpu = nn::GpuEngine::create(*backend);`
+1. **引擎以 `shared_ptr` 持有，传给 `dsl::compute` 时解引用**：`auto gpu = nn::create_gpu_engine("850M");`（设备名子串，空串 = 自动选卡；失败返回 `nullptr`，用 `nn::last_error()` 说明）
    然后 `nn::dsl::compute(*gpu, expr, rows, cols)`（`dsl::compute` 收 `ComputeEngine&`，不是 `shared_ptr`）。
    同理 `gpu->from_matrix(...)` / `gpu->to_matrix(...)` 用箭头。
 2. **Tensor 一律经引擎创建**（铁律 #11）：输入用 `auto xg = gpu->from_matrix(m);`，不要用
@@ -352,10 +351,10 @@ std::printf("gradcheck: max|num-an| = %.3e\n", max_err);   // 应 << 1e-3
 
 | 你写的 | 报错 | 正确写法 |
 |---|---|---|
-| `if (!ok) NN_FAIL("...")` 在 `void` 函数 / `main` 里 | `-Wreturn-mismatch`（`NN_FAIL` = `return std::unexpected`） | `NN_UNWRAP(ok, "...")` 或 `NN_FATAL("...")` |
-| `auto x = NN_UNWRAP(engine.from_matrix(m)); *x;` | `member reference type 'Tensor' is not a pointer` | `NN_UNWRAP` **已解包**，`x` 就是 `Tensor` |
-| `NN_UNWRAP(model.backward(g));`（丢弃 `[[nodiscard]]`） | `ignoring return value ... nodiscard` | `(void)NN_UNWRAP(model.backward(g));` |
-| `opt->zero_grad();` 忽略返回值 | `-Wunused-result` | `NN_UNWRAP(opt->zero_grad());` |
+| `if (!ok) EX_FAIL("...")` 在 `void` 函数 / `main` 里 | `-Wreturn-mismatch`（`EX_FAIL` = `return std::unexpected`） | `EX_UNWRAP(ok, "...")` 或 `EX_FATAL("...")` |
+| `auto x = EX_UNWRAP(engine.from_matrix(m)); *x;` | `member reference type 'Tensor' is not a pointer` | `EX_UNWRAP` **已解包**，`x` 就是 `Tensor` |
+| `EX_UNWRAP(model.backward(g));`（丢弃 `[[nodiscard]]`） | `ignoring return value ... nodiscard` | `(void)EX_UNWRAP(model.backward(g));` |
+| `opt->zero_grad();` 忽略返回值 | `-Wunused-result` | `EX_UNWRAP(opt->zero_grad());` |
 | 覆写 `init(engine)` 而不是 `init_impl` | 行为异常（绕过 NVI 校验） | 覆写 `init_impl` |
 | 一个表达式里写两个 `dsl::matmul` | 折叠失败（不是清晰断言） | 拆成两次 `dsl::compute` |
 | forward 无条件 `x_cache_ = input;` | 梯度检查点下崩 | 加 `if (!checkpoint_mode_)` |

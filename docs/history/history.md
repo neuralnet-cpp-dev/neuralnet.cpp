@@ -6544,3 +6544,55 @@ DSL 完成（与 AdamWQuant 逐位一致）；参数更新用重建值 m̂ = sm�
   旧嵌套仓 `kvrecord.neuralnet.cpp`（依赖 base submodule）不再使用。
 - 关键文件：`kvrec/include/kvrec/kvrecord.hpp`、主仓 `CMakeLists.txt`、
   `engine/CMakeLists.txt`、`modules/nn.kvrecord.cpp`、`tools/migrate_kvrec.py`。
+
+# 全仓库审查（通用 AI 编程规范）修复轮（2026-11-28）
+
+- 类型：演进记录（跨区整改）
+- **背景**：`audit-report/全仓库审查报告-通用AI编程规范.md`（基线提交 9eb8298，2026-11-26 审查）
+  覆盖 404 个跟踪文件 / 122,409 行，P0 1 / P1 59 / P2 259 / 豁免 104。本轮按 10 个分片
+  并行修复全部 P0/P1/P2，外加收尾轮统一处理跨文件适配。
+- **修复类别**：
+  1. **宏名漂移对齐**：文档/注释/迁移工具的 `NN_*` → 真名 `EX_*`（真源
+     `exstl/include/exstl/error_macros.hpp`）；`bench/doc_inventory.ps1` [6] 节门禁正则同步
+     改正（原正则仍匹配 `NN_EXIT`/`NN_UNWRAP`，被改名静默掏空）。
+  2. **已删机制陈旧表述扫尾**（50+ 处）：AOT 注册表 / `scan_exprs` / per-layer dry-run 登记 /
+     PCH / `NN_ENABLE_MODULES` / 构建期 glslc / `fused_registry` 一律改为现行口径
+     （运行期 JIT 按结构 key 现编 + `.nnk` 缓存 + `model_warmup`；模块构建无条件）。
+  3. **分层修正**：`WeightQuant`/`weight_quant_name` 下沉 engine abstraction `precision.hpp`
+     （子仓 commit `7c03212`），`compute_layer_base.hpp` 不再反向 include L3 `model_spec.hpp`
+     （也不再把 kvrec 拖进每个层 TU）。
+  4. **门禁修复**：`doc_inventory` EX_* 正则；`gui_cli_audit` 子进程注入 `build/engine` PATH
+     （否则 Windows 下 0xC0000135 起不来、`--help` 无输出被误判为"缺选项"）；**新建
+     `cmake/downstream_smoke.cmake` + ctest 用例 `downstream_smoke`**（报告点名的"声称存在
+     却不存在的冒烟门禁"真正落地）。
+  5. **新门禁反向逼出的两个真缺陷**：① `examples/downstream/main.cpp:40` 用 `OUT` 作变量名，
+     撞 Windows 空宏 —— 该样例此前从未被任何门禁编译过；② **门面 `neuralnet::nn` 未携带
+     `nn_cpu`/`nn_gpu`**，外部消费方只链门面会 `undefined symbol: nn::create_cpu_engine`
+     —— 仓内可执行目标一直是靠 CMakeLists 末尾的 `foreach` 手动补链的，文档"只链门面"
+     的承诺此前无验证通路。两者均已修（门面 INTERFACE 补链）。
+  6. **结构性重构**：`TrainingSession::train_step`/`train_named_step` 抽共用 `run_micro_step_`
+     骨架；`RunDriver::fit` → `FitRun`、`TextTrainer::fit` → `FitState`、`mnist_train::main`
+     （453 行）→ 8 个具名静态函数、`parse_text_train_args`（435 行）→ 7 个分组子例程；
+     `FeedForward` 激活三选一 → `make_activation_layer` 工厂；6 个复合层补 `param_children()`；
+     `PatchEmbedding` 手写 CPU patch 循环 → `im2col`/`col2im`（纯搬运，数值逐位不变）；
+     `AttentionBase::backward`/`ReLULinearAttention::backward` 抽私有 helper。
+  7. **错误通道与测试夹具**：`create_optimizer` 裸 `nullptr` → `Result<unique_ptr>`（src 20 个
+     文件 + `engine/tests/gpu_test.cpp` 适配）；测试夹具收编 `test_common.hpp`
+     （本地 CHECK 副本、`snapshot_params`/`l1_move` 五份同构、`matrices_equal` 同名异义消歧）；
+     `cli --lr-schedule` 手写名单（漏 multistep）→ 查 `kLrSchedules` 真源。
+- **验收**：主仓 Release 构建 0 error；**ctest 82/82**（含新增 `downstream_smoke`）；
+  `python scripts/doc_audit.py` 0 FAIL；`python bench/gui_cli_audit.py` PASS；
+  `pwsh -File bench/doc_inventory.ps1` 全 PASS（L2-VIOLATIONS=0 / HANDWRITTEN-RESIDUE=0 /
+  TERMINATING-CALLS=0）；engine 子仓构建 + ctest 4/4。基线对照：修复前 ctest 81/81。
+- **子仓提交（未推送）**：engine `7c03212`（WeightQuant 下沉）、`1ba440b`（gpu_test 适配
+  Result 返回）；主仓指针 bump 随本轮整体提交一并入库。
+- **登记未做（后续项）**：`exstl` 缺带 `source_location` 的公开 fatal 入口
+  （`EX_FATAL_AT(loc,msg)`），`compute_layer_base::engine_ref` 仍直调 `exstl::detail::fatal_at`；
+  `batch_source_test` 保留本地 CHECK（该文件刻意只 `import nn.train`，include 全量
+  `test_common` 会拖入 12 个模块）；`docs/development/05` 分册归属（设计章节迁
+  `internal/`/`history/` 需十余处交叉引用改写）；engine 子仓 4 处陈旧注释
+  （`expr_registry.hpp` / `expr_spec.hpp` / `compute_gpu_engine.hpp` / `expr_glsl_gen.hpp`
+  仍描述已删的构建期收集，子仓不在本次审查范围）。
+- 关键文件：`audit-report/`（总报告 + 10 分片）、`CMakeLists.txt`、
+  `cmake/downstream_smoke.cmake`、`bench/doc_inventory.ps1`、`bench/gui_cli_audit.py`、
+  `include/neuralnet.cpp/{training_session,run_driver,text_trainer}.hpp`。

@@ -29,12 +29,11 @@
 | [`35-modules-migration-implementation.md`](35-modules-migration-implementation.md) | **src/ 全量 import 化与 AOT 收集 → JIT 预热实施文档（只读，用户提供）**：P0–P6 分阶段任务、验收门 A–G、D1–D9 清单；配套台账 = 36 号 |
 | [`36-compromise-ledger.md`](36-compromise-ledger.md) | **模块迁移妥协式设计台账（35 号配套，最终验收门 G 前必须清零）**：为解锁验收门引入的绕行（optimizer=f16 跳录制 / NN_NO_GRAPH 旁路 / 诊断改道 / A/B 残留）逐条登记 + 消灭方案与时机；根因级修复不入表 |
 | [`00-code-review-remediation.md`](00-code-review-remediation.md) | **2026-10-11 代码审查整改立项台账**：审查发现的问题逐条立项（现象/证据/根因/方案/验收/优先级） |
-| [`37-review-remaining-items.md`](37-review-remaining-items.md) | **11-02 / 11-09 两轮全库审查的剩余项台账**：**四项已全部处置完毕（2026-11-10）**（#P13 否决 / #P10-③ fold 后收尾落地 / 注释修正 / Linux `.so` 消费方录制 WSL 实机复验 P10-④ 10/10）；原两份审查报告已移除（原文 git `0cef8d8` / `048bd75`） |
+| [`37-review-remaining-items.md`](37-review-remaining-items.md) | **11-02 / 11-09 两轮全库审查的剩余项台账**：**四项已全部处置完毕（2026-11-10）**（#P13 否决 / #P10-③ fold 后收尾落地 / 注释修正 / Linux `.so` 消费方录制 WSL 实机复验 P10-④ 10/10）；原两份审查报告已移除（归档见 `docs/history/history.md`） |
 | [`18-roadmap.md`](18-roadmap.md) | **"某件事该不该做"的唯一入口**：未来 6–12 个月方向 + 未完成项**裁定**台账（做 / 条件触发 / 不做）+ 验收口径 + 现状实测；**§4.5 P4 = 持续优化方向**（性能利用率 / 算子性能 / 显存开销 + API 易用性与 Fold 自动化扫描）。**不含执行计划**（见下一行） |
 | [`27-execution-plan.md`](27-execution-plan.md) | **执行计划（优先级象限）**：把 18 号 §3/§4/§6 与 00 号 RV 台账里当前可动手的项排成"先做哪个"（重要×简单四象限 + 第一步动作 + 串行依赖）——**想知道"下一个先做哪个"读它** |
 | [`38-model-level-fusion.md`](38-model-level-fusion.md) | **Model 级融合试点设计（P4-5，状态 TODO）**：首跑/手动捕获一次 model forward/backward → 训练步只执行模型级融合计划；结构障碍草案（写穿建模 backward 缓存、录制内归约、分段预算）+ 四期计划 + 验收口径 |
 | [`32-trainer-skeleton-and-openspec.md`](32-trainer-skeleton-and-openspec.md) | **领域无关训练骨架（RunDriver）与开放模型规格（ModelSpecBase）RFC**（已实施）：TrainState/BatchSource/RunDriver 分层 + ModelSpecBase 多态规格（issue #39/#26） |
-| [`31-rl-training-primitives.md`](31-rl-training-primitives.md) | **RL 与可组合训练基础设施（2026-10-23 ✅ 已实施）**：具名输出/schema（RL-0）→ experience/transforms/objectives（RL-1）→ `TrainingGroupSession` 与可替换编排（RL-2）；实现/门禁清单见 §11，使用指南见 `usage/06-reinforcement-learning.md` |
 | [`26-f16-speedup-plan.md`](26-f16-speedup-plan.md) | **f16 提速 + 两套 f16 计划**：F4 存储路径提速已收口；§8 分 A/B 两条路线——**A = 标准 `--f16`（参考 PyTorch AMP，补动态 loss scaling/master weights）**；**B = 全流程真 f16（B-Mem 无 f32 持久态；capable 设备的 B-Arith 零转换）**。**§8.B.7 汇总 SR / GradientStabilizer / ECO / Unit Scaling / Peri-LN / attention δ 修复的外部证据与 R2.5 落地顺序**。A 是推荐默认，B 是实验/性能目标 |
 | [`04-memory-optimization.md`](04-memory-optimization.md) | 显存优化计划：L1 激活重计算（已实施）/ L2 内存池归还（已实施）/ L3 远期 |
 

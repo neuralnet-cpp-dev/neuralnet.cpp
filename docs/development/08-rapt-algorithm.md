@@ -1,6 +1,9 @@
 # 线性注意力家族：RLA / RAPT / RLA-2 与 GPU 落地
 
 > **读者**：调用者（库使用者 / 扩展者）——本分册定位见 [`README.md`](README.md)。
+> **一句话结论**：RAPT 用 ReLU 门控的线性注意力把 L×L 分数矩阵换成固定 d×d 状态
+> （开销随序列线性、推理每步 O(d²)），GPU 落地 = `scan_prefix_outer` 手写扫描原语
+> （行归属结构，CPU/GPU 逐位一致）；数学与效果边界以 research/rla 为准。
 > 项目内部的设计 / 路线图 / 盘点在 [`../internal/`](../internal/)，历史在 [`../history.md`](../history/history.md)。
 > **详细研究基线**：RLA-2/RAPT 的完整公式、复杂度、实现映射和事实/假设边界见
 > [`../../research/rla/01-what-is-rla.md`](../../research/rla/01-what-is-rla.md)；效果实验尚为
@@ -149,7 +152,7 @@ RAPT 是上述算法的工程实现：Layer 用 3 个 op-level 扫描原语 + DS
 
 **形状约定**：batch-major（`i = b*seq+t`）；头 `(b,h)` 行块起点 `r0 = (b*H+h)*dk`；K/V/P/R（X/Y）为 `(B·H·dk, seq)`，D 为 `(B·H·dk², seq)`；A0/B0 为 `(H·dk, dk)`（B>1 按头循环）；boundary 为 `(1, B·seq)`（1 = 文档起点）；空参数用 **(1,1) dummy + bool 标志**（规避 0 字节 GPU buffer）；**dk ≤ 64**（GPU MAX_DK）；标量块 s/r 在头块内 dk 行重复存放（实现写全部行，Layer 读任一行均可）。
 
-**GPU 实现骨架（P4-2b，2026-10-15）**：1 个 workgroup/头、256 线程（派发 `wg=(1, B·H, 1)`）。
+**GPU 实现骨架**：1 个 workgroup/头、256 线程（派发 `wg=(1, B·H, 1)`）。
 `scan_prefix_outer` 的专用路径（dk ≤ 64）是**行归属**结构——线程 a 独占 A/B 第 a 行，于是
 "前缀累加 → 行读出"（`B·q`/`A·q`）由同一线程完成、每 t 只需 **3 次 barrier + 1 次全局往返**；
 内层循环 4 路展开（先并行取数、再按原序累加）只提 ILP、**不改任何元素的累加次序** ⇒ GPU 与
@@ -195,8 +198,9 @@ CPU 实现**逐位一致**（门禁 `scan_bitwise_test`）。**dk ≤ 32 走窄�
 | `text_train --model rapt --gpu` | 319 步：loss 6.3→3.9，10.3s，无 TDR |
 | `text_infer --model rapt --gpu` | 16 token 0.4s；forward_step GPU 录制路径验证通过 |
 
-> 扫描原语是手写 shader，不进融合注册表（注册表不受影响，AOT 收集条数不变）；
-> GPU 侧接线实现见 `compute_gpu_engine.hpp` 与 `backend/compute_vk_backend.hpp`。
+> 扫描原语是手写 op-level shader，**不进表达式融合路径、无需任何登记**（运行期 JIT
+> 只覆盖 `dsl::compute` 表达式；见 [`../usage/03-compute-engine-usage.md`](../usage/03-compute-engine-usage.md) 与
+> `compute_gpu_engine.hpp` / `backend/compute_vk_backend.hpp`）。
 
 ---
 

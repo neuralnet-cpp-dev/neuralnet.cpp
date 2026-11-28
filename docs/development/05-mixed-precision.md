@@ -1,18 +1,18 @@
 # 多精度计算改造（f16 / 混合精度）设计
 
 > **读者**：调用者（库使用者 / 扩展者）——本分册定位见 [`README.md`](README.md)。
+> **一句话结论**：精度 = 张量存储属性 + 算子参数 + 模型级 `PrecisionProfile{param/compute/stable/optimizer}`
+> 四槽；f16 表达式走「运行期 typed JIT 直通（按签名现编、f16 直读直写）→ 失败回退基类 NVI 边界 cast」，
+> op-level f16 GEMM 另走 `-DNN_SHADER_F16` 双份 SPIR-V；语义锚在 §7.2、已知限制在 §12。
 > 本文的语义契约章节（§7.2）与实测限制章节（§12）是写给"要选精度 / 要写层"的人的；
 > 项目内部的路线图 / 盘点在 [`../internal/`](../internal/)，历史在 [`../history.md`](../history/history.md)。
 
 > **状态**：现行（Phase 1 存储类型化 / cast / f16 GEMM / 类型化 Tensor 与 Phase 2 f16 边界 cast
->（**P-1 已下沉为 `ComputeEngine` 基类 NVI 入口**，原 `PrecisionEngine` 装饰器已删除，见
-> `docs/history/history.md「15 号归档」` §4.1）+ DSL/Layer/Loss/Optimizer 全链精度接线 + **in-kernel f16 带类型变体（逐元素 /
-> 归约 / matmul 段 / fold）** + **op-level f16 GEMM**）均为**当前实现**；当前 `--f16` 实测峰值显存
-> 低于 f32（§12.11）。当前状态、实测结论与已知问题见 **§12**；各轮实施过程与 A/B 流水见
-> `docs/history/history.md`。
-> **2026-10-18 口径更新**：F5 之后四字段全 f16（`profile_all_f16()`）已可训练；「全流程真 f16」
-> 作为独立目标恢复为活跃计划（[`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md) §8）。
-> 本文 §9.4 / §12.5 中「不可训练」的旧结论只适用于 **F5 之前**。
+>（P-1：`PrecisionEngine` 装饰器不在库中，边界 cast 集中在 `ComputeEngine` 基类 NVI 入口，归档见
+> `docs/history/history.md「15 号归档」` §4.1）+ DSL/Layer/Loss/Optimizer 全链精度接线 + **in-kernel f16
+>（运行期 typed JIT 直通，逐元素 / 归约 / matmul 段 / fold）** + **op-level f16 GEMM**）均为**当前实现**；
+> 当前 `--f16` 实测峰值显存低于 f32（§12.11）。当前状态、实测结论与已知问题见 **§12**；
+> 各轮实施过程与 A/B 流水见 `docs/history/history.md`。
 > **范围**：f16 + f32（bf16 / f64 仅枚举占位）。
 > **配套**：`04-compute-engine-development.md`（引擎开发）、`../usage/03-compute-engine-usage.md`（引擎使用）、`../contributors/pitfalls.md`（踩坑）。
 
@@ -91,7 +91,7 @@
 | Q3 | 指定精度的语义 | **A：指定 = 整个算子的精度**——操作数升/降 cast 到 P、在 P 下计算、输出存 P。配套：① matmul/归约累加 = `max(P, f32)`；② 数值敏感算子（softmax/LayerNorm/loss）的 P 由 `stable` 参数显式给（默认 F32） | 语义单一可预测；"f32 算存 f16"不塞进算子参数，用显式 `cast` 表达 |
 | Q4 | 兼容路径（无 P 硬件加速时）的语义 | **f32 参考计算 + 每个算子输出舍入到 P**（round-half-to-even）。P 精度算术的形式化定义 = f32 参考 + 每算子输出舍入；matmul/归约另加累加 `max(P, f32)` | 硬件路径与兼容路径**语义等价**；差异仅在归约内累加顺序 → 跨设备同精度**容差内相等，不字节一致** |
 | Q5 | 精度控制层级 | **显式 + `Model` 构造器 `PrecisionProfile`（4 参数：param / compute / stable / optimizer）**；每算子调用点显式传 P（值来自 profile） | 比"引擎级隐式 target"更干净；Layer 仍只写一次（P 是可见实参） |
-| Q6 | GPU 融合 / AOT 路线 | **分期**：Phase 1 = f32 融合世界 + 边界显式 cast + f16 GEMM（`expr_spec_key` 不变）；Phase 2 = in-kernel f16 融合（key 加 1B 精度维度，glsl_gen f16 变体） | Phase 1 改动面最小 |
+| Q6 | GPU 融合 / 精度路线 | **分期**：Phase 1 = f32 融合世界 + 边界显式 cast + f16 GEMM（`expr_spec_key` 不变）；Phase 2 = in-kernel f16 融合（**落地：key 不含精度**——签名是运行期参数，typed JIT 按签名现编，见 §11.1） | Phase 1 改动面最小 |
 | D7 | P 参数形式 | `std::optional<Precision> p = std::nullopt`；`nullopt = Auto = max(操作数)`；代码库约定 Layer/工厂/优化器/loss 调用**永远显式传** | 数据操作类算子的 Auto = 源精度，自然语义 |
 | D8 | "张量精度"的拆分 | 用户提的"张量精度"落为 **`param`**（权重/参数存储精度）；激活/梯度精度**不设独立参数** | 激活/梯度精度由产生它的算子参数决定 |
 | D9 | loss 的 backward 输出精度 | **= `stable`**（loss 前向 + backward 全链路同一 P，默认 F32） | loss 链 f32 是数值安全默认 |
@@ -185,9 +185,10 @@ enum class Precision : uint8_t
 
 - `precision_` 即"激活候选"的标记，与 `device_` 共同唯一确定存储的有效类型。
 - **无裸指针**（铁律 2）：类型擦除用 `std::variant` of 类型化 `shared_ptr`，不做 `shared_ptr<void>` + 强转。
-- 访问器按 P 模板化：`Matrix<P>& cpu_matrix<P>()`，P 与 `precision_` 不符 → `NN_ASSERT`（编程错误）。
+- 访问器按 P 模板化：`Matrix<P>& cpu_matrix<P>()`，P 与 `precision_` 不符 → `EX_ASSERT`（编程错误）。
 - `TensorRef`（`reference_wrapper`）不变。
-- **图 IR 录制机制不存在**（IR-C 不在库中，`Tensor` 无 `virtual_tag_`），与本文正交；`cuda_data_` 亦不存在（CUDA 后端已整体移除）。
+- **图 IR 录制（IR-C）是现行能力**（`expr_graph.hpp` + `begin_expr`/`end_expr`，与存储层正交；
+  `Tensor` 亦持有 `virtual_tag_` 供图录制打标）；`cuda_data_` 不存在（无 CUDA 后端）。
 
 ### 6.2 Matrix&lt;P&gt;（L1 代数层）
 
@@ -275,7 +276,7 @@ P = F32：参考即自身，不舍入（= 现状行为）
 
 定义（Q4 特化）：**f16 输入、f32 累加、f16 输出（round-half-to-even）**。当前实现：
 
-> **口径区分（2026-10-18）**：本节描述**当前实现**；[`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md)
+> **口径区分**：本节描述**当前实现**；[`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md)
 > §8 的“全流程真 f16”是更高目标——支持 f16 计算的设备要求取消 f16↔f32 转换（包括 f32 累加），
 > 累加误差改用 f16 分块/补偿方案。不要把本节的“f32 累加”当作真 f16 的验收口径。
 
@@ -378,20 +379,22 @@ Tensor LayerNorm::forward(const Tensor& x)
 ### 9.3 构造 API
 
 ```cpp
-Model model(engine, PrecisionProfile{F32, F16, F32, F32});          // 显式
-Model model(engine);                                                 // 默认全 F32 = 现状
-auto m = build_gpt_model(engine, vocab, d, s, h, f, L, profile);    // 工厂透传
+Model model(engine);                                      // 构造只绑引擎
+model.set_default_precision_profile(PrecisionProfile{F32, F16, F32, F32});  // 显式
+// 默认未设置 = 全 F32 = 现状
+auto gpt = build_gpt_model(engine, GptConfig{vocab, d, s, h, f, L,
+                                             /*pos*/…, /*act*/…, /*norm*/…,
+                                             /*precision=*/profile});       // 工厂经 GptConfig 透传
 auto opt = create_optimizer("adamw", engine, params, grads, lr, wd,
-                            /*state_p =*/ Precision::F32);           // 显式
-loss = ce.forward_sparse(engine, logits, labels, mask, vocab,
-                         /*P =*/ stable);                            // 显式（= 模型 stable）
+                            /*precision=*/PrecisionProfile{F32, F16, F32, F32});  // 显式
+loss = ce.forward_sparse(engine, logits, labels, mask, vocab);              // 稀疏 CE（loss 链 P 见 D9）
 ```
 
 - 权重/嵌入表由工厂按 `param` 创建；优化器状态按 `optimizer` 创建。
 - 优化器更新算子全部显式：参数更新 P = `param`（in-place，存储不变），状态更新 P = `optimizer`。
 - **per-layer 覆盖 = Phase 2**：`p_` 本就是每层成员，改成员即覆盖（如末层 head 强制 F32），纯增量。
 - CLI 入口的 `--f16` 标志 = `profile_f16()` = **{param=F16, compute=F16, stable=F32, optimizer=F32}**（§9.4"f16 存储"行）；`text_train`/`mnist_train` 另有 `--precision-param/compute/stable/optimizer` 逐字段覆盖（`mem_probe` 已迁新仓库，该处保留 `--f16` / `--f16-all` 口径）。master-weights 配方 {param=F32, compute=F16, stable=F32, optimizer=F32} 对应 `profile_master_weights()`。
-- **精度预设（2026-10-10 新增）**：CLI `--t1_58` = `profile_t1_58()` = **{param=T1_58, compute=F16, stable=F32, optimizer=F32}** —— 定义上就是 `profile_f16()` 把 `param` 换成三值（另三槽在同一函数里派生 → 不可能与 `--f16` 漂移），即"**其他默认 f16，模型参数 1.58**"。三值只描述**权重**（`T1_58` 不是存储精度），落地点是 `BitLinear`，见 `docs/internal/21-quantized-weights.md` §4.10。
+- **精度预设**：CLI `--t1_58` = `profile_t1_58()` = **{param=T1_58, compute=F16, stable=F32, optimizer=F32}** —— 定义上就是 `profile_f16()` 把 `param` 换成三值（另三槽在同一函数里派生 → 不可能与 `--f16` 漂移），即"**其他默认 f16，模型参数 1.58**"。三值只描述**权重**（`T1_58` 不是存储精度），落地点是 `BitLinear`，见 `docs/internal/21-quantized-weights.md` §4.10。
 
 ### 9.4 典型配方
 
@@ -406,15 +409,14 @@ loss = ce.forward_sparse(engine, logits, labels, mask, vocab,
 （`stable` 可放宽为 F16，用户自担溢出风险，见 §12.4。）
 
 **注意区分**：`--f16` 只把 **param/compute** 设为 F16，stable/optimizer 留 F32，是默认推荐的安全配方。
-四字段全 F16 在 **F5（2026-10-14）后已可训练**：Adam 状态缩放 `S=4096` 把 m/v 移出 f16 下溢区，
-CE 的 `(1,1)` loss 标量归约当前恒 F32（见 §12.5）——这是 F5 的数值补丁，**与真 f16 的零转换目标
+四字段全 F16 **可训练**：Adam 状态缩放 `S=4096` 把 m/v 移出 f16 下溢区，
+CE 的 `(1,1)` loss 标量归约当前恒 F32（见 §12.5）——**与真 f16 的零转换目标
 冲突**，R2 要改成 f16 安全归约；tiny GPT 20 步与 GPU 500 步记录见
 [`../internal/24-f16-training-defects.md`](../internal/24-f16-training-defects.md) §4.6。但它仍是**实验配方**：
 长跑质量、全模型覆盖与一键 CLI 预设尚未完成，产品化计划见
-[`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md) §8。不要把「F5 前不可训练」的
-旧结论当作当前事实。同理 `--t1_58` 只把 **param** 换成三值（`T1_58` 只描述权重、不是存储精度）：
-compute/stable/optimizer 与 `--f16` 逐字段相同；字面"四槽全 f16 + 三值权重"=
-`--t1_58 --precision-stable f16 --precision-optimizer f16`。
+[`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md) §8。同理 `--t1_58` 只把 **param**
+换成三值（`T1_58` 只描述权重、不是存储精度）：compute/stable/optimizer 与 `--f16` 逐字段相同；
+字面"四槽全 f16 + 三值权重"= `--t1_58 --precision-stable f16 --precision-optimizer f16`。
 
 ---
 
@@ -442,10 +444,17 @@ compute/stable/optimizer 与 `--f16` 逐字段相同；字面"四槽全 f16 + �
 
 ## 11. 对现有架构的影响
 
-### 11.1 AOT 注册表（铁律 7，Q6 分期）
+### 11.1 精度与融合 key（铁律 7，Q6 分期）
 
-- **精度不进结构 key。** `expr_spec_key` 保持无精度维度；f16 变体按 **`(key, ExprPrecSig)`** 注册（签名 = 逐输入 bit + 输出 bit，`sig == 0` = 全 f32 → 键就是结构 key 本身）——故全 f32 路径的注册表 key、bin 内容、生成器产物逐字节不变（**全 f32 = 零回归**，`f16_precision_test` 逐字节断言）。变体段在 bin v9（`kExprBinVersion = 9`，每变体只存 `{sig, 基础结构下标}`，见 §12.6）。
-- **三条 f16 执行路径**（当前）：① in-kernel f16 变体——`GlslEmitter` 按签名把缓冲声明为 `float16_t`、读写点转换（算术默认 f32，§7.2）；同一 `(key, sig)` 另可生成 **native16** 变体（f16 ALU 算术，键 `key#sig#a`），按设备 `shaderFloat16` 能力选择 pipeline、运行时优先命中 native16、回退 f32 算术变体；② op-level f16 GEMM——手写 GEMM shader 用 `-DNN_SHADER_F16` 编出第二份 SPIR-V，按操作数精度选 pipeline；③ 无变体可命中时回退 **边界 cast**（`ComputeEngine` 基类 NVI 入口抬 f32 计算、按 P 落回）。
+- **精度不进结构 key。** `expr_spec_key` 只描述结构（常量池**值**、`transA/transB`、分组归约
+  **R** 同样不进 key）；精度签名是**参数不是身份**——不存在按签名枚举的构建期变体集合，
+  `.nnk` 缓存与现编只看结构 key。
+- **f16 执行路径（当前）**：① **基类 NVI 边界 cast**——混合精度表达式在 `ComputeEngine`
+  入口把 f16 输入抬 f32、按纯结构 key 现编/命中 V0 全 f32 kernel、输出按 `P` 回贴
+  （`f16_precision_test` 逐字节断言全 f32 零回归）；② **运行期 typed JIT 直通**（v1.18.0 起）
+  ——按签名现编 in-kernel f16 直读直写 kernel（写 `.nnk`），生成/建管线/派发失败时
+  **负缓存并回退 ①**；③ **op-level f16 GEMM**——手写 GEMM shader 用 `-DNN_SHADER_F16`
+  编出第二份 SPIR-V，按操作数精度选 pipeline。
 - **emitter**：IR-D 只有 `GlslEmitter` 一个注册后端。
 
 ### 11.2 确定性契约（修订版）
@@ -476,7 +485,7 @@ compute/stable/optimizer 与 `--f16` 逐字段相同；字面"四槽全 f16 + �
 ### 11.5 dsl / CPU 表达式
 
 - dsl 模板按 P 实例化（L1 代数层模板化后自然跟随）；F32 实例化 = 现状，F16 实例化 = §7.2 定义（无 f16 ISA 时逐元素 decode→f32→encode，**慢**）。
-- 融合 IR（`expr_spec` / `expr_opt`）与精度的关系 = §11.1（结构 key 不含精度，变体按 `(key, sig)` 注册）。表达式概念位于 `expr_dsl.hpp`（旧代数 AST 已不在库中）。
+- 融合 IR（`expr_spec` / `expr_opt`）与精度的关系 = §11.1（结构 key 不含精度，签名是运行期参数）。表达式概念位于 `expr_dsl.hpp`（旧代数 AST 不在库中）。
 
 ### 11.6 Vulkan 细节
 
@@ -535,16 +544,16 @@ compute/stable/optimizer 与 `--f16` 逐字段相同；字面"四槽全 f16 + �
 4. f16 权重镜像缓存（消除按 op cast 的带宽开销）。
 5. tensor core f16 FMA GEMM（当前实现用 f32 累加，§7.4；真 f16 目标要求 f16 累加/分块补偿，见 §12.13）。
 6. f64（若出现需求）。
-7. **动态 loss scaling（GradScaler 语义）**——Plan A 的标准项（§12.13 A1.1）；F5 的 optimizer state scaling 不能替代它。Plan B 可复用为数值缓解技术。
-8. **全流程真 f16（四槽全 F16）产品化**——F5 已关闭「能不能训练」，本项关闭「支持 f16 的设备能不能全程零转换、全模型、可发布地训练」：一键 `--f16-all`、零转换普查、native16 全覆盖、logits/CE 融合、全模型/全设备长跑与质量基线。细则见 [`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md) §8（R0–R6）。
+7. **动态 loss scaling（GradScaler 语义）**——Plan A 的标准项（§12.13 A1.1）；Adam 状态缩放（`S=4096`）不能替代它。Plan B 可复用为数值缓解技术。
+8. **全流程真 f16（四槽全 F16）产品化**——四槽全 f16 已可训练（Adam 状态缩放），本项关闭「支持 f16 的设备能不能全程零转换、全模型、可发布地训练」：一键 `--f16-all`、零转换普查、native16 全覆盖、logits/CE 融合、全模型/全设备长跑与质量基线。细则见 [`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md) §8（R0–R6）。
 
 ### 12.4 已知限制（显式，写入用户预期）
 
-1. **当前无训练循环 loss scaling（Plan A A1.1 补）**：f16 范围 65504，f16 matmul 输出 / 大归约可能溢出 inf。`stable = F32` 把 softmax / LayerNorm 移出 f16 是第一道防线；训练侧应监控 inf/nan。**注**：CE 的 (1,1) loss 标量归约输出当前**恒 F32**。这是 F5 的数值补丁，**不是真 f16 的终态**：真 f16 计划（internal/26 §8.B）要求用 per-token 平均/分块缩放把它改回 f16 安全归约。
+1. **当前无训练循环 loss scaling（Plan A A1.1 补）**：f16 范围 65504，f16 matmul 输出 / 大归约可能溢出 inf。`stable = F32` 把 softmax / LayerNorm 移出 f16 是第一道防线；训练侧应监控 inf/nan。**注**：CE 的 (1,1) loss 标量归约输出当前**恒 F32**。**不是真 f16 的终态**：真 f16 计划（internal/26 §8.B）要求用 per-token 平均/分块缩放把它改回 f16 安全归约。
 2. **CPU f16（无 f16 ISA）省内存不省时间**（逐元素 decode/encode 开销）。
 3. **跨设备 f16 容差内相等，不字节一致**（§11.2）——不要写"CPU f16 与 GPU f16 逐字节对拍"的测试。
 4. **bf16 / f64 未实现**，使用 → 清晰报错。
-5. **全流程真 f16 仍是实验配方**：F5 后 `optimizer=f16` 可训练，但 `|g| ≳ 0.0625` 时 `v` 会溢出 f16（实践配 `--max-norm`）；`stable=f16` 的 softmax / Norm 尾数与长跑质量仍待 R2 硬化；当前 matmul/归约/CE 仍有 f32 累加或 F32 标量，**不满足真 f16 的零转换门禁**；RAPT f16 另有已知 NaN（[`../internal/18-roadmap.md`](../internal/18-roadmap.md) §3.1 C11）。产品化门禁见 [`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md) §8。
+5. **全流程真 f16 仍是实验配方**：四槽全 f16 下 `optimizer=f16` 可训练（Adam 状态缩放 `S=4096`），但 `|g| ≳ 0.0625` 时 `v` 会溢出 f16（实践配 `--max-norm`）；`stable=f16` 的 softmax / Norm 尾数与长跑质量仍待 R2 硬化；当前 matmul/归约/CE 仍有 f32 累加或 F32 标量，**不满足真 f16 的零转换门禁**；RAPT f16 另有已知 NaN（[`../internal/18-roadmap.md`](../internal/18-roadmap.md) §3.1 C11）。产品化门禁见 [`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md) §8。
 
 ---
 
@@ -565,58 +574,34 @@ compute/stable/optimizer 与 `--f16` 逐字段相同；字面"四槽全 f16 + �
 **机制结论（当前有效）**
 
 - **边界 cast 的代价**：适配层对**每个**未命中变体的算子把 f16 入参抬成 f32 副本（再按 P 落回）。被 k 个算子读取的张量要 k 份 f32 副本——典型是 `(vocab, batch·seq)` 量级的 logits 被 loss 链读 4~6 次。**LM head 计算精度固定为 `stable`（F32）** → logits 与 f32 基线同构、loss 链零 cast。结论：**边界 cast 只能拿"存储减半"，拿不到"峰值下降"**（训练峰值由 transient 决定）——这是 in-kernel f16（§12.6 起）的存在理由；变体命中时不再走该路径（§11.1 三条路径）。
-- **数值结论（当前）**：GPU 上 `profile_f16`（param+compute f16）与 f32 **轨迹一致**——同初值/同超参 3.4776→3.1822 vs 3.4776→3.1803，最大相对偏差 **6e-4**（§7.2 语义成立）。**四字段全 f16（`profile_all_f16`）在 F5 前不可训练**：`optimizer=F16` 时 Adam 的 v≈g²~1e-10 下溢到 0 → 更新爆炸（loss 7.9→3.6e4）；两者同时 f16 时 loss 恒定（更新被 f16 舍入吃光）。**F5（2026-10-14）后已可训练**：Adam 状态缩放 `S=4096` 把 m/v 移出下溢区（更新量数学不变），tiny GPT 20 步与 GPU 500 步记录见 [`../internal/24-f16-training-defects.md`](../internal/24-f16-training-defects.md) §4.6。CLI `--f16` 仍是安全默认 = `profile_f16()` = {param:F16, compute:F16, stable:F32, optimizer:F32}（§9.4）；四字段全 f16 的产品化见 [`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md) §8。
-  **订正（2026-10-13）**：原记的「`stable=F16` 时 CE 链 ~200 步 NaN」**根因是 CE 的 (1,1) loss 归约按 `stable=f16` 落盘溢出**（大 token 数下 Σ≈ -log(vocab)·N 超 f16 上限 65504 → ±inf，进而 NaN），当时的修复是 `compute_loss.hpp` 两条链的 (1,1) 归约输出**恒 F32**。该补丁让训练健康（GPU 120 步、6.9→5.76），但**它是真 f16 的已知偏差**：R2 要改成 per-token 平均/分块缩放的 f16 安全归约，不能把 F32 标量当作永久例外。`optimizer=F16` 的爆炸当时不在本修范围，后由 **F5（2026-10-14）的 Adam 状态缩放**修复。详见 [`../internal/24-f16-training-defects.md`](../internal/24-f16-training-defects.md) §2.1/§3.1/§4.6。
-- **外部数值鲁棒性方案（2026-10-18）**：SR / GradientStabilizer / ECO / Unit Scaling / Peri-LN / 低精度 attention 的 `δ` 修复已列入真 f16 计划；其中 **SR / GradientStabilizer / ECO / attention `δ` 修复进入 R2.5**（SR/ECO 需局部 f32 临时量，按 **B-Mem** 口径不产生 f32 持久态），**Unit Scaling 与 Peri-LN 是模型级 R5.x 实验**。证据、边界与落地门禁见 [`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md) §8.B.7。
+- **数值结论（当前）**：GPU 上 `profile_f16`（param+compute f16）与 f32 **轨迹一致**——同初值/同超参 3.4776→3.1822 vs 3.4776→3.1803，最大相对偏差 **6e-4**（§7.2 语义成立）。**四字段全 f16（`profile_all_f16`）可训练**：Adam 状态缩放 `S=4096` 把 m/v 移出 f16 下溢区（更新量数学不变），tiny GPT 20 步与 GPU 500 步记录见 [`../internal/24-f16-training-defects.md`](../internal/24-f16-training-defects.md) §4.6。CLI `--f16` 仍是安全默认 = `profile_f16()` = {param:F16, compute:F16, stable:F32, optimizer:F32}（§9.4）；四字段全 f16 的产品化见 [`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md) §8。
+  **CE 的 (1,1) loss 归约输出恒 F32**（`compute_loss.hpp` 稀疏与稠密两条链；大 token 数下 Σ ≈ -log(vocab)·N 会超 f16 上限 65504 → inf → NaN，故该标量不按 `stable` 落盘）。这是真 f16 的**已知偏差**：R2 要改成 per-token 平均/分块缩放的 f16 安全归约，不能把 F32 标量当作永久例外。故障机理与触发矩阵见 [`../internal/24-f16-training-defects.md`](../internal/24-f16-training-defects.md) §2.1/§3.1。
+- **外部数值鲁棒性方案**：SR / GradientStabilizer / ECO / Unit Scaling / Peri-LN / 低精度 attention 的 `δ` 修复已列入真 f16 计划；其中 **SR / GradientStabilizer / ECO / attention `δ` 修复进入 R2.5**（SR/ECO 需局部 f32 临时量，按 **B-Mem** 口径不产生 f32 持久态），**Unit Scaling 与 Peri-LN 是模型级 R5.x 实验**。证据、边界与落地门禁见 [`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md) §8.B.7。
 - 边界 cast 期的分阶段实测 A/B 与探针数据（f32 3069 MiB / f16 4124 MiB 等）见 `docs/history/history.md`；**当前峰值数字见 §12.11**。
 
 **已知问题（当前）**
 
-1. **CPU 侧 f16 全模型训练发散（已修复）**（双根因与验证见 §12.12）；`f16_precision_test` 对应的容忍分支已改为硬失败。
+1. **CPU 侧 f16 全模型训练发散**：当前防线与测试锁见 §12.12；`f16_precision_test` 对应的容忍分支为硬失败。
 2. 边界 cast 的 transient 膨胀（见上）：**未命中变体的算子**仍走该路径，剩余归因与下一步见 §12.8 / §12.11。
 3. RAPT / CNN 的 f16 接线已完成（P2-3）；剩余覆盖问题不是“未传 P”，而是 RAPT f16 的已知 NaN（[`../internal/18-roadmap.md`](../internal/18-roadmap.md) §3.1 C11）与长跑质量验证。
 4. `--activation-offload` 下 f16 激活按**自身精度**进 slab（2 B/元素，享折半收益）；`offload_restore` 必须显式传 `Precision::F16` 重建，否则同一段字节会被按 f32 解释。
 
 ---
 
-### 12.6 in-kernel f16：变体索引机制与实测变体空间
+### 12.6 in-kernel f16：typed JIT 直通（当前机制）
 
-**当前机制（`ExprPrecSig` 变体索引地基）**
-
-- `ExprPrecSig`（`expr_spec.hpp`）：位 i = 第 i 个输入是 f16，bit16 = 输出是 f16；**全 0 = 全 f32**。`expr_prec_sig_key()`：全 f32 → 结构 key 本身（逐字节等同旧行为），否则 `key#xxxx` —— 故 f32 路径的注册表 key、bin 内容、生成器行为都不变。
-- `expr_prec_sig_of(inputs, P)`（`compute_engine.hpp`）：由**实际张量精度** + 目标输出精度算签名。
-- `ExprRegistry` 的 `variants` / `add(spec, sig)`：`sig == 0` 仍进旧的 `specs` 表；`sig != 0` 进变体表。bin（`kExprBinVersion = 9`）在规格表之后有**变体段**：每个变体只存 `{sig, 基础结构下标}`（变体与基础结构同 key，不重复序列化 spec 体）。
-- `dsl::compute/compute_reduce/compute_into` 的扫描分支登记 `(结构, 签名)`，占位张量按目标精度返回（f16 占位让 dry-run 下游继续看到 f16，否则变体发现不到）。
-- `ComputeEngine` 基类 NVI 入口的 `NN_PREC_TRACE=1` 变体发现与 `trace_miss_()`：**只有入口看得到真实输入精度**（引擎 `*_impl` 收到的要么是原张量、要么已是 f32 副本），故变体发现放在这里。
-
-**实测变体空间**（GPT d64/h4/L4/ff256、seq64、`profile_f16`、真实训练一步）
-
-| 类别 | 变体数 | 输出精度 |
-|---|---|---|
-| 逐元素 / 归约 | **32** | out=f16 9 / out=f32 23 |
-| matmul 段（Linear 族） | 5 | out=f16 |
-| fold（注意力） | 1 | out=f16 |
-| 合计 | **38** | |
-
-- **结论：签名必须逐输入**。实测存在 `in=[f16,f32] out=f32`、`in=[f32,f16,f16] out=f32`、`in=[f16,f32,f32] out=f16` 等混合组合（LayerNorm/loss 链与参数/激活的精度不同源）——"全 f16 / 全 f32 两变体"的方案会漏掉相当一部分。
-- 逐元素/归约占 84%（32/38），且是激活侧 transient 的主要来源（残差、激活、Norm 内部量都在这一类）→ 变体按类别逐批生成：纯逐元素（§12.7）→ matmul 段 / 含归约 / 目标传递（§12.10）→ op-level f16 GEMM（§12.11）；fold 变体与运行时签名回填见 §12.10 ⑤。
-
-### 12.7 in-kernel f16 第一期：纯逐元素带类型变体（**历史机制**，已由 §12.10 ⑤ 取代）
-
-> 本节记录的是**第一期机制**（构建期按签名枚举变体 + `bin v9` 变体段 + `key#sig` 注册键）。
-> 该机制已整体删除：签名从「身份」降级为「参数」，变体集合不再按签名枚举（见 §12.10 ⑤）。
-> 保留本节仅作机制对照——**不是当前实现**。
-
-| 组件 | 第一期实现（**全部已删除/改写**） |
-|---|---|
-| ~~`scan_exprs` 双 pass~~ | 整段 dry-run 收进 `dry_run(engine, profile)`（`profile_f32` + `profile_f16`）。**已删除**：实测 f16 遍对结构贡献为 0（跳过它签名 66 → 0、结构恒 84），而签名已不是构建期集合。 |
-| ~~`bin v9` 变体段~~ | 规格表之后的变体段，每变体只存 `{sig, 基础结构下标}`。**已删除**：`write_registry/read_registry` 连同整个 `.bin` 中间序列化一起移除（构建期单步）。 |
-| `GlslEmitter` | `generate/generate_reduce` 的 `sig` 形参保留至今，但语义已扩展：`sig == 0` → V0 全 f32；`sig == EXPR_PREC_SIG_DISPATCH` → V1 运行期精度分派；真实位图 → V2 存储变体；`native16=true` → V2b 原生 f16 算术（键 `#a`）。 |
-| ~~生成阶段按 `key#sig` 注册~~ | 当时的键 = `key#<sighex>`（+ `#a`）。**已消失**：现在的键只有 `key`（V0）/ `key#x`（V1）/ `key#a`（V2b），不带签名 hex。 |
-| 设备 | 仍有效：查询并启用 `storageBuffer16BitAccess`（`NN_VULKAN_NO_16BIT_STORAGE=1` 强制回退）；未启用时后端跳过带 `#` 的键。 |
-| 运行时 | 仍有效的两条经验：① `FusedInputs{owners, bufs}` **必须同时持有 owner**——只存裸 `GpuBuffer*` 会在录制中途释放上传缓冲（铁律 6，实测 `A+=B err=0.5`）；② **f16 输出必须按 2B/元素分配缓冲并重贴 `GpuTensorF16`**（漏了 = shader 只写前半 + f32 标签 → 训练 loss=NaN）。变体选择改为 §12.10 ⑤。 |
-
-纯逐元素变体阶段的实测（f32 / f16 边界 cast / in-kernel 三方对照）与该阶段的"剩余缺口"清单见 `docs/history/history.md`；**当前数字与下一步见 §12.11**。
+- `ExprPrecSig`（`expr_spec.hpp`）：位 i = 第 i 个输入是 f16，bit16 = 输出是 f16；**全 0 = 全 f32**。
+  签名是**运行期参数**（`expr_prec_sig_of(inputs, P)` 由实际张量精度 + 目标输出精度算出）——
+  不进结构 key，也**不存在按签名枚举的构建期变体集合**。
+- **typed JIT 直通**（`GpuEngine::typed_jit_eval_`）：`psig != 0` 时按具体签名现编/命中 `.nnk`
+  （键 = 结构键 + 签名后缀），f16 输入直接绑定、输出按签名位直写——**零 f32 边界副本**。
+  生成器不支持 / 设备无 16bit 存储 / 建管线或派发失败 → **负缓存 + 回退基类 NVI 边界 cast**
+  （日志 `[prec][typed-jit] … 回退边界 cast`）。执行路径总览见 §11.1。
+- **混合签名是常态**：实测存在 `in=[f16,f32] out=f32`、`in=[f32,f16,f16] out=f32`、
+  `in=[f16,f32,f32] out=f16` 等组合（LayerNorm/loss 链与参数/激活的精度不同源）——
+  "全 f16 / 全 f32 两变体"覆盖不全，这正是按**真实签名**逐结构现编的理由。
+- 诊断：`NN_PREC_TRACE=1`（需 `-DNN_ENABLE_PROBES=ON` 构建）记录边界 cast 的**形状级归因**
+  （`note_temp_()` / `dump_temp_stats()`，见 §12.8 / §12.10 ②）。
 
 ### 12.8 剩余开销归因（当前结论）
 
@@ -633,51 +618,47 @@ compute/stable/optimizer 与 `--f16` 逐字段相同；字面"四槽全 f16 + �
 
 ### 12.9 池底材粒度 A/B
 
-**当前结论：池底材粒度不是峰值杠杆。** 同窗交错 A/B 复测三档池配置（默认 12MB 固定块 / 16MB 阶梯 / 4MB 小块）：峰值均值差仅个位数百分比、耗时无差异 → **池保持默认**；`NN_POOL_BLOCK_MB` / `NN_POOL_LADDER_MAX_MB` 调参变量已随实现收敛删除（2026-11，遗留只读注释），底材粒度现为编译期常量。方法论教训：**跨会话单点 + 不同时段的对照组会被系统漂移误导；机制之争必须用形状/尺寸归因表裁决（§12.10），不要用总量推理。**
+**当前结论：池底材粒度不是峰值杠杆。** 同窗交错 A/B 复测三档池配置（默认 12MB 固定块 / 16MB 阶梯 / 4MB 小块）：峰值均值差仅个位数百分比、耗时无差异 → **池保持默认**；`NN_POOL_BLOCK_MB` / `NN_POOL_LADDER_MAX_MB` 调参变量随实现收敛已移除（遗留只读注释），底材粒度为编译期常量。方法论教训：**跨会话单点 + 不同时段的对照组会被系统漂移误导；机制之争必须用形状/尺寸归因表裁决（§12.10），不要用总量推理。**
 
 > 本节原始 A/B 数据（含一个不可复现的"−21% 峰值 + 2× 耗时"跨会话单点）与复盘见 `docs/history/history.md`。
 > 仍有效的副产物：`NN_PREC_TRACE=1` 的 `[prec][miss]` 打印——真实 GPT 配置 38 个非零签名请求只 6 个未命中（eval_expr 路径 84% 已原生），说明 cast 大头不在融合路径上。
 
 ---
 
-### 12.10 峰值归因落地：形状级 cast 归因 + 三类带类型变体（当前机制）
+### 12.10 峰值归因落地：形状级 cast 归因 + 三类带类型生成路径（当前）
 
 #### ① 池粒度裁决（§12.9 的复测）
 
-`bench/run_ab_env.ps1`（按 env/args **同窗交错** A/B + 峰值/耗时配对）复测三档池配置（默认 12MB 固定块 / 16MB 阶梯 / 4MB 小块）→ 峰值均值差仅个位数百分比、耗时全部 ≈5.7s：**池粒度不是杠杆，池保持默认**；`NN_POOL_BLOCK_MB` / `NN_POOL_LADDER_MAX_MB` 调参变量已随实现收敛删除（2026-11）。池账本计数器并入 `pool_stats()`（`calls / blk_new-free / 扫描 block/region 数 / vkalloc ms`，由 `text_train` 的 `NN_MEM_STATS` 每阶段打印；`mem_probe` 已迁新仓库）——1 万次 allocate 只扫 ~5 万 block、`vkAllocateMemory` 累计 ~150ms，**池记账不是瓶颈**。
+`bench/run_ab_env.ps1`（按 env/args **同窗交错** A/B + 峰值/耗时配对）复测三档池配置（默认 12MB 固定块 / 16MB 阶梯 / 4MB 小块）→ 峰值均值差仅个位数百分比、耗时全部 ≈5.7s：**池粒度不是杠杆，池保持默认**；`NN_POOL_BLOCK_MB` / `NN_POOL_LADDER_MAX_MB` 调参变量随实现收敛已移除，底材粒度为编译期常量。池账本计数器并入 `pool_stats()`（`calls / blk_new-free / 扫描 block/region 数 / vkalloc ms`，由 `text_train` 的 `NN_MEM_STATS` 每阶段打印；`mem_probe` 已迁新仓库）——1 万次 allocate 只扫 ~5 万 block、`vkAllocateMemory` 累计 ~150ms，**池记账不是瓶颈**。
 
 #### ② 归因工具：形状级 cast 归因
 
-`ComputeEngine::note_temp_()`（`NN_PREC_TRACE=1` 时记录每次"物化临时量"的 `(rows, cols, 方向)` → 次数/字节）+ `ComputeEngine::dump_temp_stats()`（按字节降序；本仓无自动打印点——新仓库 `mem_probe` 会在末尾打印，或自行调用）。这份表把 GB 级 cast **直接落到具体形状**——判定"哪些 cast 还在、哪些已被变体消掉"的当前手段（如注意力反向物化的 `(32768,256)` W / grad_A，曾是单项最大头，补齐 matmul 段变体后该项消失，见 §12.11）。
+`ComputeEngine::note_temp_()`（`NN_PREC_TRACE=1` 时记录每次"物化临时量"的 `(rows, cols, 方向)` → 次数/字节）+ `ComputeEngine::dump_temp_stats()`（按字节降序；本仓无自动打印点——新仓库 `mem_probe` 会在末尾打印，或自行调用）。这份表把 GB 级 cast **直接落到具体形状**——判定"哪些 cast 还在"的当前手段（如注意力反向物化的 `(32768,256)` W / grad_A，曾是单项最大头，op-level f16 GEMM 与 typed 直通落地后该项消失，见 §12.11）。
 
-#### ③ 落地的三类带类型变体（**V0 时代的按签名枚举**；其生成器代码现由 V1 复用）
+#### ③ 三类带类型生成路径（生成器代码服务运行期 typed JIT）
 
-> 下表描述的三条生成路径**仍在**（同一批生成器、同一份索引数学），但变体已不再按签名枚举：
-> 每条路径现在都被要求能发射 `EXPR_PREC_SIG_DISPATCH`（V1 双视图 + PC `prec`）形态，见 ⑤。
-> 表中"`(key,sig)` 匹配"的措辞已被 `find_prec_variant_` 的 `key`/`key#x`/`key#a` 取代。
+> 下表三条生成路径**仍在**（同一批生成器、同一份索引数学），但**没有构建期变体枚举**——
+> 由 §12.6 的 typed JIT 按真实签名在运行期调用（键 = 结构键 + 签名后缀，写 `.nnk`）。
 
 | 项 | 机制 | 效果 |
 |---|---|---|
-| **matmul 段** | `generate_glsl_matmul(name, spec, sig)`：A/B 槽 `float16_t` 声明 + `uvec2` 别名槽（4×half=8B，`unpackHalf2x16` 解 vec4）+ 全局加载处统一转 f32（共享 tile / VFMA 累加 / 尾链全 f32）+ 输出按 out 位 `float16_t()`；分块/双缓冲/barrier 节奏与 f32 逐字一致（V1 下这两条加载路径**都发射**，运行时按 PC `mm_trans` 选） | matmul 段变体可生成 |
-| **归约 kernel** | `generate_glsl_reduce(name, spec, sig)`：输入 `float16_t` + `rd()/wr()` 在读写点统一转换（含 `emit_mm_decl` 点积、行/列两个 pass 的直接索引读、`operand()` 的视图读与广播读、输出写） | 含归约的变体可生成 |
-| **目标传递** | `GpuEngine::eval_expr_into` / `eval_expr_reduce` 带变体匹配（输出精度 = `dst.precision()` / `P`），f16 输出重贴 `GpuTensorF16`（归约向量形状按 raxis 取 `(rows,1)/(1,cols)`）；两入口先查 `supports_expr_precision_variant` 再回退 cast | `compute_into` / `compute_reduce` 不再必然走边界 cast |
-
-生成阶段的基础结构数与变体条目数**以构建输出 `[scan]` / `[gen]` 为准**（`[gen]` 打印"N 条融合表达式 + M 条变体"）。
-**回填清单已不存在**（无 `tools/prec_backfill.txt`；M = V1 条数 + V2b 条数，全部由构建期一次算定）。
+| **matmul 段** | `generate_glsl_matmul(name, spec, sig)`：A/B 槽 `float16_t` 声明 + `uvec2` 别名槽（4×half=8B，`unpackHalf2x16` 解 vec4）+ 全局加载处统一转 f32（共享 tile / VFMA 累加 / 尾链全 f32）+ 输出按 out 位 `float16_t()`；分块/双缓冲/barrier 节奏与 f32 逐字一致（转置两条加载路径都发射，运行时按 PC `mm_trans` 选） | matmul 段可按签名现编 |
+| **归约 kernel** | `generate_glsl_reduce(name, spec, sig)`：输入 `float16_t` + `rd()/wr()` 在读写点统一转换（含 `emit_mm_decl` 点积、行/列两个 pass 的直接索引读、`operand()` 的视图读与广播读、输出写） | 含归约的结构可按签名现编 |
+| **目标传递** | `GpuEngine::eval_expr_into` / `eval_expr_reduce` 输出精度 = `dst.precision()` / `P`，f16 输出重贴 `GpuTensorF16`（归约向量形状按 raxis 取 `(rows,1)/(1,cols)`）；typed 直通不可用时回退边界 cast | `compute_into` / `compute_reduce` 可零副本直写 f16 |
 
 #### ④ 实测收益
 
-matmul 段 / 归约 / 目标传递三类变体落地后的同窗交错实测（f32 与 f16 峰值、耗时、backward transient 分桶变化）见 `docs/history/history.md`；**当前（含 op-level f16 GEMM）的最终数字见 §12.11**。
+matmul 段 / 归约 / 目标传递三类路径落地后的同窗交错实测（f32 与 f16 峰值、耗时、backward transient 分桶变化）见 `docs/history/history.md`；**当前（含 op-level f16 GEMM）的最终数字见 §12.11**。
 
-#### ⑤ 运行期精度分派（当前，A1）
+#### ⑤ 运行期 typed JIT 直通（当前，A1）
 
-**签名已从「身份」降级为「参数」**：融合 shader 的变体集合不再按签名枚举，而是对每个结构发一份**运行期精度分派** shader（键 `key#x`）——它声明每个输入/输出各 f32 + `float16_t` **双视图**（同一 `VkBuffer` 绑两次，只解引用与真实元素类型一致的那一个），加载/存储处按 push constant `uint prec`（bit i = 输入 i 为 f16，bit16 = 输出 f16）走 uniform 分支。索引数学与旧带类型变体**逐字相同** ⇒ 数值等价。
+**签名是参数不是身份**：不按签名枚举构建期变体；f16 表达式按**真实签名**在运行期现编特化
+kernel（§12.6），失败负缓存后回退基类 NVI 边界 cast。要点：
 
-- **精度路径三档**（**不是"永不 miss"**）：`key#a`（V2b native16）→ `key#x`（V1 运行期分派）→ **基类边界 cast**。V1 默认对每个结构无条件生成，但生成被跳过（`[skip] 分派变体…`）、`NN_SCAN_NO_DISPATCH=1`、或设备无 16bit 存储时会 miss 并落到边界 cast —— `[prec][miss]` 因此**仍是通用诊断**（实测 f16 融合路径 miss = 0）。
-- **native16** 改由**结构谓词**判定生成（键 `key#a`，代入"全输入 f16 + 输出 f16"这一常量签名）。⚠ 该谓词含**常量值**判据（`0 < |c| < 6e-8` 会 flush-to-0），而常量值**不进 key** ⇒ 运行时选 `#a` 前必须用**真实实例的 spec 重跑同一谓词**（`GpuEngine::find_prec_variant_`），否则"生成时那一个实例的常量"会被套用到同结构但常量不同的实例上（静默错值）。
-- **回填清单已删除**：`tools/prec_backfill.txt` 连同 `NN_PREC_TRACE` 的"补变体"工作流一并移除；f16 扫描遍也因"对结构贡献为 0"而删除（实测：跳过它签名 66 → 0、结构恒 84）。
-- **追踪日志口径**：变体命中只在确认命中后、且只由真正 dispatch 的入口打（`supports_expr_precision_variant` 只是查询）。修复前该函数也打日志 ⇒ 计数翻倍（实测 12040 行 = 6020 次真实分派 × 2；修复后同为 f16_precision_test 实测 **6022 行 / 24 条 distinct = 20 条 `#x` + 4 条 `#a`**）。
-- **实测**（GPT f16 训练，`NN_PREC_TRACE=1`）：`[prec][miss]=0`、边界 cast 归因表为空、`[prec][alu-hit]` 6670 —— ⚠ **6670 是修复"双重打点"前的口径**，真实分派数为其一半。
+- **回退是常态语义、不是错误**：设备无 16bit 存储 / 生成器不支持该形态 / 建管线或派发失败
+  → 日志 `[prec][typed-jit] … 回退边界 cast`，数值正确、只慢不脆；`[prec][miss]` 仍是通用诊断。
+- **追踪口径**：`NN_PREC_TRACE=1`（`NN_ENABLE_PROBES=ON` 构建）记边界 cast 的形状级归因（②）；
+  typed 回退只在首次负缓存时打一次。
 
 ---
 
@@ -730,66 +711,30 @@ matmul 段 / 归约 / 目标传递三类变体落地后的同窗交错实测（f
 #### ④ 当前剩余（收益递减，按需再做）
 
 - **仍走边界 cast 的 op-level 原语**：用 `NN_PREC_TRACE=1` + `dump_temp_stats()` 复测形状表，对剩余大项按 §12.11 ① 的 `-DNN_SHADER_F16` 手法补变体（同法已覆盖大部分 op 级 shader，见 ① 的 CMake 清单）。
-- **签名覆盖**：不需要任何操作——生成阶段对每个结构发运行期精度分派 shader（§12.10 ⑤），任何签名都命中；新的调用点只要被构建期收集到结构即自动获得 f16 路径（实测：Layer 头里新写一个 `dsl::compute` → 注册表自动多出 `key`/`key#x`/`key#a` 三条，其他文件零改动）。
-- **native16（f16 ALU 算术）变体**按设备能力命中/回退（§11.1），无需额外操作。
+- **签名覆盖**：新调用点**零登记**——Layer 头里新写一个 `dsl::compute`，GPU 首次执行即走
+  typed JIT 按真实签名现编（§12.6 / §12.10 ⑤）；生成器不支持的形态负缓存回退边界 cast，
+  其余照常。op-level 原语按 §12.11 ① 的 `-DNN_SHADER_F16` 手法补变体。
 
 ---
 
-### 12.12 CPU 侧 f16 训练发散的双根因与修复
+### 12.12 CPU 侧 f16 训练的防线与测试锁（当前）
 
-§12.5 已知问题 1（"CPU f16 全模型训练 5~7 步 NaN，未定位；单算子测试全过"）已定位并修复。
-实为**两个独立缺陷叠加**，且两者都被测试盲区掩盖：
+CPU 侧 f16 训练的当前约束与防线：
 
-#### 根因 1：DSL 预绑定把 f16 操作数喂给 f32 GEMM（空指针 UB）
-
-- `MatmulRef::prepare_cpu` 固定以 `P=F32` 物化 C，而 `CpuEngine::matmul` 的 f32 路径按
-  f32 存储直读 `A.cpu_matrix()` —— f16 张量上 `cpu_get_ptr<F32>()` 返回**空指针**
-  （`NN_ASSERT` 在 NDEBUG 下为空）→ Debug 构建 fail-fast、Release 读空/垃圾。
-  **症状**：`text_train --f16`（CPU）0xC0000005 访问违例；组件探针 A1 阶段断言
-  `cpu_matrix<P>() const: tensor has no P-precision CPU storage`。
-- 同族缺陷：`ReduceViewRef::prepare` 直读 `r.t.cpu_matrix()`；适配层 `matmul/batched_matmul`
-  把 `P != F32` 无条件下传（操作数混合精度时内层按单一精度直读）；CPU 解释器
-  `eval_expr_impl` 输入/输出未校验精度。
-- **修复**：`prepare_cpu` 先把非 f32 操作数抬到 f32 再物化（C 按 f32 绑定）；
-  `ReduceViewRef` f16 输入一次性镜像；`CpuEngine::matmul/batched_matmul` 精度与存储不匹配时
-  统一回退 f32 空间计算 + 输出按 P 舍入（两端同 f16 才走原生 f16 GEMM）；
-  `eval_expr_impl` 加精度 `NN_REQUIRE`（把静默 UB 变成响亮报错）。
-
-#### 根因 2：`float_to_half_bits` 次正规分支移位 UB（真正的"NaN 制造机"）
-
-- `precision.hpp` 的 f32→f16 转换在 `exp < -14` 分支的守卫写成 `exp <= -46`，但其注释
-  自己的公式只对 **exp ∈ [-25,-15]**（shift = -exp-1 ∈ [14,24]）成立：
-  **exp ∈ [-45,-33] 时 shift ≥ 32 → uint32 移位 UB**（x86 按 5 位掩码 →
-  `d = full >> (shift&31)` 取到大数 → 低 16 位回绕成垃圾 half）。
-- **症状**：`|v| ∈ [2.8e-14, 1.2e-10]`（2⁻⁴⁵~2⁻³³）的值被转成 `0x4000`(=2.0)、`0xCCCD`、
-  512、8192、11776、18432，随机落进 e=31 时是 NaN。**梯度正是这个量级**（前向激活 ~0.1
-  从不落入该窗口）→ 损坏只出现在 f16 梯度/参数写回 → 若干步后更新爆炸、loss NaN。
-  GPU 走硬件 f16 转换（`packHalf2x16`/`half()`）故全程正常 —— 与"只有 CPU 错"完全吻合。
-- **为什么既有测试没抓住**：① 全位域往返测试（h→f32→f16）的输入全部来自 half→float，
-  exp ≥ -24，进不了窗口；② `ref_ulp` 写成 `2^(e-10)`（应为 `2^(e-25)`，**大 2¹⁵ 倍**）→
-  RHE 容差比被测值本身还大 → 垃圾值（如 f=2.0 vs v=1e-12，容差 32）**全部放行**。
-- **修复**：守卫改 `exp <= -26`（≤-26 按公式 D < 0.5 恒 flush 到 0，与注释一致）；
-  测试 `ref_ulp` 改 `2^(e-25)`；新增 exp ∈ [-60,-26] 全网格断言（必须恒 0）+ 两个历史
-  垃圾代表值（1.14e-12、8.44e-11）定点断言。
-
-#### 验证
-
-- 组件探针 `f16_cpu_probe`（阶段 A–I，可独立编译也可走 CMake 目标）：修复前
-  param/compute/f16(CLI) 三组 profile 在 6 步内出现 11776/512/8192 级垃圾梯度
-  （`NN_F16_DEBUG=1` 逐中间量扫描把故障钉到 `lin.grad_w(post-accum)` 与 `accumulate`
-  的 `0 + 8.7e-13 → 18432`）；修复后 **bad=0，三组轨迹与 f32 逐位一致**
-  （3.4776→3.4640→3.4508→3.4381→…）。
-- `f16_precision_test` 的"已知问题"容忍分支改为**硬失败**（未来回归直接红）。
-- 诊断开关沉淀（默认零开销）：`NN_F16_DEBUG=1` → 层内 `nn_dbg_scan` 逐中间量 max/非有限
-  扫描 + `compute_into` 预绑定失败打印 + `accumulate`/`eval_into`/`prepare` 异常打印。
-- profile 单字段矩阵（f16_precision_test `NN_F16_DEBUG=1`）：param/compute/stable/CLI
-  四组均收敛且贴合 f32；`optimizer=F16` 的旧发散已由 F5 的 Adam 状态缩放修复
-  （§12.5 / internal/24 §4.6），与本节两个缺陷无关。
-- ctest 全绿（含新增断言）；`text_train --f16` CPU 可正常训练。
+- **精度与存储不匹配即回退**：`MatmulRef::prepare_cpu` 把非 f32 操作数抬到 f32 再物化；
+  `CpuEngine::matmul/batched_matmul` 在精度与存储不匹配时统一回退 f32 空间计算 + 输出按 P 舍入
+  （两端同 f16 才走原生 f16 GEMM）；CPU 解释器 `eval_expr_impl` 对输入/输出精度做 `EX_REQUIRE`
+  校验（形状/精度错 = 响亮报错，不是静默 UB）。
+- **f32→f16 转换的次正规窗口按公式 flush 到 0**（守卫与注释公式一致，无移位 UB）；
+  `precision_type_test` 的全网格断言（exp ∈ [-60,-26] 必须恒 0）+ `ref_ulp` 容差（`2^(e-25)`）
+  锁定该行为，`f16_precision_test` 对发散类容忍分支为**硬失败**。
+- **诊断开关**（默认零开销）：`NN_F16_DEBUG=1` → 层内 `nn_dbg_scan` 逐中间量 max/非有限扫描
+  （`NN_ENABLE_PROBES=ON` 构建）。
+- 缺陷机理、触发矩阵与验证记录见 [`../internal/24-f16-training-defects.md`](../internal/24-f16-training-defects.md)。
 
 ---
 
-### 12.13 两套 f16 计划：标准 `--f16` 与全流程真 f16（2026-10-18）
+### 12.13 两套 f16 计划：标准 `--f16` 与全流程真 f16
 
 | 路线 | 配方 | 目标 | 转换策略 |
 |---|---|---|---|
@@ -806,8 +751,8 @@ matmul 段 / 归约 / 目标传递三类变体落地后的同窗交错实测（f
 | 项 | 状态 |
 |---|---|
 | `profile_all_f16()` | ✅ 可构造（四槽全 F16） |
-| `optimizer=f16` | ✅ F5 后可训练：Adam 状态缩放 `S=4096`，m/v 回到 f16 正常区 |
-| `stable=f16` 的 CE 标量 | 🟡 当前 `(1,1)` loss 归约输出恒 F32；这是 F5 的数值补丁，**与真 f16 冲突**，R2 要改成 f16 安全归约 |
+| `optimizer=f16` | ✅ 可训练：Adam 状态缩放 `S=4096`，m/v 回到 f16 正常区 |
+| `stable=f16` 的 CE 标量 | 🟡 当前 `(1,1)` loss 归约输出恒 F32；**与真 f16 冲突**（非终态），R2 要改成 f16 安全归约 |
 | 一键 CLI 预设 | ❌ `text_train` / `mnist_train` 尚无 `--f16-all`，目前只能拼三个旗标 |
 | 长跑与质量 | 🟡 已有单模型 500 步记录；缺 3 seeds、真实规模、全模型与 f32 同窗基线 |
 | capable 设备零转换 | ❌ 当前仍有 `#x`/边界 cast/`cast_into` 与 f32 累加路径；真 f16 要求 `cast` = 0、f32 临时量 = 0 |
@@ -829,7 +774,7 @@ f16；数据集 token/id 是整数；只有日志/调试打印这类宿主展示
 全设备覆盖 → R6 转正。完整验收矩阵与旧结论（S0/S1/S2/S5）的处理见
 [`../internal/26-f16-speedup-plan.md`](../internal/26-f16-speedup-plan.md) §8。
 
-> 一句话：**F5 关闭了“能不能训练”；Plan A 关闭“标准混合精度能不能稳定可用”，
+> 一句话：**四槽全 f16 已可训练（Adam 状态缩放）；Plan A 关闭“标准混合精度能不能稳定可用”，
 > Plan B 关闭“支持 f16 的设备能不能全程零转换、全模型可发布”**。
 
 ---
@@ -859,7 +804,7 @@ f16；数据集 token/id 是整数；只有日志/调试打印这类宿主展示
 | L1 代数层模板化改动面大（`algebra_matrix.hpp` ~1000 行） | 高 | Phase 1 只实例化 F32 / F16；T1 A/B 测试强制 F32 逐字节不变；改动分批 |
 | GPU f16 GEMM 是新代码路径 | 中 | 小矩阵先行 vs CPU f16 对拍；单一 `-DNN_SHADER_F16` 双份 SPIR-V 实现（f32 分支逐字未动，§7.4） |
 | `shaderFloat16` 设备覆盖不全 | 低 | 无特性 = 兼容路径，功能正确（Q4），平滑降级 |
-| AOT 世界被破坏 | 低 | 结构 key 不含精度；f16 变体按 `(key, sig)` 另行注册（§11.1），全 f32 路径逐字节零回归 |
+| 精度污染结构 key | 低 | 结构 key 不含精度；f16 走 typed JIT 按签名现编 + 边界 cast 兜底（§11.1），全 f32 路径逐字节零回归 |
 | f16 溢出导致训练发散 | 中 | `stable = F32` + §12.4 明示 + 训练 inf/nan 监控；loss scaling 留 Phase 2 |
 | f16 容差取值不当（过松掩盖 bug / 过紧误报） | 中 | T4/T5 实测校准后定默认，gradcheck 按 P 表分级 |
 
@@ -876,8 +821,8 @@ f16；数据集 token/id 是整数；只有日志/调试打印这类宿主展示
 | `compute_tensor.hpp` | `Tensor` 精度属性 + variant 存储 + 显式创建/读取 API |
 | `backend/compute_vk_backend.hpp` | `GpuTensor<P>`、`GpuBuffer` 字节数参数化、`shaderFloat16` 查询、f16 GEMM pipeline |
 | `compute_engine.hpp` + `compute_cpu_engine.hpp` + `compute_gpu_engine.hpp` | 原语 `P` 参数、`cast`、`from/to_matrix` 重载、f16 实现、能力分派表 |
-| `engine/engine/shaders/` | op 级 shader 的 `-DNN_SHADER_F16` f16 变体（`matmul_tiled` / `batched_matmul` / `matmul_gemv` / `reduce` / `transpose` …，双份 SPIR-V，见 §7.4 / §12.11） |
-| `expr_dsl.hpp` / `expr_*` | 按 P 实例化（F32 不变 + F16）；结构 key 不含精度，变体按 `(key, sig)` 注册（§11.1） |
+| `engine/shaders/` | op 级 shader 的 `-DNN_SHADER_F16` f16 变体（`matmul_tiled` / `batched_matmul` / `matmul_gemv` / `reduce` / `transpose` …，双份 SPIR-V，见 §7.4 / §12.11） |
+| `expr_dsl.hpp` / `expr_*` | 按 P 实例化（F32 不变 + F16）；结构 key 不含精度，签名是运行期参数（typed JIT 按签名现编，§11.1） |
 | `compute_layer_*.hpp` | `p_` 成员 + 全部原语调用显式 P |
 | `compute_loss.hpp` / `compute_optimizer.hpp` | 显式 P（loss = stable；状态 = optimizer；参数 = param） |
 | `model_container.hpp` / `model_spec.hpp` | `PrecisionProfile` 持有与透传 |

@@ -137,9 +137,9 @@ KeyValueRecord v2:
 
 | 阶段 | 内容 | 状态 |
 |------|------|------|
-| **Phase 1** | `.nnk` 缓存容器重构为 KVRecord v2（K=版本+表达式 → V=SPIR-V）+ 加载器 + ExprSpec 序列化器（作为 `.so` 边界）+ 测试 | ⏳ 进行中 |
-| **Phase 2** | 生成器 `.so`（libnn-kernelgen.so，内嵌 glslang）+ 运行期 JIT miss + `.nnk` 追加持久化 | ⏳ 待做 |
-| **Phase 3** | 引擎 link 阶段 + C ABI + install 布局（bin/ + lib/）+ 打包 | ⏳ 待做 |
+| **Phase 1** | `.nnk` 缓存容器重构为 KVRecord v2（K=版本+表达式 → V=SPIR-V）+ 加载器 + ExprSpec 序列化器（作为 `.so` 边界）+ 测试 | ✅ 完成（验收见 §7） |
+| **Phase 2** | 生成器 `.so`（libnn-kernelgen.so，内嵌 glslang）+ 运行期 JIT miss + `.nnk` 追加持久化 | ✅ 完成（进度记录见 §7） |
+| **Phase 3** | 引擎 link 阶段 + C ABI + install 布局（bin/ + lib/）+ 打包 | ✅ A/B/C 完成（E2/E3 实施偏离 = C++ 直出，见 `34` §10.4；余项见 §7） |
 | **Phase 4** | Python 绑定（加载 `.so` + `.nnk` 缓存） | ⏳ 待做 |
 
 ## 7. Phase 1 验收口径
@@ -163,7 +163,7 @@ KeyValueRecord v2:
 | 生成器 `.so` 版本漂移 | 跨版本混用读到旧 SPIR-V | 版本进 K → 永不匹配旧条目；`generator_version` 判陈旧 |
 | 多进程共享缓存并发写 | 写坏文件 | 原子写（temp+rename）+ 进程锁 |
 | glslang 构建期依赖（GPU） | 构建变重 | 只 GPU 构建引入；打进单一 `.so` 懒加载 |
-| 确定性 AOT 让位 warmup+JIT | 失去闭合世界看门狗 | 严格模式保留为 opt-in；内部纪律仍在 |
+| 确定性 AOT 让位 warmup+JIT | 失去闭合世界看门狗 | **无严格模式开关**（35 号 D6 裁定，不保留旧行为兼容）；不降级由「JIT 现编 + 生成器不支持时硬报错」保证 |
 
 ## 9. 关联文档
 

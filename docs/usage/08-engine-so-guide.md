@@ -55,7 +55,7 @@ graph TB
     end
     subgraph "新仓库 compute.neuralnet.cpp（submodule engine/）"
         B["abstraction/include（MIT 抽象层 = 跨界唯一版本）<br/>compute_engine.hpp 完整接口 + Tensor 值类型<br/>expr_spec / expr_opt / expr_graph / precision / core_* / algebra_*<br/>工厂声明 create_cpu_engine / create_gpu_engine / last_error"]
-        C["engine/（LGPL 实现）<br/>compute_cpu/gpu_engine.hpp · backend/* · expr_dsl / expr_emitter / glsl_gen<br/>shaders/*.comp · tools/scan_exprs · src/*_engine_so.cpp"]
+        C["engine/（LGPL 实现）<br/>compute_cpu/gpu_engine.hpp · backend/* · expr_dsl / expr_emitter / glsl_gen<br/>shaders/*.comp · src/*_engine_so.cpp"]
         D["tests/（10 个引擎级 ctest，消费方形态）"]
     end
     subgraph "链接产物（LGPL，可替换）"
@@ -121,7 +121,7 @@ std::cout << e->describe().text() << "\n";     // 能力信息唯一出口（禁
 #include <neuralnet.cpp/nn.hpp>
 
 auto engine = nn::create_cpu_engine();                       // 工厂（非 CpuEngine::create）
-auto model  = NN_UNWRAP(nn::build_gpt_model(*engine, vocab, d_model, seq, heads, d_ff, layers));
+auto model  = EX_UNWRAP(nn::build_gpt_model(*engine, vocab, d_model, seq, heads, d_ff, layers));
 // forward / backward / 训练循环与引擎 .so 化前逐字相同——
 // matmul / reduce / eval_expr 等原语经 ComputeEngine 虚接口分派进 .so
 ```

@@ -1,6 +1,6 @@
 # 统一 Tensor / ComputeEngine / MemoryPool 底层架构总纲
 
-> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history.md`](../history/history.md)。
+> **读者**：项目开发者（本仓内部工作文档）。本分册定位见 [`README.md`](README.md)；历史归档在 [`../history/history.md`](../history/history.md)。
 > **状态**：现行。
 
 > **本文是新总纲**：吸收并取代 `15-computeengine-refresh.md` 未实施的 P2-P6（本文 §5 分期），
@@ -279,7 +279,7 @@ CPU 字节基线 + scan 产物 hash + layer_bench（定义见 §6）。
    方法体用函数首行 `ComputeEngine& engine = engine_ref();` 局部别名（DSL 入口按
    15 §3.3 保留形参、层传该局部引用）；54 处定义 + 约 200 处调用点改写。
    `engine_ref()` 带 `std::source_location`——未 init 就跑 forward 会先打印**调用点
-   file:line** 再 fail-fast（比裸 NN_ASSERT 好定位，本轮正是靠它找到漏网层）。
+   file:line** 再 fail-fast（比裸 `EX_ASSERT` 好定位，本轮正是靠它找到漏网层）。
 2. **新不变量：复合层的 `init_impl` 必须 init 全部子层**（含无参量的 ReLU/GeLU/SwiGLU/
    Softmax/激活子层/`pos_encoding_`）——这些子层以前靠 forward 形参拿引擎，删参后未 init
    即 fail-fast。本轮补齐 5 处：`FeedForward::gelu_/swiglu_`、`AttentionBase::softmax_`、
