@@ -13,10 +13,15 @@
 //   outerr% = ||(tau*q)x - Wx||_F / ||Wx||_F，x ~ N(0,1)（模拟该层输出被扰动多少）
 //
 // 用法（可给多个模型文件）：
-//   probe_scale <model.bin> [model2.bin ...]
+//   probe_scale <model.nnmodel|model.bin> [model2 ...]
+//
+// 形态 = **消费方**：只 include 主仓 MIT 消费侧头（nn.hpp 聚合）+ 引擎工厂
+//   create_cpu_engine；引擎实现编在 libnn-cpu.so 内，本程序动态链接。
+//   构建+运行命令见 REPORT.md §1。
 // ─────────────────────────────────────────────────────────────────────────
 
 #include <neuralnet.cpp/nn.hpp>
+#include <exstl/error_macros.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -194,16 +199,19 @@ int main(int argc, char** argv)
 {
     if (argc < 2)
     {
-        std::printf("用法: probe_scale <model.bin> [model2.bin ...]\n");
+        std::printf("用法: probe_scale <model file> [model2 ...]\n");
         return 1;
     }
+
+    auto engine_owner = EX_UNWRAP(nn::create_cpu_engine(), "create_cpu_engine");
+    nn::ComputeEngine& eng = *engine_owner;
+    std::printf("engine: %s\n", eng.describe().text().c_str());
 
     for (int ai = 1; ai < argc; ++ai)
     {
         const std::string path = argv[ai];
         std::printf("\n================ %s ================\n", path.c_str());
 
-        nn::CpuEngine eng;
         auto spec_r = nn::peek_model_spec(path);
         if (!spec_r)
         {
@@ -215,9 +223,9 @@ int main(int argc, char** argv)
                     static_cast<unsigned>(spec.type), spec.d_model, spec.d_ff, spec.num_layers,
                     spec.vocab_size, spec.layer_dims.size());
 
-        nn::Result<nn::Model> built = (spec.is_gpt() || spec.is_alibi_gpt())
-                                          ? nn::build_gpt_model_from_spec(eng, spec)
-                                          : nn::build_mnist_model_from_spec(eng, spec);
+        auto built = (spec.is_gpt() || spec.is_alibi_gpt())
+                         ? nn::build_gpt_model_from_spec(eng, spec)
+                         : nn::build_mnist_model_from_spec(eng, spec);
         if (!built)
         {
             std::printf("build 失败: %s\n", built.error().message.c_str());

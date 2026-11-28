@@ -8,7 +8,7 @@ pack = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else '.')
 res = os.path.join(pack, 'results')
 
 def parse(path, total_epochs):
-    txt = open(path, errors='replace').read().replace('\r', '\n')
+    txt = open(path, encoding='utf-8', errors='replace').read().replace('\r', '\n')
     m = re.search(r'归一化: (.+)', txt)
     label = m.group(1).strip() if m else '?'
     pat = (r'Epoch (\d+)/' + str(total_epochs) + r'\s+lr=\S+\s+loss=\S+'
@@ -39,7 +39,10 @@ for sub, phase, total in (('logs_smallproxy', 'small_proxy', 6),
                          model=os.path.relpath(model, pack) if os.path.exists(model) else '',
                          log=os.path.relpath(f, pack)))
 
-with open(os.path.join(res, 'summary.csv'), 'w', newline='') as fh:
+if not rows:
+    raise SystemExit(f'no logs parsed under {res}/logs_*（目录不存在或无匹配日志）')
+
+with open(os.path.join(res, 'summary.csv'), 'w', newline='', encoding='utf-8') as fh:
     w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
     w.writeheader()
     w.writerows(rows)
@@ -69,7 +72,7 @@ def table(phase, out, complete_only=True):
                          f"{bm:>11.2f}{d:>9}  {label}")
     if base:
         out_lines.append(f"\nbase = BatchNorm @ conv（当前默认），mean {base[1]:.2f} ± {base[2]:.2f}")
-    with open(out, 'w') as fh:
+    with open(out, 'w', encoding='utf-8') as fh:
         fh.write('\n'.join(out_lines) + '\n')
     print('\n'.join(out_lines))
 

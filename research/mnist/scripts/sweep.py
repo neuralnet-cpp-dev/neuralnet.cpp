@@ -396,7 +396,7 @@ DONE_RE = re.compile(r"训练完成")
 
 
 def parse_log(path):
-    txt = open(path, errors="replace").read().replace("\r", "\n")
+    txt = open(path, encoding="utf-8", errors="replace").read().replace("\r", "\n")
     eps = [dict(epoch=int(m[0]), total=int(m[1]), lr=float(m[2]), loss=float(m[3]),
                 train=float(m[4]), test=float(m[5]), time=float(m[6]))
            for m in EP_RE.findall(txt)]
@@ -412,7 +412,9 @@ def est_params(run: Run):
         if c.get("arch") == "mlp":
             p, _ = mlp_core_params(c.get("layer_dims", "784,512,256,128,64,10"))
             return p
-    except Exception:
+    except Exception as e:
+        # 宽 except 是兜底，但静默返回 None 会让"参数列莫名为空"无从排查
+        print(f"warn: est_params 失败 run={run.name}: {e}", file=sys.stderr)
         return None
     return None
 
@@ -461,14 +463,20 @@ def collect(selected: list[Run]):
 
 def write_csvs(rows, erows):
     os.makedirs(RES, exist_ok=True)
-    with open(os.path.join(RES, "all_runs.csv"), "w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
-        w.writeheader()
-        w.writerows(rows)
-    with open(os.path.join(RES, "all_epochs.csv"), "w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(erows[0].keys()))
-        w.writeheader()
-        w.writerows(erows)
+    if not rows:
+        print("warn: 无 run 记录，跳过 all_runs.csv 写入", file=sys.stderr)
+    else:
+        with open(os.path.join(RES, "all_runs.csv"), "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+            w.writeheader()
+            w.writerows(rows)
+    if not erows:
+        print("warn: 无 epoch 记录，跳过 all_epochs.csv 写入", file=sys.stderr)
+    else:
+        with open(os.path.join(RES, "all_epochs.csv"), "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(erows[0].keys()))
+            w.writeheader()
+            w.writerows(erows)
 
 
 def main():

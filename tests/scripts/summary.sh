@@ -1,8 +1,12 @@
 #!/bin/bash
 # 汇总：每个配置逐 epoch 的 train/test acc + 最终值
-D=/data/data/com.termux/files/home/codes/neuralnet.cpp/build/norm_sweep
+# 输出目录按脚本位置推导（可用 NORM_SWEEP_DIR 覆盖）
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT=${NN_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}
+D=${NORM_SWEEP_DIR:-$ROOT/build/norm_sweep}
 printf "%-10s %-6s %-12s %-22s %-10s\n" NAME NORM final_test best_test last_train
-for f in $D/*.log; do
+for f in "$D"/*.log; do
+  [ -e "$f" ] || { echo "(无日志: $D/*.log)"; exit 0; }
   n=$(basename "$f" .log)
   [ "$n" = sweep ] && continue
   norm=$(tr '\r' '\n' < "$f" | grep -m1 "归一化:" | sed 's/.*归一化: //')

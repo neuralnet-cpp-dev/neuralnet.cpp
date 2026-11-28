@@ -288,14 +288,6 @@ def main():
     # 10) 容量 × 数据量
     seq = [r for r in runs.values() if r["phase"] == "interaction_size_data"]
     if seq:
-        for tag, lab in [("tiny", "tiny 4,8/32,10"), ("base", "base 16,32/256,128,10")]:
-            pts = []
-            for r in seq:
-                val = json.loads(r["factors"])["value"]
-                if val.startswith(tag + "@"):
-                    pts.append((num(val.split("@")[1]), v(r)))
-            if pts:
-                pass
         ser = []
         for tag, lab in [("tiny", "tiny 4,8/32,10"), ("base", "base 16,32/256,128,10")]:
             pts = sorted((num(json.loads(r["factors"])["value"].split("@")[1]), v(r))

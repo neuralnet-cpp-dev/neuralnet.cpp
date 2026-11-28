@@ -39,7 +39,9 @@ def num(x):
 def factor(r):
     try:
         return json.loads(r["factors"])
-    except Exception:
+    except Exception as e:
+        # 坏数据静默降级会让"参数列莫名为空"无从排查——至少报一次因
+        print(f"warn: factors 解析失败 run={r.get('run')}: {e}", file=sys.stderr)
         return {}
 
 
@@ -178,7 +180,7 @@ def main():
         eps = [1, 2, 3, 5, 8, 10, 12, 15, 18, 20, 25, 30, 40, 50, 60]
         eps = [e for e in eps if e <= maxep]
         out.append("| run | " + " | ".join(str(e) for e in eps) + " |")
-        out.append("|" + "|---" * (len(eps) + 1) + "|")
+        out.append("|" + "|".join(["---"] * (len(eps) + 1)) + "|")
         for r, v in rows.items():
             out.append(f"| `{r}` | " + " | ".join(fmt(v.get(e)) for e in eps) + " |")
     out.append("")

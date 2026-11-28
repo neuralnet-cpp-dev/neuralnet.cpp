@@ -3,10 +3,14 @@
 # 与全尺寸差异：通道 8,16（原 16,32）/ FC 64,10（原 256,128,10）/
 #               6 epoch（原 18，warmup 2）/ 训练样本 20000（原 60000）
 # 优化器与 lr 保持一致，norm 排序在代理配置上仍可比
+# 路径按脚本位置推导（可移植；NN_ROOT / NORM_SWEEP_DIR 可覆盖）
 set -u
-D=/data/data/com.termux/files/home/codes/neuralnet.cpp/build/norm_sweep
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT=${NN_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}
+D=${NORM_SWEEP_DIR:-$ROOT/build/norm_sweep}
 PFX=${PFX:-s_}
-cd /data/data/com.termux/files/home/codes/neuralnet.cpp || exit 1
+mkdir -p "$D"
+cd "$ROOT" || exit 1
 
 LIST="
 base:--norm auto --norm-place auto
@@ -35,7 +39,7 @@ while IFS= read -r line; do
       --max-samples 20000 --save "$D/$PFX$name.bin" $args
     echo "EXIT=$?"
   } > "$D/$PFX$name.log" 2>&1
-  echo "=== DONE  $name $(date +%H:%M:%S) $(grep -o 'test_acc=[0-9.]*%' $D/$PFX$name.log | tail -1)"
+  echo "=== DONE  $name $(date +%H:%M:%S) $(grep -o 'test_acc=[0-9.]*%' "$D/$PFX$name.log" | tail -1)"
   touch "$D/$PFX$name.done"
 done <<< "$LIST"
 echo SMALL_SWEEP_DONE $(date +%H:%M:%S)

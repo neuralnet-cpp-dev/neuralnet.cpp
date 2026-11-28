@@ -89,7 +89,7 @@ DONE_RE = re.compile(r"训练完成")
 
 
 def parse(path):
-    txt = open(path, errors="replace").read().replace("\r", "\n")
+    txt = open(path, encoding="utf-8", errors="replace").read().replace("\r", "\n")
     eps = [dict(epoch=int(m[0]), total=int(m[1]), loss=float(m[3]), train=float(m[4]),
                 test=float(m[5]), time=float(m[6])) for m in EP_RE.findall(txt)]
     return eps, bool(DONE_RE.search(txt))

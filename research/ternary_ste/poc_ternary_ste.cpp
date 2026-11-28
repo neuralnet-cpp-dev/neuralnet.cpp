@@ -4,16 +4,20 @@
 // 目的：用**现有公开 API**（无库改动）证明"Layer 级三值量化 + STE backward"在本引擎上可行。
 // 任务：学一个教师三元线性映射 y = W_t · x（W_t ∈ {-0.5, 0, +0.5}），训练后逐项比对教师模式。
 //
-// 复现（仓库根目录）：
-//   clang++ -std=c++26 -O2 -march=native -fno-exceptions -Wno-pass-failed \
-//     -Iinclude -o /tmp/poc_ternary_ste research/ternary_ste/poc_ternary_ste.cpp -pthread
-//   /tmp/poc_ternary_ste
+// 形态 = **消费方**：只 include 抽象层 MIT 头（引擎接口 / Tensor / Matrix /
+//   表达式 DSL）+ 引擎工厂 create_cpu_engine；引擎实现编在 libnn-cpu.so 内，
+//   本程序动态链接。构建+运行命令见 REPORT.md §1。
 //
 // 注意：本探针在宿主侧读回 latent 权重算 γ（absmean）。这在 src/ 层合法；
 // 落成 Layer（L2）时必须改用引擎归约（铁律 #12：L2+ 禁用 Matrix）。
 // ─────────────────────────────────────────────────────────────────────────
 
-#include <neuralnet.cpp/nn.hpp>
+#include <neuralnet.cpp/compute_engine.hpp>
+#include <neuralnet.cpp/compute_tensor.hpp>
+#include <neuralnet.cpp/algebra_matrix.hpp>
+#include <neuralnet.cpp/precision.hpp>
+#include <neuralnet.cpp/expr_dsl.hpp>
+#include <exstl/error_macros.hpp>
 
 #include <cmath>
 #include <cstdio>
@@ -27,7 +31,9 @@ using nn::Tensor;
 
 int main()
 {
-    nn::CpuEngine eng;
+    auto engine_owner = EX_UNWRAP(nn::create_cpu_engine(), "create_cpu_engine");
+    nn::ComputeEngine& eng = *engine_owner;
+    std::printf("engine: %s\n", eng.describe().text().c_str());
 
     constexpr std::size_t IN = 64, OUT = 32, NB = 512;
     constexpr Scalar lr = 0.5f;
@@ -48,8 +54,8 @@ int main()
         v = nd(rng);
     Wt.multiply_to(Y, X);
 
-    Tensor Xt = NN_CHECK(eng.from_matrix(X));
-    Tensor Yt = NN_CHECK(eng.from_matrix(Y));
+    Tensor Xt = EX_UNWRAP(eng.from_matrix(X), "from_matrix X");
+    Tensor Yt = EX_UNWRAP(eng.from_matrix(Y), "from_matrix Y");
 
     // ── 可训练对象：隐空间（latent）f32 权重 —— 优化器与 STE 的作用点 ──
     Tensor W = eng.create_tensor(OUT, IN, Precision::F32, InitSpec::uniform(-0.5, 0.5, 7));
@@ -60,7 +66,7 @@ int main()
     {
         // γ = mean|W|。研究口径：宿主读回算（等价于一次全局归约）；
         // Layer 化时改为 dsl 的 row_reduce_sum + row_broadcast（逐行 absmean）。
-        const Matrix Wh = NN_CHECK(eng.to_matrix(W, Precision::F32));
+        const Matrix Wh = EX_UNWRAP(eng.to_matrix(W, Precision::F32), "to_matrix W");
         Scalar gamma = 0.f;
         for (auto v : Wh.span())
             gamma += std::fabs(v);
@@ -69,19 +75,22 @@ int main()
 
         // Wq = select(W > thr, +1, select(W < -thr, -1, 0)) —— 纯 DSL 三值量化
         // （DSL 没有 round/floor；在 [-1,1] 区间内这条 select 链等价于 RoundClip(w/γ, -1, 1)）
-        Tensor Wq = NN_CHECK(nn::dsl::compute(
-            eng,
-            nn::dsl::select(
-                nn::dsl::leaf(W) > nn::dsl::rparam(thr), Scalar{1},
-                nn::dsl::select(nn::dsl::leaf(W) < nn::dsl::rparam(-thr), Scalar{-1}, Scalar{0})),
-            OUT, IN, Precision::F32));
+        Tensor Wq = EX_UNWRAP(
+            nn::dsl::compute(
+                eng,
+                nn::dsl::select(
+                    nn::dsl::leaf(W) > nn::dsl::rparam(thr), Scalar{1},
+                    nn::dsl::select(nn::dsl::leaf(W) < nn::dsl::rparam(-thr), Scalar{-1}, Scalar{0})),
+                OUT, IN, Precision::F32),
+            "dsl ternary");
 
         // Ŷ = γ · (Wq · X)（matmul 段 + 缩放融合为单 kernel）
-        Tensor Yhat = NN_CHECK(nn::dsl::compute(
-            eng, nn::dsl::matmul(Wq, Xt) * nn::dsl::rparam(gamma), OUT, NB, Precision::F32));
+        Tensor Yhat = EX_UNWRAP(nn::dsl::compute(eng, nn::dsl::matmul(Wq, Xt) * nn::dsl::rparam(gamma),
+                                                 OUT, NB, Precision::F32),
+                                "dsl forward");
 
         // MSE + 其雅可比 dY = 2(Ŷ - Y)/(OUT·NB)
-        const Matrix Yh = NN_CHECK(eng.to_matrix(Yhat, Precision::F32));
+        const Matrix Yh = EX_UNWRAP(eng.to_matrix(Yhat, Precision::F32), "to_matrix Yhat");
         Scalar loss = 0.f;
         for (std::size_t i = 0; i < Yh.size(); ++i)
         {
@@ -92,25 +101,29 @@ int main()
         if (step == 0) first_loss = loss;
         last_loss = loss;
 
-        Tensor dY = NN_CHECK(nn::dsl::compute(eng,
-                                              (nn::dsl::leaf(Yhat) - nn::dsl::leaf(Yt)) *
-                                                  nn::dsl::rparam(Scalar{2} / Scalar(OUT * NB)),
-                                              OUT, NB, Precision::F32));
+        Tensor dY = EX_UNWRAP(
+            nn::dsl::compute(eng,
+                             (nn::dsl::leaf(Yhat) - nn::dsl::leaf(Yt)) *
+                                 nn::dsl::rparam(Scalar{2} / Scalar(OUT * NB)),
+                             OUT, NB, Precision::F32),
+            "dsl dY");
 
         // STE：把 Wq 当常数，梯度直接穿回 latent W（dW = γ · dY · Xᵀ）
-        Tensor dW = NN_CHECK(
+        Tensor dW = EX_UNWRAP(
             nn::dsl::compute(eng, nn::dsl::matmul(dY, Xt, false, true) * nn::dsl::rparam(gamma),
-                             OUT, IN, Precision::F32));
+                             OUT, IN, Precision::F32),
+            "dsl dW");
 
-        NN_CHECK(nn::dsl::compute_into(
-            eng, nn::dsl::leaf(W) - nn::dsl::leaf(dW) * nn::dsl::rparam(lr), W));
+        EX_UNWRAP(nn::dsl::compute_into(eng, nn::dsl::leaf(W) - nn::dsl::leaf(dW) * nn::dsl::rparam(lr),
+                                        W),
+                  "sgd step");
 
         if (step % 500 == 0 || step == STEPS - 1)
             std::printf("step %4d  mse=%.6f  gamma=%.5f\n", step, loss, gamma);
     }
 
     // ── 验收：量化后的符号/零帽与教师三元模式的重合度 ──
-    const Matrix Wh = NN_CHECK(eng.to_matrix(W, Precision::F32));
+    const Matrix Wh = EX_UNWRAP(eng.to_matrix(W, Precision::F32), "to_matrix W final");
     Scalar gamma = 0.f;
     for (auto v : Wh.span())
         gamma += std::fabs(v);

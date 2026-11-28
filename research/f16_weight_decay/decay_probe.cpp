@@ -7,11 +7,22 @@
 // 对照：
 //   add   = dsl::compute_into(engine, leaf(p) + leaf(delta), p)   (优化器 K3)
 // 分别在 CPU / GPU、f16 / f32 目标精度上各跑 N 步，打印值与 ULP 位移。
-// 用法：decay_probe [--gpu[=名称]]
+//
+// 形态 = **消费方**：只 include 抽象层 MIT 头（引擎接口 / Tensor / Matrix /
+//   表达式 DSL）+ 引擎工厂 create_cpu_engine / create_gpu_engine；引擎实现
+//   编在 libnn-cpu.so / libnn-gpu.so 内，本程序动态链接。构建命令见 REPORT.md
+//   §7.2。
+//
+// 用法：decay_probe [--gpu[=<设备>]]
+//   退出码：0 = 跑完；2 = 参数错误；77 = 本构建无 GPU 引擎或无可用设备（跳过）
 // ─────────────────────────────────────────────────────────────────────────
 
-#include <neuralnet.cpp/nn.hpp>
+#include <neuralnet.cpp/compute_engine.hpp>
+#include <neuralnet.cpp/algebra_matrix.hpp>
+#include <neuralnet.cpp/precision.hpp>
+#include <neuralnet.cpp/expr_dsl.hpp>
 #include <neuralnet.cpp/cli/cli_gpu_option.hpp>
+#include <neuralnet.cpp/cli/cli_engine_factory.hpp>
 
 #include <cmath>
 #include <cstdio>
@@ -166,7 +177,6 @@ int main(int argc, char* argv[])
     {
         std::string arg = argv[i];
         if (auto dev = nn::cli::parse_gpu_option(argc, argv, i, true)) gpu_device = *dev;
-        else if (arg == "--gpu") gpu_device.clear();
         else
         {
             std::fprintf(stderr, "未知参数: %s\n", arg.c_str());
@@ -176,31 +186,33 @@ int main(int argc, char* argv[])
 
     std::printf("decay_probe：f16 权重衰减乘法 / 加法写回的舍入行为\n");
     {
-        nn::CpuEngine cpu;
-        nn::ComputeEngine& padapter = cpu;
-        std::printf("── CPU ──\n");
-        run_all(padapter, "cpu");
+        auto cpu_r = nn::cli::create_engine(nn::cli::EngineConfig{});
+        if (!cpu_r)
+        {
+            std::fprintf(stderr, "CPU 引擎创建失败: %s\n", cpu_r.error().message.c_str());
+            return 1;
+        }
+        std::printf("── CPU（%s）──\n", (*cpu_r)->describe().text().c_str());
+        run_all(**cpu_r, "cpu");
     }
 
-#ifdef NN_HAS_VULKAN
+#ifdef NN_GPU_ENGINE
     {
-        auto backend_owner = nn::GpuBackend::shared();
-        nn::GpuBackend& backend = *backend_owner;
-        auto init_r = backend.initialize(gpu_device);
-        if (!init_r)
+        nn::cli::EngineConfig cfg;
+        cfg.use_gpu = true;
+        cfg.gpu_device = gpu_device;
+        auto gpu_r = nn::cli::create_engine(cfg);
+        if (!gpu_r)
         {
-            std::fprintf(stderr, "GPU 初始化失败: %s\n", init_r.error().message.c_str());
+            std::fprintf(stderr, "%s\n", gpu_r.error().message.c_str());
             return 77;
         }
-        auto gpu_owner = nn::GpuEngine::create(backend);
-        nn::ComputeEngine& adapter = *gpu_owner;
-        std::printf("── GPU（%s）──\n", backend.device().device_name().c_str());
-        run_all(adapter, "gpu");
+        std::printf("── GPU（%s）──\n", (*gpu_r)->describe().text().c_str());
+        run_all(**gpu_r, "gpu");
     }
 #else
-    (void)argc;
-    (void)argv;
-    std::printf("[SKIP] 需要 Vulkan SDK。\n");
+    (void)gpu_device;
+    std::printf("[SKIP] 本构建未链接 GPU 引擎（NN_ENABLE_GPU=OFF 或无 Vulkan/glslc）。\n");
     return 77;
 #endif
     return 0;

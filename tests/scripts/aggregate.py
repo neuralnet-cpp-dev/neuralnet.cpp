@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""汇总小模型 norm A/B 各轮结果：按配置聚合（跨轮次合并），只统计跑满 6 epoch 的轮次"""
-import glob, os, re, statistics as st
+"""汇总小模型 norm A/B 各轮结果：按配置聚合（跨轮次合并），只统计跑满 6 epoch 的轮次
+
+用法: python3 aggregate.py [日志目录]
+默认日志目录 = <仓库>/tests/results/logs_smallproxy（README §6 布局）。
+"""
+import glob, os, re, statistics as st, sys
 
 D = os.path.dirname(os.path.abspath(__file__))
+LOGDIR = (sys.argv[1] if len(sys.argv) > 1
+          else os.path.join(D, os.pardir, 'results', 'logs_smallproxy'))
 
 def parse(path):
     """返回 (final_test, best_test, label) 或 None（未跑满则跳过）"""
-    txt = open(path, errors='replace').read().replace('\r', '\n')
+    txt = open(path, encoding='utf-8', errors='replace').read().replace('\r', '\n')
     m = re.search(r'归一化: (.+)', txt)
     label = m.group(1).strip() if m else '?'
     eps = re.findall(r'Epoch (\d+)/6\s+lr=\S+\s+loss=\S+\s+train_acc=\S+\s+test_acc=(\S+)%', txt)
@@ -16,7 +22,7 @@ def parse(path):
     return (finals[-1], max(finals), label)
 
 rows = {}
-for f in sorted(glob.glob(D + '/s*_*.log')):
+for f in sorted(glob.glob(os.path.join(LOGDIR, 's*_*.log'))):
     base = os.path.basename(f)[:-4]
     cfg = re.sub(r'^s\d*_', '', base)    # s_base / s2_base / s3_base → base
     r = parse(f)

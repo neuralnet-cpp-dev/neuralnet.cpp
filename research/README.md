@@ -70,7 +70,8 @@
   （三值 1370/1370、二值 2048/2048；MSE 14.21→0 / 20.95→0）。
 * **证据**：两个自包含探针 [`poc_ternary_ste.cpp`](ternary_ste/poc_ternary_ste.cpp) /
   [`poc_binary_ste.cpp`](ternary_ste/poc_binary_ste.cpp)（`dsl::compute` + `select` + `rparam` + `matmul`）。
-* **重跑**：报告 §1「复现」（一条 `clang++` 命令；两个程序毫秒级跑完 3000 步）。
+* **重跑**：报告 §1「复现」（本目录自带独立 CMake 入口，`cmake -S research/ternary_ste …`；
+  两个程序毫秒级跑完 3000 步）。
 * **边界**：**只证明算法路径可行，不证明性能**——全部是 CPU、f32 存储、单层玩具问题。它是
   [`../docs/internal/21-quantized-weights.md`](../docs/internal/21-quantized-weights.md) 的**前置证据**，
   不等于三值整机能力（打包内核 / 精度枚举 / 能力声明是另一条线）。
@@ -109,12 +110,12 @@
   `-DNN_ENABLE_PROBES` 无关,纯编译计时)。
 * **边界**:仅 clang+libstdc++,未测 MSVC/libc++;未验证 `import` 与 `include` 的运行时数值等价。
   **全量 import 已否决;粒度拆分已落地**(见下)。
-* **落点**:全量 `import nn` 不进主线;**粒度导入已随主线落地(2026-11-01)**:四个叶子域模块
-  `nn.core`/`nn.kvrecord`/`nn.dataset`/`nn.tokenizer`(薄接口 + `export import` 依赖链,
-  开关 `NN_ENABLE_MODULES`,顶层默认 ON/仅 Clang),9 个叶子消费者双轨切到 `import`。实测
-  **不是提速路径**(ccache+PCH 基线已压平;tokenizer BMI 建造 10.6s 反成新热点),价值 =
-  标准符合性 + 精确依赖 + 摆脱 PCH 依赖。engine/layers/model/train 域依赖宏收集 → 本轮不模块化。
-  详见 `modules-import-nn/README.md` §6。
+* **落点**:全量 `import nn` 不进主线;**粒度导入已随主线落地(2026-11-01)**——按功能域拆
+  薄接口模块(全局片段文本包含域头 + `export import` 依赖链),消费者只 `import` 所需域。
+  当时实测**不是提速路径**(价值 = 标准符合性 + 精确依赖),该结论保持。**现状**:模块构建
+  已**无条件**(无开关)、13 个域全部薄模块化、`src/` 全量 import 化、共享 PCH 已删——
+  演进细节与当前口径以 `modules-import-nn/README.md` §6 头部的 P5/P6 更新条与
+  AGENTS §2/§3(模块行) 为准,本段只记录当时的落点结论。
 
 ## 3. 目录约定
 

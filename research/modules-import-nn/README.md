@@ -9,7 +9,8 @@
 > + 9 个消费者双轨切换），但**实测其在本仓 ccache+PCH 基线下同样不是提速路径**（消费层持平、
 > 头改动增量被 BMI 重建拖慢）——落地价值 = 标准符合性 + 精确依赖 + 消费方摆脱 PCH 依赖，见 §6。
 > **状态**：现行（2026-11-01 实测，clang 24 / Linux / -O3 / 纯 CPU）。全量 import 不进主线；
-> 粒度导入已随主线落地（NN_ENABLE_MODULES，默认 ON，仅 GNU 驱动 Clang）。
+> 粒度导入已随主线落地——无开关（模块构建无条件）、13 域全量薄模块化、`src/` 已全量
+> import 化，当前口径以 §6 头部的 P5/P6 更新条为准。
 
 ## 1. 结论
 
@@ -54,7 +55,7 @@
 1. **STL 无法干净进模块**:直接 `export { #include <nn.hpp> }` 会把 418 个系统头纳入 purview,
    触发 glibc/libstdc++ 私有头守卫(`bits/libc-header-start.h` 的 `#error`)。唯一可行是"薄接口"形态
    (`nn_module_thin.cpp`):文本 include 于**全局模块片段**,只 re-export 库符号。
-2. **宏不随模块导出**:`NN_TRY`/`NN_UNWRAP`/`NN_ATTN_MASK_KIND_LIST` 等仍需文本 include →
+2. **宏不随模块导出**:`EX_TRY`/`EX_UNWRAP`/`NN_ATTN_MASK_KIND_LIST` 等仍需文本 include →
    消费者被迫"import + include"双轨,接口变丑。
 3. **STL 可见性缺口**:薄模块下消费者拿不到 `size_t` 等 STL 声明,须各自 `#include <cstddef>`
    (本 spike 的 `consumer_import_min.cpp` 正是如此)。
@@ -79,9 +80,10 @@
 全量 include+ccache 的重编风暴差异」——都已兑现，实测结论见 §6.3（重编风暴差异**不占优**，
 与全量 import 的结论同源：本仓 ccache+PCH 基线已把 include 重编压到 ~0.1s/目标）。
 
-**当前主线**:`#include <nn.hpp>` + 共享 PCH(`nn_pch`)+ ccache 仍是默认加载路径;
-粒度模块是**增量接入**的平行路径(9 个叶子消费者用 `import nn.<domain>`,其余消费者照旧 include),
-不是一次性替换。
+**当前主线**（P5/P6 后口径，见 §6 更新条）：13 域薄模块**无条件**构建、`src/` 消费方全量
+`import nn.<域>`；共享 PCH 已删，ccache 对模块消费方禁用（key 不含 BMI 内容）。
+本节其余文字记录的是 2026-11-01 落地时的形态（四模块 + 共享 PCH），当时"增量接入、
+不是一次性替换"的判断已被 §6 的 P5/P6 更新取代。
 
 ## 6. 粒度导入落地（2026-11-01，clang 24 / Linux / -O3 / 纯 CPU）
 
@@ -106,7 +108,7 @@ export module nn.tokenizer;
 export import nn.core;               // 依赖域 re-export（import 不可传递，必须显式）
 export import nn.kvrecord;
 export import nn.dataset;
-export namespace nn { using nn::Tokenizer; using nn::make_tokenizer; /* … */ }
+export namespace nn { using nn::Tokenizer; using nn::BPETokenizer; using nn::CharBPETokenizer; /* … */ }
 ```
 
 - 域边界 = 合并回主仓的四个子仓域 + P4 新域；**不再有"本轮不模块化"的域**——
@@ -125,7 +127,7 @@ export namespace nn { using nn::Tokenizer; using nn::make_tokenizer; /* … */ }
 
 | 约束 | 落地形态 |
 |------|---------|
-| 宏不可导出 | `NN_TRY`/`NN_UNWRAP`/`NN_ASSERT_*` 等经**宏岛头** `exstl/include/exstl/error_macros.hpp`（P2/D3 拆出，`core_errors`/`core_assert` include 它）；消费方显式 include 该头（无 `neuralnet.cpp/` 前缀） |
+| 宏不可导出 | `EX_TRY`/`EX_UNWRAP`/`EX_ASSERT_*` 等经**宏岛头** `exstl/include/exstl/error_macros.hpp`（P2/D3 拆出，`core_errors`/`core_assert` include 它）；消费方显式 include 该头（无 `neuralnet.cpp/` 前缀） |
 | STL 可见性缺口 | 消费方自带用到的 STL 头——实测 `tokenizer_infer` 此前靠 nn.hpp 传递拿到 `<memory>`，切换后需显式补 |
 | 头自包含缺口 | 模块单元按任意顺序包含域头，暴露了 `core_file.hpp` 缺 `<vector>` 的潜在 bug（正常构建靠 include 顺序侥幸通过），已修 |
 

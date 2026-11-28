@@ -3,6 +3,9 @@
 > 归口：`research/f16_weight_decay/`（报告 + 探针 + 对照模型 + 原始日志，自包含）。
 > 设备：Windows / **NVIDIA CMP 40HX**（`--gpu`）。
 > 数据：`datasets/tinystories_200mb/tinystories_small.txt` 前 30 MB 切片 + 仓库 BPE 8192 词表。
+> **重跑**：探针已是消费方形态（抽象层头 + 引擎工厂 + 链 `libnn-cpu`/`libnn-gpu`），
+> 一条 `cmake -S research/f16_weight_decay -B <builddir>` 即可重建，命令见 §7.2；
+> 训练对比组的命令见 §7.3。
 
 **现象**：GPU + “f16 (存储)” 预设、adamw(wd=0.1)、3 epoch，loss 先正常下降，
 约在训练中点（≈ 第 2 epoch 中间）开始回弹，最终涨回 8.x（≈ 没训练过）。
@@ -124,54 +127,67 @@ SPIR-V/Vulkan 并未把 float→float16 的舍入钉死为 round-to-nearest-even
 ```
 research/f16_weight_decay/           本研究自包含目录（与 research/mnist/ 平级）
 ├── REPORT.md                        本文
+├── CMakeLists.txt                   探针的独立构建入口（与主构建图解耦，见 §7.2）
 ├── decay_probe.cpp                  最小复现探针（衰减乘法 vs 加法写回的舍入行为）
 ├── init_f16.bin                     初值基线（同结构、逐元素可比的确定性 init）
 ├── run_f16.bin                      --f16 + wd0.1 → 权重收缩到 0.40×（对照损坏形态）
 ├── run_f32.bin                      全 f32 → 正常（权重 0.90×、avg_loss 3.68）
-└── logs/{a..f,k,l,m}.log            各组实验原始日志（*.log 全域 gitignore，仅本地）
+└── logs/{a..f,k,l,m}.log            各组实验原始日志
 ```
+
+> 权重（`*.bin`）与日志（`*.log`）按 `research/README.md` §3 的目录约定**不入库**，只在
+> 当时那台机器上留存；重跑时由 §7.3 的命令重新生成（`init_f16.bin` 需用同一确定性 init 重建，
+> 否则"中位 `|run|/|init|`"这一列不可比）。
 
 ### 7.2 重建探针
 
-在 `CMakeLists.txt` 的 `gpu_stability_probe` 那行后加：
-
-```cmake
-nn_add_executable(decay_probe research/f16_weight_decay/decay_probe.cpp)
-list(APPEND NN_APP_TARGETS decay_probe)
-```
-
-然后：
+探针是**消费方形态**（只 include 抽象层 MIT 头 + `nn::create_cpu_engine` /
+`nn::create_gpu_engine` 工厂，引擎实现编在 `libnn-cpu` / `libnn-gpu` 内），
+本目录自带一份与主构建图解耦的 `CMakeLists.txt`，在仓库根执行：
 
 ```bash
-cmake --build build --target decay_probe
-build/decay_probe.exe --gpu                    # 跑两组表达式 × CPU/GPU × f16/f32
-NN_PREC_TRACE=1 build/decay_probe.exe --gpu    # 打印命中的变体（#x / #a）
-spirv-dis build/generated/fused_06db7ce897752074_x.spv | grep OpFConvert
+cmake -S research/f16_weight_decay -B build/research/f16_weight_decay
+cmake --build build/research/f16_weight_decay
+build/research/f16_weight_decay/decay_probe            # CPU + GPU 两组表达式 × f16/f32
+build/research/f16_weight_decay/decay_probe --gpu=40HX # 指定设备（名称子串；不给 = 自动选卡）
 ```
+
+退出码：`0` = 跑完；`2` = 参数错误；`77` = 本构建未链接 GPU 引擎或无可用设备（跳过）。
+无 GPU 时 CPU 部分照常打印——**判定舍入行为看"Δ/ULP"列**：`decay` 行应全为 `(不变)`，
+出现 `Δ/ULP≈1.000` 即复现了原来的截断。
+
+命中哪条 shader / 是否走了 f16 写回，用精度追踪（探针构建需 `-DNN_ENABLE_PROBES=ON`
+才有 `NN_PREC_TRACE`，见 `AGENTS.md` §2 探针门）：重新配置时加
+`-DNN_ENABLE_PROBES=ON`，再以 `NN_PREC_TRACE=1` 运行探针即可看到每个结构的归因行。
 
 ### 7.3 复现实验组（第 2 节表格）
 
+文本训练的输入是 **`.nndataset`**（文本 + 词表打包后的数据集；词表随数据集嵌入，
+不再单独传 `--vocab`），所以先由语料生成数据集再训练：
+
 ```bash
-# 语料：tinystories_small.txt 前 30MB 切片 + 仓库 BPE 8192 词表
+# 语料：tinystories_small.txt 前 30MB 切片
 #   head -c 31457280 datasets/tinystories_200mb/tinystories_small.txt > corpus_30mb.txt
-COMMON="--vocab datasets/tinystories_full/bpe_vocab_tinystories_full_8192.json \
-  --batch-size 64 --accum-steps 1 --seq-len 256 --optimizer adamw --gpu \
+# 词表：tokenizer_train 产出 .nnvocab（旧 JSON 词表用 dataset_convert vocab 迁移）
+build/dataset_gen corpus_30mb.txt --vocab <bpe_8192>.nnvocab -o corpus_30mb.nndataset
+
+COMMON="--batch-size 64 --accum-steps 1 --seq-len 256 --optimizer adamw --gpu \
   --activation swiglu --norm rmsnorm --positional-encoding learned \
   --epochs 3 --lr 0.0003 --weight-decay 0.1 --save-interval 0"
 
-build/text_train.exe corpus_30mb.txt $COMMON                                    # C  全 f32
-build/text_train.exe corpus_30mb.txt $COMMON --precision-param f32 --precision-compute f16   # E
-build/text_train.exe corpus_30mb.txt $COMMON --precision-param f16 --precision-compute f32   # D
-build/text_train.exe corpus_30mb.txt $COMMON --f16                              # B
-build/text_train.exe corpus_30mb.txt $COMMON --f16 --weight-decay 0            # F（无收缩）
+build/text_train corpus_30mb.nndataset $COMMON                                              # C  全 f32
+build/text_train corpus_30mb.nndataset $COMMON --precision-param f32 --precision-compute f16  # E
+build/text_train corpus_30mb.nndataset $COMMON --precision-param f16 --precision-compute f32  # D
+build/text_train corpus_30mb.nndataset $COMMON --f16                                         # B
+build/text_train corpus_30mb.nndataset $COMMON --f16 --weight-decay 0                        # F（无收缩）
 ```
 
-权重对比（对 `init_f16.bin` 逐元素取中位 `|run|/|init|`）用 numpy 解析 v5 `.bin` 即可，
-解析脚本要点：`magic+version+u8 precision+spec_len → KeyValueRecord → [u8 tag][u64 rows][u64 cols][data]*`。
+各组产出的模型比对：每次运行再加 `--save <tag>.nnmodel` 落盘（上面 `--save-interval 0`
+关的是周期性断点，不影响最终 `--save`）。
 
----
-
-（工作区已还原：`CMakeLists.txt` 的临时改动已撤销，仓库只剩原有的 `D out.txt`、`?? tests/` 状态。）
+权重对比（对 `init_f16.bin` 逐元素取中位 `|run|/|init|`）用 numpy 解析模型文件即可，
+文件布局（头部 + 参数条目 + 训练状态段 + 校验和）的单一真源是
+`include/neuralnet.cpp/model_serialization.hpp` 的文件头注释。
 
 ---
 

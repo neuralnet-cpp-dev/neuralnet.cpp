@@ -13,8 +13,7 @@ export namespace nn {
     using nn::Scalar;
     using nn::Precision;
     using nn::f16;
-    using nn::Result;
-    using nn::Error;
-    using nn::CpuEngine;
+    using nn::ComputeEngine;
+    using nn::create_cpu_engine;
     using nn::Tensor;
 }

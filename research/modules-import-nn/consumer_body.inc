@@ -1,7 +1,7 @@
 // ── consumer_body.inc — 两个 consumer 的**完全相同**的工作负载 ──────────────
 // include 版与 import 版执行逐字相同的代码，保证测量可比。
 // 只用非宏 API（宏不随 named module 导出）；不 include 任何 STL 头。
-// 强制实例化若干模板（MatrixT/f16/Result 路径），使 TU 不是空壳。
+// 强制实例化若干模板（MatrixT/f16 路径），使 TU 不是空壳。
 
 double run_workload()
 {

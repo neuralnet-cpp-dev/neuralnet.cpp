@@ -8,7 +8,8 @@
 # 场景：
 #   A include 冷（无 ccache）      —— 每 TU 重 parse 全库
 #   B module 冷（BMI 建 + 首 consumer）—— 一次性成本
-#   C include + ccache 命中        —— 现行主线热路径
+#   C include + ccache 命中        —— 现行主线热路径（ccache 缓存隔离到临时目录，
+#                                     不清空调用者机器上的全局缓存）
 #   D module 热（BMI 已建，改 consumer 只重编 consumer）
 # 前后端拆分：-fsyntax-only≈前端；全量 -c≈前端+后端；差≈后端。
 # 运行：cd research/modules-import-nn && ./measure.sh
@@ -18,7 +19,9 @@ cd "$(dirname "$0")"
 ROOT=../..
 CXX=${CXX:-clang++}
 FLAGS="-std=c++26 -O3"
-INC="-I ${ROOT}/include"
+# include 闭包与 nn_core 的 INTERFACE 对齐（引擎 .so 化后 algebra/compute_engine/expr_*
+# 单一真源在 engine/abstraction/include，宏岛在 exstl，词表在 kvrec）
+INC="-I ${ROOT}/include -I ${ROOT}/engine/abstraction/include -I ${ROOT}/exstl/include -I ${ROOT}/kvrec/include"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 
 min3() { # min3 <label> <cmd...>
@@ -58,6 +61,9 @@ echo "  （B-bmi 是一次性成本；改 consumer 不必重付，见 D）"
 echo
 
 echo "== C. include + ccache 命中 =="
+# 冷填必须从空缓存开始，但不能动用户的全局 ccache（`ccache -C` 会清空
+# 调用者机器上的整个缓存，后续全局增量构建全部冷启动）→ 隔离到临时目录。
+export CCACHE_DIR="$T/ccache"
 ccache -C >/dev/null 2>&1||true
 ccache $CXX $FLAGS $INC -c consumer_include.cpp -o "$T/c0.o" >/dev/null 2>&1  # 冷填
 min3 "  C-hit" ccache $CXX $FLAGS $INC -c consumer_include.cpp -o "$T/c.o"

@@ -22,19 +22,21 @@
 ## 1. 复现
 
 探针：`research/ternary_scale/probe_scale.cpp`（只调公开 API：`peek_model_spec` + `build_*_from_spec`
- + `load_model` + `Model::parameters()` + `engine.to_matrix`，不改库）。
+ + `load_model` + `Model::parameters()` + `engine.to_matrix`，不改库）。形态是**消费方**：
+ 只 include 主仓 MIT 消费侧头 + 引擎工厂 `nn::create_cpu_engine`，引擎实现编在 `libnn-cpu` 内、
+ 本程序动态链接。本目录自带一份与主构建图解耦的 `CMakeLists.txt`，在仓库根执行：
 
-本仓库主线测试机是 `ethan@192.168.1.102`（Windows + LLVM clang 23，实测比本机稳）：
-
-```powershell
-# 在 102 的仓库副本上
-& 'C:\Program Files\LLVM\bin\clang++.exe' -std=c++26 -O2 -fno-exceptions -Wno-pass-failed `
-  -Iinclude -o probe_scale.exe research\ternary_scale\probe_scale.cpp
-.\probe_scale.exe pretrained\tinystories_full_gpt.bin `
-                   pretrained\mnist_model_vit.bin pretrained\mnist_model_cnn.bin
+```bash
+cmake -S research/ternary_scale -B build/research/ternary_scale
+cmake --build build/research/ternary_scale
+build/research/ternary_scale/probe_scale \
+  pretrained/tinystories_full_gpt.nnmodel \
+  pretrained/mnist_model_vit.nnmodel \
+  pretrained/mnist_model_cnn.nnmodel
 ```
 
-单 TU 编译约 20 s，三个模型合计运行 < 3 s。
+三个输入是当时训练出的模型文件（`*.nnmodel`，**权重不入库**，需按各自的训练命令重建；
+文件名以本机实际产物为准）。单 TU 编译约 20 s，三个模型合计运行 < 3 s。
 
 ---
 

@@ -1,8 +1,12 @@
 #!/bin/bash
 # CNN 归一化 A/B 扫描 —— 串行（实测 GPU 并发会互相拖慢：3 路并发聚合吞吐 ≈ 单跑 55%）
 # 顺序按"最有希望先跑"排列，便于中途出结论
+# 路径按脚本位置推导（可移植；NN_ROOT / NORM_SWEEP_DIR 可覆盖）
 set -u
-D=/data/data/com.termux/files/home/codes/neuralnet.cpp/build/norm_sweep
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT=${NN_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}
+D=${NORM_SWEEP_DIR:-$ROOT/build/norm_sweep}
+mkdir -p "$D"
 
 LIST="
 base:--norm auto --norm-place auto
@@ -23,8 +27,8 @@ while IFS= read -r line; do
   args=${line#*:}
   if [ -f "$D/$name.done" ]; then echo "skip $name"; continue; fi
   echo "=== START $name $(date +%H:%M:%S) $args"
-  bash "$D/run.sh" "$name" $args
-  echo "=== DONE  $name $(date +%H:%M:%S) $(grep -o 'test_acc=[0-9.]*%' $D/$name.log | tail -1)"
+  bash "$SCRIPT_DIR/run.sh" "$name" $args
+  echo "=== DONE  $name $(date +%H:%M:%S) $(grep -o 'test_acc=[0-9.]*%' "$D/$name.log" | tail -1)"
   touch "$D/$name.done"
 done <<< "$LIST"
 echo SWEEP_DONE $(date +%H:%M:%S)

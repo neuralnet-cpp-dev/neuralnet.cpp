@@ -17,22 +17,23 @@
 
 ## 1. 复现
 
-在仓库根目录执行（本机 clang 24，Release 语义；单 TU 编译约 20 s，两个程序各在毫秒级跑完 3000 步）：
+两个探针都是**消费方形态**：只 include 抽象层 MIT 头（`compute_engine` / `compute_tensor` /
+`algebra_matrix` / `precision` / `expr_dsl`）+ 引擎工厂 `nn::create_cpu_engine`，引擎实现
+编在 `libnn-cpu` 内、本程序动态链接。本目录自带一份与主构建图解耦的 `CMakeLists.txt`，
+在仓库根执行（单 TU 编译约 20 s，两个程序各在毫秒级跑完 3000 步）：
 
 ```bash
-clang++ -std=c++26 -O2 -march=native -fno-exceptions -Wno-pass-failed \
-  -Iinclude -o /tmp/poc_ternary_ste research/ternary_ste/poc_ternary_ste.cpp -pthread
-/tmp/poc_ternary_ste
-
-clang++ -std=c++26 -O2 -march=native -fno-exceptions -Wno-pass-failed \
-  -Iinclude -o /tmp/poc_binary_ste research/ternary_ste/poc_binary_ste.cpp -pthread
-/tmp/poc_binary_ste
+cmake -S research/ternary_ste -B build/research/ternary_ste
+cmake --build build/research/ternary_ste
+build/research/ternary_ste/poc_ternary_ste
+build/research/ternary_ste/poc_binary_ste
 ```
 
 实测输出（逐字粘贴）：
 
 ```
 # poc_ternary_ste
+engine: engine=cpu device=cpu native_f16_move=0 ...
 step    0  mse=14.207462  gamma=0.25052
 step  500  mse=0.002389  gamma=0.49256
 step 1000  mse=0.000000  gamma=0.49997
@@ -56,6 +57,8 @@ step 2999  mse=0.000000  gamma=0.50000
 mse: first=20.949087  final=0.000000  (降 100.0%)
 二值符号吻合率: 2048 / 2048 = 100.0%
 ```
+
+> `engine:` 行是引擎自报的 `describe().text()`（逐位复跑与它无关，只用于确认拿到的是哪个引擎）。
 
 ---
 
@@ -108,5 +111,6 @@ STE 用恒等映射 `dWq/dW ≈ 1` 替代，于是 `dW_latent = γ · dY · Xᵀ
   本探针不含。
 - **不代表 STE 可被 gradcheck 验证**：量化器不可微，数值梯度与 STE 梯度本就不一致；
   落成层时只能验证"latent 梯度 = STE 公式"与"量化输出逐位符合 γ 规则"。
-- **没有验证 GPU**：探针走 `CpuEngine`。GPU 侧的新表达式由运行期 JIT 兜底
-  （构建期 AOT 收集链已删除），首次执行现编并写 `.nnk` 缓存。
+- **没有验证 GPU**：探针走 `nn::create_cpu_engine()`。换 `create_gpu_engine` 跑同一套
+  表达式不需要改探针逻辑（GPU 侧结构由运行期 JIT 首次执行时现编并写 `.nnk` 缓存），
+  但本报告的数字全部来自 CPU 路径。

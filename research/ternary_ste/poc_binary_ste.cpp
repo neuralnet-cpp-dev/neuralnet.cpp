@@ -4,13 +4,17 @@
 // 与 poc_ternary_ste.cpp 的唯一区别：量化器是 sign(W)（值域 {-1,+1}，没有 0），
 // 教师也是二值 {-0.5,+0.5}。用于回答"纯 1-bit 是否同样可行"。
 //
-// 复现（仓库根目录）：
-//   clang++ -std=c++26 -O2 -march=native -fno-exceptions -Wno-pass-failed \
-//     -Iinclude -o /tmp/poc_binary_ste research/ternary_ste/poc_binary_ste.cpp -pthread
-//   /tmp/poc_binary_ste
+// 形态 = **消费方**：只 include 抽象层 MIT 头（引擎接口 / Tensor / Matrix /
+//   表达式 DSL）+ 引擎工厂 create_cpu_engine；引擎实现编在 libnn-cpu.so 内，
+//   本程序动态链接。构建+运行命令见 REPORT.md §1。
 // ─────────────────────────────────────────────────────────────────────────
 
-#include <neuralnet.cpp/nn.hpp>
+#include <neuralnet.cpp/compute_engine.hpp>
+#include <neuralnet.cpp/compute_tensor.hpp>
+#include <neuralnet.cpp/algebra_matrix.hpp>
+#include <neuralnet.cpp/precision.hpp>
+#include <neuralnet.cpp/expr_dsl.hpp>
+#include <exstl/error_macros.hpp>
 
 #include <cmath>
 #include <cstdio>
@@ -24,7 +28,9 @@ using nn::Tensor;
 
 int main()
 {
-    nn::CpuEngine eng;
+    auto engine_owner = EX_UNWRAP(nn::create_cpu_engine(), "create_cpu_engine");
+    nn::ComputeEngine& eng = *engine_owner;
+    std::printf("engine: %s\n", eng.describe().text().c_str());
 
     constexpr std::size_t IN = 64, OUT = 32, NB = 512;
     constexpr Scalar lr = 0.5f;
@@ -45,29 +51,32 @@ int main()
         v = nd(rng);
     Wt.multiply_to(Y, X);
 
-    Tensor Xt = NN_CHECK(eng.from_matrix(X));
-    Tensor Yt = NN_CHECK(eng.from_matrix(Y));
+    Tensor Xt = EX_UNWRAP(eng.from_matrix(X), "from_matrix X");
+    Tensor Yt = EX_UNWRAP(eng.from_matrix(Y), "from_matrix Y");
     Tensor W = eng.create_tensor(OUT, IN, Precision::F32, InitSpec::uniform(-0.5, 0.5, 7));
 
     Scalar first_loss = 0.f, last_loss = 0.f;
 
     for (int step = 0; step < STEPS; ++step)
     {
-        const Matrix Wh = NN_CHECK(eng.to_matrix(W, Precision::F32));
+        const Matrix Wh = EX_UNWRAP(eng.to_matrix(W, Precision::F32), "to_matrix W");
         Scalar gamma = 0.f;
         for (auto v : Wh.span())
             gamma += std::fabs(v);
         gamma /= static_cast<Scalar>(IN * OUT);
 
         // Wq = sign(W) —— 纯 1-bit（二值）量化
-        Tensor Wq = NN_CHECK(nn::dsl::compute(
-            eng, nn::dsl::select(nn::dsl::leaf(W) > nn::dsl::rparam(0.f), Scalar{1}, Scalar{-1}),
-            OUT, IN, Precision::F32));
+        Tensor Wq = EX_UNWRAP(
+            nn::dsl::compute(
+                eng, nn::dsl::select(nn::dsl::leaf(W) > nn::dsl::rparam(0.f), Scalar{1}, Scalar{-1}),
+                OUT, IN, Precision::F32),
+            "dsl quantize");
 
-        Tensor Yhat = NN_CHECK(nn::dsl::compute(
-            eng, nn::dsl::matmul(Wq, Xt) * nn::dsl::rparam(gamma), OUT, NB, Precision::F32));
+        Tensor Yhat = EX_UNWRAP(nn::dsl::compute(eng, nn::dsl::matmul(Wq, Xt) * nn::dsl::rparam(gamma),
+                                                OUT, NB, Precision::F32),
+                                "dsl forward");
 
-        const Matrix Yh = NN_CHECK(eng.to_matrix(Yhat, Precision::F32));
+        const Matrix Yh = EX_UNWRAP(eng.to_matrix(Yhat, Precision::F32), "to_matrix Yhat");
         Scalar loss = 0.f;
         for (std::size_t i = 0; i < Yh.size(); ++i)
         {
@@ -78,21 +87,25 @@ int main()
         if (step == 0) first_loss = loss;
         last_loss = loss;
 
-        Tensor dY = NN_CHECK(nn::dsl::compute(eng,
-                                              (nn::dsl::leaf(Yhat) - nn::dsl::leaf(Yt)) *
-                                                  nn::dsl::rparam(Scalar{2} / Scalar(OUT * NB)),
-                                              OUT, NB, Precision::F32));
-        Tensor dW = NN_CHECK(
+        Tensor dY = EX_UNWRAP(
+            nn::dsl::compute(eng,
+                             (nn::dsl::leaf(Yhat) - nn::dsl::leaf(Yt)) *
+                                 nn::dsl::rparam(Scalar{2} / Scalar(OUT * NB)),
+                             OUT, NB, Precision::F32),
+            "dsl dY");
+        Tensor dW = EX_UNWRAP(
             nn::dsl::compute(eng, nn::dsl::matmul(dY, Xt, false, true) * nn::dsl::rparam(gamma),
-                             OUT, IN, Precision::F32));
-        NN_CHECK(nn::dsl::compute_into(
-            eng, nn::dsl::leaf(W) - nn::dsl::leaf(dW) * nn::dsl::rparam(lr), W));
+                             OUT, IN, Precision::F32),
+            "dsl dW");
+        EX_UNWRAP(nn::dsl::compute_into(eng, nn::dsl::leaf(W) - nn::dsl::leaf(dW) * nn::dsl::rparam(lr),
+                                        W),
+                  "sgd step");
 
         if (step % 500 == 0 || step == STEPS - 1)
             std::printf("step %4d  mse=%.6f  gamma=%.5f\n", step, loss, gamma);
     }
 
-    const Matrix Wh = NN_CHECK(eng.to_matrix(W, Precision::F32));
+    const Matrix Wh = EX_UNWRAP(eng.to_matrix(W, Precision::F32), "to_matrix W final");
     std::size_t match = 0;
     for (std::size_t r = 0; r < OUT; ++r)
         for (std::size_t c = 0; c < IN; ++c)
