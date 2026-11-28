@@ -24,7 +24,7 @@
       "name": "release",
       "inherits": "base",
       "displayName": "Release（本机最优）",
-      "description": "日常开发/跑应用：-O3 -funroll-loops -march=native + PCH + ccache。产物只保证能在本机同代 CPU 上跑（换机/分发用 portable）。对应 AGENTS『cmake -B build -G Ninja』。"
+      "description": "日常开发/跑应用：-O3 -funroll-loops -march=native + ccache（模块消费方 TU 自动绕开 launcher）。产物只保证能在本机同代 CPU 上跑（换机/分发用 portable）。对应 AGENTS『cmake -B build -G Ninja』。"
     },
     {
       "name": "dev",
@@ -39,7 +39,7 @@
       "name": "debug",
       "inherits": "dev",
       "displayName": "Debug + 测试",
-      "description": "调试优先：-O0 -g（保留 PCH/ccache）。断点/单步用这个。",
+      "description": "调试优先：-O0 -g（保留 ccache）。断点/单步用这个。",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug"
       }
@@ -57,7 +57,7 @@
       "name": "cpu",
       "inherits": "dev",
       "displayName": "纯 CPU + 测试",
-      "description": "NN_ENABLE_GPU=OFF：连 Vulkan/glslc 都不探测、不生成 shader、不编 scan_exprs —— 纯 CPU 的最短构建路径。改 CPU 引擎时用它省时间。",
+      "description": "NN_ENABLE_GPU=OFF：连 Vulkan 都不探测、不构建引擎 GPU 侧 —— 纯 CPU 的最短构建路径。改 CPU 引擎时用它省时间。",
       "cacheVariables": {
         "NN_ENABLE_GPU": "OFF"
       }

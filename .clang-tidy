@@ -1,4 +1,29 @@
-# .clang-tidy 文件
-Checks: '-*,modernize-*,performance-*,portability-*,cppcoreguidelines-*,bugprone-*,clang-analyzer-*'
-WarningsAsErrors: '*'
-HeaderFilterRegex: '.*'
+# .clang-tidy — 编辑器/本地可选静态检查的配置（**不是** CI 门禁）
+#
+# 定位：本仓的机器门禁 = 构建（-Wall -Wextra -Wpedantic -Werror）+
+# `scripts/doc_audit.py` + `bench/doc_inventory.ps1` + `bench/gui_cli_audit.py`，
+# CI 不跑 clang-tidy。本文件只服务 clangd / 手动 `clang-tidy` 也就是开发时的
+# 即时提示，因此检查集刻意收窄到高信噪比的几族。
+#
+# 为什么不做全量：`modernize-*` / `cppcoreguidelines-*` / `performance-*` 全开
+# 在本仓口径下必然产出大量与本项目规范冲突的条目（-fno-exceptions 禁异常、
+# 错误统一走 std::expected + 宏族、C++26 实验库、Granular C++ 模块），
+# 配合 WarningsAsErrors 会变成"永远过不去"的配置——那种配置等于没有配置。
+#
+# 只有下面几族：clang-analyzer 的健全性与安全诊断（真缺陷）+ 两条零歧义的
+# modernize 改写建议。
+Checks: >
+  -*,
+  clang-analyzer-core.*,
+  clang-analyzer-cplusplus.*,
+  clang-analyzer-deadcode.*,
+  clang-analyzer-security.*,
+  clang-analyzer-unix.*,
+  modernize-use-override,
+  modernize-use-nullptr
+
+# 不把诊断升级为错误：本文件不是门禁，编辑器里是提示而不是红叉。
+WarningsAsErrors: ''
+
+# 只对本仓自有头生效，避免把 submodule 与第三方头的问题算到本仓头上。
+HeaderFilterRegex: '(include|src|modules|engine|exstl|kvrec)/.*\.(hpp|h|cpp)$'

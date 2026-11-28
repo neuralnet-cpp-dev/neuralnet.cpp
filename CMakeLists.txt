@@ -25,10 +25,10 @@ endif()
 include(GNUInstallDirs)
 
 # ── IDE / clangd：导出 compile_commands.json（仅顶层工程时）───────────────
-# include 路径（include/ + extern/*/include + build/generated）全部来自
-# target_include_directories，clangd 没有编译数据库就解析不到
-# <neuralnet.cpp/xxx.hpp>。Ninja/Makefile 生成器有效，MSVC/Xcode 忽略；
-# 嵌入消费方是否导出由其顶层工程决定，这里不越权。
+# include 路径（include/ + exstl/include + kvrec/include +
+# engine/abstraction/include）全部来自 target_include_directories，clangd
+# 没有编译数据库就解析不到 <neuralnet.cpp/xxx.hpp>。Ninja/Makefile 生成器有效，
+# MSVC/Xcode 忽略；嵌入消费方是否导出由其顶层工程决定，这里不越权。
 if(PROJECT_IS_TOP_LEVEL)
     set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 endif()
@@ -45,7 +45,7 @@ option(NN_BUILD_APPS "Build neuralnet.cpp application/bench executables"
 # ── GPU（Vulkan）开关：消费方在自己工程里一行控制 NN_HAS_VULKAN ───────────
 #   AUTO（默认）= 探测到 Vulkan+glslc 就启用，否则纯 CPU（本仓历史行为）
 #   ON          = 强制要求，缺 Vulkan 或 glslc 直接配置失败（fail-fast）
-#   OFF         = 完全跳过：不探测 Vulkan（AOT 收集链已随 P3 删除，35 号）
+#   OFF         = 完全跳过：不探测 Vulkan，也不构建引擎的 GPU 侧（最短路径）
 # 嵌入方写法：在 add_subdirectory **之前** set(NN_ENABLE_GPU OFF)（或 -D）。
 set(NN_ENABLE_GPU "AUTO" CACHE STRING "GPU support: AUTO (detect) / ON (require) / OFF (disable)")
 set_property(CACHE NN_ENABLE_GPU PROPERTY STRINGS AUTO ON OFF)
@@ -54,10 +54,9 @@ if(NOT NN_ENABLE_GPU MATCHES "^(AUTO|ON|OFF)$")
 endif()
 
 # ── 本仓源/构建根（CACHE，全局可见）─────────────────────────────────────
-# CMake 函数体在**调用方作用域**求值：历史上的 nn_enable_gpu_fusion（已随
-# P3 删除，35 号 D4）在消费方作用域展开时 CMAKE_SOURCE_DIR 会解析错目录。
-# 根路径仍烘焙进 CACHE（INTERNAL 隐含 FORCE），nn_add_module 等一律引用
-# 这两个变量，与调用方是谁无关。
+# CMake 函数体在**调用方作用域**求值，被嵌入时 CMAKE_SOURCE_DIR 会解析到
+# 消费方的工程根（不是本仓），故本仓的根路径烘焙进 CACHE：nn_add_module 等
+# 一律引用下面两个变量，与调用方是谁无关。
 set(NN_LIB_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE INTERNAL
     "neuralnet.cpp source root (stable under add_subdirectory)")
 set(NN_LIB_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}" CACHE INTERNAL
@@ -165,7 +164,7 @@ else()
     # "configuration mismatch"（-pthread / 工具链 flags / -D 缺失均属此类）。
     set(NN_COMMON_COMPILE_OPTIONS
         -fno-exceptions -Wall -Wextra -Wpedantic -Werror)
-    # GCC 15.2 在 -O3 + PCH 下对 std::optional / std::unique_ptr 的**内联析构**
+    # GCC 15.2 在 -O3 下对 std::optional / std::unique_ptr 的**内联析构**
     # 报 -Wmaybe-uninitialized 假阳性（诊断里的内存位置全是 <unknown>；实测
     # src/layer_lifetime_test.cpp 的 `unique_ptr<nn::Model>` 析构路径，成员已由
     # make_unique/默认初始化，无真实未初始化读取）。Clang 不产生该告警，因此
@@ -239,8 +238,8 @@ if(NN_COMPILER_LAUNCHER AND (NN_COMPILER_LAUNCHER_EXPLICIT OR PROJECT_IS_TOP_LEV
     # ── ccache：把 sloppiness 钉进编译命令 ────────────────────────────────
     # `time_macros`：本仓无 `__DATE__`/`__TIME__`/`__TIMESTAMP__`，钉上是防御性
     # 配置（防未来头引入时间宏后 ccache 静默退化为预处理模式不命中）。
-    # `pch_defines`：本仓共享 PCH 已随 35 号 D9 删除，此项仅作无害冗余保留
-    #（若个别环境的工具链自带前置包含仍用得上）。
+    # `pch_defines`：本仓不产 PCH，此项仅作无害冗余保留（个别环境的工具链
+    # 自带前置包含时仍用得上）。
     # 用 `cmake -E env` 钉在命令前缀里，**不依赖用户全局 ccache 配置**
     #（避免"换个机器/换个人就悄悄失效，还看不出慢在哪"）。
     if(NN_COMPILER_LAUNCHER MATCHES "ccache")
@@ -251,8 +250,9 @@ if(NN_COMPILER_LAUNCHER AND (NN_COMPILER_LAUNCHER_EXPLICIT OR PROJECT_IS_TOP_LEV
     endif()
     message(STATUS "Compiler launcher: ${NN_COMPILER_LAUNCHER}")
     set_property(GLOBAL PROPERTY RULE_LAUNCH_COMPILE "${NN_COMPILER_LAUNCHER}")
-    # 不挂 RULE_LAUNCH_LINK：本项目不做 LTO，ccache 对普通链接只有进程开销与
-    # "Called for linking" 统计噪声，没有收益。
+    # 不挂 RULE_LAUNCH_LINK：链接由 LTO/LLD 主导（见上方 NN_ENABLE_LTO），ccache
+    # 对链接步骤只是进程开销与 "called for linking" 统计噪声；真正想缓存链接
+    # 结果需要 sccache 的链接模式，而不是这里的通用 RULE_LAUNCH_LINK。
 elseif(CMAKE_CXX_COMPILER_LAUNCHER)
     message(STATUS "Compiler launcher: ${CMAKE_CXX_COMPILER_LAUNCHER} "
                    "(来自 CMAKE_CXX_COMPILER_LAUNCHER，用 CMake 原生机制)")
@@ -298,11 +298,9 @@ find_package(Threads REQUIRED)
 # GCC 14+ 和 Clang (使用 libstdc++) 都需要链接实验性库才能使用 std::stacktrace。
 # GCC 使用 stdc++exp，Clang 可能需要 stdc++exp 或 stdc++_libbacktrace。
 # 探测一次，成功后通过 nn_core INTERFACE 传播给所有目标。
-# ⚠ 库头文件零 std::stacktrace 使用（全仓 grep 证实）。历史用户
-#   `tools/scan_exprs.cpp` 已随 AOT 收集链删除（P3/D4，35 号）——**本探测
-#   目前无消费者**，保留仅为不改动既有链接口径（nn_core 仍 LINK stdc++exp）；
-#   后续清理时可整体移除以放宽 GNU 顶层配置的 FATAL 条件。嵌入方失败仍
-#   降级为警告 + 留空。
+# ⚠ 库头文件零 std::stacktrace 使用（全仓 grep 证实）——**本探测目前无消费者**，
+#   保留仅为不改动既有链接口径（nn_core 仍 LINK stdc++exp）；后续清理时可整体
+#   移除以放宽 GNU 顶层配置的 FATAL 条件。嵌入方失败仍降级为警告 + 留空。
 
 set(NN_STACKTRACE_FATAL ${PROJECT_IS_TOP_LEVEL})
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -410,7 +408,7 @@ endif()
 # 定义放在 nn_core 的 **INTERFACE**：库头里的探针门（`nn_dbg_scan`、
 # `NN_PREC_TRACE`、`env_flag` 等，core_config.hpp 的 NN_PROBES_ENABLED）在
 # **所有 TU 上必须取值一致**，否则同一头文件两种语义（ODR 隐患）；随 nn_core
-# 传播可同时覆盖库内目标、PCH 目标、收集器与嵌入消费方。
+# 传播可同时覆盖库内目标、模块 BMI 与嵌入消费方。
 if(NN_ENABLE_PROBES)
     target_compile_definitions(nn_core INTERFACE NN_ENABLE_PROBES=1)
 endif()
@@ -434,13 +432,11 @@ endif()
 #     target_link_libraries(app PRIVATE neuralnet::nn)
 #     #include <neuralnet.cpp/nn.hpp>
 # 门面 = nn_core（include/标准/线程）+ **编译本库头文件所需**的选项（见下）
-#      + **GPU 开启时**的四项附加（在下方 `if(Vulkan_FOUND)` 块内补：
-#      NN_HAS_VULKAN 宏 + generated/ 嵌入头目录 + Vulkan::Vulkan + shader
-#      生成依赖）。
-# ⚠ 刻意与 nn_core 分离的原因（AOT 收集器已随 P3 删除，35 号 D4——原 ① 的
-#   "收集器无 NN_HAS_VULKAN" 约束随之消失，本分离保留）：
-#   下方这些「编译选项」只该给**真正的库使用者**（库内目标已从本文件的
-#   目录级 add_compile_options 拿到，重复传递会让命令行出现两份相同 flag）。
+#      + **GPU 开启时**的附加项（在下方 `if(Vulkan_FOUND)` 块内补：
+#      NN_HAS_VULKAN 宏 + engine 的 GPU 头目录 + Vulkan::Vulkan 链接）。
+# ⚠ 刻意与 nn_core 分离的原因：下方这些「编译选项」只该给**真正的库使用者**
+#   （库内目标已从本文件的目录级 add_compile_options 拿到，重复传递会让命令行
+#   出现两份相同 flag）。
 add_library(neuralnet_cpp INTERFACE)
 target_link_libraries(neuralnet_cpp INTERFACE nn_core)
 
@@ -468,12 +464,11 @@ target_compile_options(neuralnet_cpp INTERFACE
 
 add_library(neuralnet::nn ALIAS neuralnet_cpp)
 
-# ── 预编译头（PCH）：本项目编译时间的最大头 ──────────────────────────────
-# 库是 header-only，每个 TU 都要把 `nn.hpp`（→ 全部 Layer/Loss/Optimizer/
-# Engine + 构建期嵌入的 36 份原语 SPIR-V + AOT 融合注册表，合计 ~7MB 头文本）
-# 从头 parse 一遍。历史上用共享 PCH（`nn.hpp` 预编译一次 + `REUSE_FROM`）提速；
-# src/ 全量模块化（35 号 D8）后消费方改经 `-fmodule-file` 取声明、候选清零，
-# PCH 机制整体删除（35 号 D9）。
+# ── 头文件解析成本：由 C++ 模块（BMI）承担，本文件不接线 PCH ──────────────
+# 库是 header-only，单个 TU 把 `nn.hpp` 拉起时要把全部 Layer/Loss/Optimizer/
+# Engine 头（合计 ~7MB 文本）parse 一遍。本仓把 src/ 全量转为 C++ 模块
+# （35 号 D8）：消费方经 `-fmodule-file` 从 BMI 取声明，不必重复 parse；
+# 因此这里没有 PCH 目标属性，也没有 REUSE_FROM 或共享头目标。
 
 # ── 便捷函数：统一添加可执行目标 ────────────────────────────────────────
 function(nn_add_executable name)
@@ -520,14 +515,19 @@ endfunction()
 #   `export import nn.<依赖域>` 让消费方只 import 最顶域即可连带拿到依赖域
 #   名字（C++ 模块的 import **不可传递**，必须显式 re-export）。
 # 约束（实证，README §4）：
-#   · 宏（EX_TRY / EX_UNWRAP / NN_ASSERT_* 等）**不可导出** → 消费者
+#   · 宏（EX_TRY / EX_UNWRAP / EX_ASSERT_* 等）**不可导出** → 消费者
 #     `import nn.<域>` + 按需 `#include <exstl/error_macros.hpp>` 宏岛头；
 #   · STL 留在全局片段 → 消费者自带用到的 STL 头。
 # 构建 = 显式 BMI 自定义命令（clang --precompile）+ -fmodule-file 经
 #   INTERFACE 目标传播，不开 CMake 模块扫描（见文件头注释的成本说明）。
-# **无条件构建（P1/D2）**：不设开关、不做编译器识别——BMI 姿势固定为
-#   GNU 驱动 Clang（--precompile / -fmodule-file=），不支持的编译器直接
-#   构建报错（用户定调，见 docs/internal/35 D2）。
+# **无条件构建（P1/D2）**：不设开关——模块接线始终生效，不再按编译器裁剪。
+#   两条实现路径按编译器分派（nn_add_module 内 if(MSVC)）：
+#     · GNU 驱动 Clang：`--precompile` 产 .pcm + `-fmodule-file=` 引用，
+#       这是本仓开发/CI 的承诺口径（Linux/Windows clang++）；
+#     · cl.exe（MSVC）：`/interface` 产 .ifc + `/reference` 响应文件 + 模块
+#       obj 参与链接。属于未列入 CI 的实验性形态，语义改动需自行实测。
+#   其余编译器（GCC / clang-cl）没有 `--precompile`、也没有本条接线的验证，
+#   配置期不拦截，构建会在首次预编译模块单元处失败。
 
 # ── 各域头文件闭包（nn_add_module 的 DEPENDS；跨域头改动触发对应 BMI 重编）──
 # 闭包 = 模块单元文本包含的全部 nn 头（含传递）。宁多勿少：多列只会偶发
@@ -1084,10 +1084,8 @@ function(nn_add_module modname source)
 endfunction()
 
 # ── 消费方接入：nn_use_modules(<目标> <模块...>) ──────────────────────────
-# 链接模块 INTERFACE（-fmodule-file 链）并把目标从共享 PCH 候选剔除——
-# 模块消费方的 TU 同时带 nn.hpp 的 PCH 与模块 BMI 时，同一实体两处声明
-# （PCH 按 NN_HAS_VULKAN 编、BMI 不带）存在分歧风险，叶子目标编译量小，
-# 直接各自解析更稳。
+# 链接模块 INTERFACE（-fmodule-file 链）：消费方经 BMI 取声明，与 import 的
+# 域模块保持同一套符号绑定。
 function(nn_use_modules target)
     foreach(m IN LISTS ARGN)
         if(TARGET nn_mod_${m})
@@ -1098,8 +1096,8 @@ function(nn_use_modules target)
             # 不触发 TU 重编，且 clang 的 -MD depfile **不记录** -fmodule-file
             # 的 pcm（实测 .ninja_deps 无 pcm 条目）→ 改域头（inline 实现）
             # 只重编 BMI，import 它的消费方 .o 保留旧实例化 = 陈旧代码。
-            # OBJECT_DEPENDS 是 build 边的真实依赖（P5 前 PCH 时代由 PCH 重编
-            # 承担同一职责，P5 删 PCH 后必须显式补上）。代价 = 改公共头时
+            # OBJECT_DEPENDS 是 build 边的真实依赖（必须显式补，只有
+            # add_dependencies 时会静默用旧 .o）。代价 = 改公共头时
             # 消费方全量真实重编（正确行为，35 §2.4 口径预期）。
             get_target_property(_mod_srcs ${target} SOURCES)
             if(_mod_srcs)
@@ -1147,8 +1145,7 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
 endif()
 
 # ── 四个叶子域模块（DAG：core → kvrecord → dataset → tokenizer）──────────
-# 域边界 = 合并回主仓的四个子仓域；AOT 宏收集链已随 P3 删除（35 号 D4），
-# 其余域的模块化按 35 号 P4 铺开。
+# 域边界 = 合并回主仓的四个子仓域；其余域的模块化按 35 号 P4 铺开。
 nn_add_module(core        modules/nn.core.cpp
     HEADERS ${NN_MOD_CORE_HEADERS})
 nn_add_module(kvrecord    modules/nn.kvrecord.cpp
@@ -1193,6 +1190,12 @@ endif()
 # 默认只构建应用与基准工具目标，避免生成大量验证程序；
 # 需要时用 -DNN_ENABLE_TESTS=ON 开启全部 gradcheck / *_test / *_probe / *_debug。
 option(NN_ENABLE_TESTS "Build test/verification executables" OFF)
+
+# ── 库外消费样例的冒烟门禁开关（默认开，实际还要求 NN_ENABLE_TESTS=ON）────
+# examples/downstream 是唯一"第三方 add_subdirectory + 链 neuralnet::nn"的
+# 验收样例，ctest 用例 downstream_smoke 会在一次性目录里配置并构建它。
+# 关掉它的场景：需要极短 ctest 墙钟的本地循环（它会二次构建整个库）。
+option(NN_ENABLE_DOWNSTREAM_SMOKE "Register the examples/downstream consumer smoke test" ON)
 
 # ── 诊断探针开关（默认关闭）─────────────────────────────────────────────
 # "探针" = 会在**热路径**采样/打印/下载/扫描的诊断代码 + 只服务于排障的可执行
@@ -1387,7 +1390,7 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
     # ── 表达式/IR 纯 CPU（DSL + 归约 + matmul + 优化 pass + 图 IR）────
     nn_add_test_target(expr_cpu_test)
 
-    # ── 表达式/IR GPU（图融合端到端 + AOT shader 验证 + 表达式求值）────
+    # ── 表达式/IR GPU（图融合端到端 + 运行期 JIT kernel + 表达式求值）────
     nn_add_test_target(expr_gpu_test)
 
     # ── DSL 无形状重载（dsl::compute / compute_reduce 的推导口径，P4-4）──
@@ -1452,7 +1455,7 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
     # ── RL-1d：group advantage + GRPO preset ──────────────────────────────
     nn_add_test_target(rl_grpo_test)
 
-    # ── RL Vulkan smoke：AOT 闭合世界 + GPU 设备域（无卡时 77=SKIP）────────
+    # ── RL Vulkan smoke：图融合 + GPU 设备域（无卡时 77=SKIP）──────────────
     nn_add_test_target(rl_gpu_smoke_test)
 
     # ── RL-2a：通用多模型 TrainingGroupSession ────────────────────────────
@@ -1592,24 +1595,24 @@ if(NN_ENABLE_TESTS)
     nn_add_test_variant(cnn_test_gpu cnn_test --gpu)
     # CNN / RAPT 的 f16 端到端变体（P2-3）：Conv2D 权重/梯度按 param、融合算子
     # 按 compute 走 f16 → 断言"loss 有限且下降 / 梯度无 NaN"。CPU 与 GPU
-    # 各一条（GPU 才暴露精度变体的闭合世界 miss 与 f16/f32 槽位错配）。
+    # 各一条（GPU 才暴露精度边界 cast 与 f16/f32 槽位错配）。
     nn_add_test_variant(cnn_test_f16 cnn_test --f16)
     nn_add_test_variant(cnn_test_f16_gpu cnn_test --f16 --gpu)
     nn_add_test_variant(rapt_test_f16 rapt_test --f16)
     nn_add_test_variant(rapt_test_f16_gpu rapt_test --f16 --gpu)
     # BatchNorm 的 GPU 变体：推理态/EMA 表达式的 ExprSpec 校验只在 GPU
-    # 路径发生（CPU 模板路径不校验），且闭合世界 miss 只在 GPU 运行期暴露。
+    # 路径发生（CPU 模板路径不校验），且表达式现编/缓存只在 GPU 运行期暴露。
     # 无 Vulkan 构建下返回 77 = SKIP。
     nn_add_test_variant(batchnorm_test_gpu batchnorm_test --gpu)
     # 基准工具已移除（2026 清理：无法在 -Werror 下编译，且无 ctest 覆盖）
-    # 三值（T1_58）BitLinear 的 GPU 变体：BitLinear 的表达式必须命中 AOT 融合
-    # 注册表（闭合世界）+ 走一遍 f16 运行期精度分派；纯 CPU 构建/无设备 → 77。
+    # 三值（T1_58）BitLinear 的 GPU 变体：BitLinear 的表达式要经运行期 JIT 现编
+    # （.nnk 缓存）并走一遍 f16 边界 cast；纯 CPU 构建/无设备 → 77。
     nn_add_test_variant(t1_58_test_gpu t1_58_test --gpu)
     # BitNet 结构开关的 GPU 变体：SubLN 的 norm 表达式 / GQA 的 reshape+gather
-    # 必须命中 AOT 融合注册表（闭合世界）。无 Vulkan 构建/无设备 → 77。
+    # 要在 GPU 上现编成 kernel。无 Vulkan 构建/无设备 → 77。
     nn_add_test_variant(bitnet_struct_test_gpu bitnet_struct_test --gpu)
     # 写版本 + BitLinear 量化缓存的 GPU 变体：写版本记在 GpuBuffer 上（别名
-    # 安全），且缓存命中路径不得绕过 AOT 闭合世界。无 Vulkan 构建/无设备 → 77。
+    # 安全），且缓存命中路径不得让量化缓存与设备侧权重脱节。无设备 → 77。
     nn_add_test_variant(write_epoch_test_gpu write_epoch_test --gpu)
     # 三值打包 GEMM 的 GPU 变体：打包/解码在设备侧（GpuEngine 接打包路径后生效），
     # 未接的后端上 BitLinear 自动退回 f16 稠密缓冲（本用例会打印跳过）。无设备 → 77。
@@ -1617,7 +1620,7 @@ if(NN_ENABLE_TESTS)
     # int8 激活量化 GEMM 的 GPU 变体（quantize_i8/matmul_q_i8 设备侧 pipeline +
     # 2B4T 量级形状对拍）。无设备 → 77。
     nn_add_test_variant(int8_act_test_gpu int8_act_test --gpu)
-    # 量化状态优化器的 GPU 变体（状态读写全在设备侧；GPU 上表达式须命中闭合世界）。
+    # 量化状态优化器的 GPU 变体（状态读写全在设备侧；GPU 上表达式走运行期 JIT）。
     nn_add_test_variant(adam_quant_test_gpu adam_quant_test --gpu)
     # int8 状态优化器的 GPU 变体（quantized_adamw_step 设备侧 pipeline）。无设备 → 77。
     nn_add_test_variant(adam_int8_test_gpu adam_int8_test --gpu)
@@ -1625,6 +1628,51 @@ if(NN_ENABLE_TESTS)
         set_target_properties(${TARGET} PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/test)
     endforeach()
+
+    # ── 库外消费样例的冒烟门禁（examples/downstream）───────────────────────
+    # 该样例是独立 project（不进主构建图），没有门禁就会静默腐烂；这里把它
+    # 变成一个真的 ctest 用例：cmake/downstream_smoke.cmake 在一次性目录
+    # <构建根>/downstream_smoke 里配置并只构建 downstream_demo（纯 CPU，
+    # 下游测试/探针全关）。默认构建零额外成本——只有跑到这个用例才发生。
+    # 不支持的环境在 configure 期显式 skip（不是注册后让用例挂）：
+    #   · 交叉编译：下游工程要用本机工具链构建并链接本机 .so
+    #   · 非顶层工程：被嵌入时 NN_ENABLE_TESTS 也可能为 ON，但那次 configure
+    #     属于消费方自己的构建，再复制一份本仓构建没有意义
+    #   · examples/ 或 engine/（submodule）缺位：下游会二次 add_subdirectory
+    if(NOT NN_ENABLE_DOWNSTREAM_SMOKE)
+        message(STATUS "downstream_smoke: skipped（NN_ENABLE_DOWNSTREAM_SMOKE=OFF）")
+    elseif(CMAKE_CROSSCOMPILING)
+        message(STATUS "downstream_smoke: skipped（交叉编译，下游样例需本机工具链）")
+    elseif(NOT PROJECT_IS_TOP_LEVEL)
+        message(STATUS "downstream_smoke: skipped（非顶层工程：嵌入消费方的 configure）")
+    elseif(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/downstream/CMakeLists.txt"
+           OR NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/CMakeLists.txt")
+        message(STATUS "downstream_smoke: skipped（examples/downstream 或 engine submodule 缺位）")
+    else()
+        if(CMAKE_CONFIGURATION_TYPES)
+            # 多配置生成器没有 CMAKE_BUILD_TYPE：取第一个配置，避免 `--build`
+            # 落到生成器默认（通常是 Debug）而与主构建口径不一致。
+            list(GET CMAKE_CONFIGURATION_TYPES 0 _nn_ds_config)
+        else()
+            set(_nn_ds_config "")
+        endif()
+        add_test(NAME downstream_smoke
+            COMMAND ${CMAKE_COMMAND}
+                    "-DNN_DOWNSTREAM_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+                    "-DNN_DOWNSTREAM_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}/downstream_smoke"
+                    "-DNN_DOWNSTREAM_GENERATOR=${CMAKE_GENERATOR}"
+                    "-DNN_DOWNSTREAM_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+                    "-DNN_DOWNSTREAM_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+                    "-DNN_DOWNSTREAM_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+                    "-DNN_DOWNSTREAM_CONFIG=${_nn_ds_config}"
+                    "-DNN_DOWNSTREAM_NATIVE=${NN_ENABLE_NATIVE}"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/downstream_smoke.cmake")
+        # 二次构建整个库 ⇒ 墙钟远超普通单测；给足超时但不无限挂。
+        set_tests_properties(downstream_smoke PROPERTIES
+            TIMEOUT 3600
+            LABELS downstream)
+        unset(_nn_ds_config)
+    endif()
 
     # 测试运行环境：测试 exe 在 <根>/test、引擎 DLL 在 <根>/engine（子目录默认
     # 输出），Windows 下 loader 按 exe 目录/PATH 搜索，两者不同目录 —— 无 PATH
@@ -1641,13 +1689,13 @@ endif()
 # ══════════════════════════════════════════════════════════════════════════
 #  引擎 .so（submodule engine/，LGPL）：libnn-cpu.so / libnn-gpu.so
 # ══════════════════════════════════════════════════════════════════════════
-# 引擎实现（CpuEngine/GpuEngine + 原语 + Vulkan backend + shader + AOT 融合 +
-# kernelgen JIT）全部编进 compute.neuralnet.cpp（submodule）的两个 .so，经 MIT
-# 抽象层接口（abstraction/include/neuralnet.cpp/compute_engine.hpp）C++ 直出
-# （nn::create_cpu_engine / nn::create_gpu_engine / nn::last_error）。
+# 引擎实现（CpuEngine/GpuEngine + 原语 + Vulkan backend + 手写原语 shader +
+# kernelgen JIT 生成器）全部编进 compute.neuralnet.cpp（submodule）的两个 .so，
+# 经 MIT 抽象层接口（abstraction/include/neuralnet.cpp/compute_engine.hpp）
+# C++ 直出（nn::create_cpu_engine / nn::create_gpu_engine / nn::last_error）。
 # 本仓（MIT）只保留模板面（Layer/DSL/训练/数据集/分词器 + cli 业务），所有
-# 可执行目标链接 .so；不再自编引擎、不再生成 shader / fused_registry、不再
-# 需要 Vulkan SDK（GPU 能力全部经 libnn-gpu.so）。
+# 可执行目标链接 .so；本仓不编引擎实现、不产出 shader 中间物、不需要
+# Vulkan SDK（GPU 能力全部经 libnn-gpu.so）。
 #
 # NN_ENABLE_GPU 语义（与旧版一致，直接透传给 submodule）：
 #   OFF  = 纯 CPU：不编 libnn-gpu.so（cli --gpu 链接不到 → 明确报错）
@@ -1657,6 +1705,15 @@ endif()
 # 不并入本仓 ctest（NN_BUILD_TESTS=OFF）；需要时在新仓库单独构建。
 set(NN_BUILD_TESTS OFF CACHE BOOL "Build compute.neuralnet.cpp self-tests" FORCE)
 add_subdirectory(engine)
+
+# 门面携带引擎 .so：外部消费方只写 `target_link_libraries(app PRIVATE
+# neuralnet::nn)`（AGENTS §1 / docs/usage/05-consume-as-library）。少了这两行，
+# 下游会拿得到头却链接不到 `nn::create_cpu_engine` / `nn::last_error`
+# （examples/downstream 的 downstream_smoke 门禁实测：undefined symbol）。
+target_link_libraries(neuralnet_cpp INTERFACE nn_cpu)
+if(TARGET nn_gpu)
+    target_link_libraries(neuralnet_cpp INTERFACE nn_gpu)
+endif()
 
 # 所有可执行目标（应用 + 测试）统一链接引擎 .so：
 #   nn_cpu 恒有；nn_gpu 仅 Vulkan 可用时存在（if(TARGET) 守卫）。

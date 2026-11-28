@@ -34,12 +34,12 @@ nn::Matrix make_input(std::size_t rows, std::size_t cols)
     return m;
 }
 
-// 跑一次 Linear(D→OUT) 前向，返回输出首元素（失败返回 false）
+// 跑一次 Linear(D→OUT_F) 前向，返回输出首元素（失败返回 false）
 bool run_linear(nn::ComputeEngine& engine, const char* tag, float& first_out)
 {
-    constexpr std::size_t D = 8, OUT = 4, BATCH = 2;
+    constexpr std::size_t D = 8, OUT_F = 4, BATCH = 2;
 
-    nn::Linear layer(D, OUT);
+    nn::Linear layer(D, OUT_F);
     if (auto r = layer.init(engine); !r)
     {
         std::fprintf(stderr, "[%s] Linear::init 失败: %s\n", tag, r.error().message.c_str());
@@ -59,14 +59,14 @@ bool run_linear(nn::ComputeEngine& engine, const char* tag, float& first_out)
         std::fprintf(stderr, "[%s] forward 失败: %s\n", tag, y.error().message.c_str());
         return false;
     }
-    if (y->rows() != OUT || y->cols() != BATCH)
+    if (y->rows() != OUT_F || y->cols() != BATCH)
     {
-        std::fprintf(stderr, "[%s] 输出形状错误: 期望 (%zu,%zu)，实际 (%zu,%zu)\n", tag, OUT, BATCH,
+        std::fprintf(stderr, "[%s] 输出形状错误: 期望 (%zu,%zu)，实际 (%zu,%zu)\n", tag, OUT_F, BATCH,
                      y->rows(), y->cols());
         return false;
     }
 
-    std::vector<float> buf(OUT * BATCH);
+    std::vector<float> buf(OUT_F * BATCH);
     if (auto r = engine.read(*y, std::span<float>(buf)); !r)
     {
         std::fprintf(stderr, "[%s] read 失败: %s\n", tag, r.error().message.c_str());

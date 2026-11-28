@@ -6,6 +6,10 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  # 手工触发的唯一用途 = 打一次滚动快照（见末尾 nightly-snapshot job）。
+  # 发布治理（docs/contributors/release-policy.md）：带版本号的正式发布必须由人
+  # 提出、只在 main 上做 —— 故快照 job 不在 push 上自动跑，避免"push 即发版"。
+  workflow_dispatch:
 
 env:
   BUILD_TYPE: Release
@@ -246,14 +250,24 @@ jobs:
 
     # ========== 真跑测试（roadmap P0-1）==========
     # 需 Vulkan 的用例在无 GPU 的 runner 上按退出码 77 记 skip（非失败）。
+    # `-LE downstream` 排除 downstream_smoke：它会在一次性目录里二次构建整个库
+    # （见下面单独的一步），不该让两个平台的常规 ctest 各多付一遍全量构建。
     - name: Test ctest (Linux)
       if: runner.os == 'Linux'
-      run: ctest --test-dir ${{github.workspace}}/build --output-on-failure
+      run: ctest --test-dir ${{github.workspace}}/build --output-on-failure -LE downstream
 
     - name: Test ctest (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
-      run: ctest --test-dir ${{github.workspace}}/build --output-on-failure
+      run: ctest --test-dir ${{github.workspace}}/build --output-on-failure -LE downstream
+
+    # ── 库外消费样例门禁（examples/downstream）───────────────────────────
+    # 范例工程按"第三方 add_subdirectory + 链 neuralnet::nn"的形态独立构建，
+    # 没有门禁就会随接口演进而静默腐烂。只在 Linux 跑一份：覆盖的是消费方
+    # 契约（工具链口径由主构建的两个平台覆盖）。
+    - name: Downstream consumer smoke (Linux)
+      if: runner.os == 'Linux'
+      run: ctest --test-dir ${{github.workspace}}/build -R downstream_smoke --output-on-failure
 
     # 注：v3 生命周期起删除"绑定调试开关"第二轮 ctest —— 设备域检查已从
     # "库外豁免 + 调试开关"升级为**默认入口检查**（每个操作数必须属于本引擎域），
@@ -368,9 +382,17 @@ jobs:
     - name: Test engine ctest
       run: ctest --test-dir build-engine --output-on-failure
 
-  release:
+  # ══════════════════════════════════════════════════════════════════════
+  # 滚动二进制快照（**仅手工触发**，不是发布）
+  #   发布治理见 docs/contributors/release-policy.md：带版本号的正式发布由人
+  #   提出、只在 main、由人执行。本 job 因此不挂在 push 上——自动打 tag 建
+  #   release 会与"发布须由人提出"冲突。日常 push 的产物由 build job 的
+  #   upload-artifact 承载（workflow run 页面可下载，无需 release）。
+  # ══════════════════════════════════════════════════════════════════════
+  nightly-snapshot:
+    name: Nightly snapshot (manual)
     needs: [build, engine-tests]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -388,14 +410,14 @@ jobs:
         name: windows-binaries
         path: artifacts/windows
 
-    - name: Create Release
+    - name: Publish nightly snapshot
       uses: softprops/action-gh-release@v2
       with:
         name: Nightly Build - ${{ github.sha }}
         tag_name: nightly
         prerelease: true
         body: |
-          自动构建版本，commit: ${{ github.sha }}
+          手工触发的滚动构建快照（不是版本发布），commit: ${{ github.sha }}
 
           ### 构建环境
           - Compiler: Clang（CI 指定 clang++；标准库用编译器默认）

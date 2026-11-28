@@ -10,7 +10,9 @@
 #
 #  本工程是**独立 project**（不被仓库根 CMakeLists 引用），单独配置构建：
 #      cmake -S examples/downstream -B <builddir>
-#  也由仓库 ctest 的 downstream_smoke 用例驱动（cmake/downstream_smoke.cmake）。
+#  仓库 `-DNN_ENABLE_TESTS=ON` 时，ctest 用例 `downstream_smoke` 会用它做
+#  真实门禁：`cmake/downstream_smoke.cmake` 在一次性目录里配置并构建本工程
+#  （注册点在仓库根 CMakeLists 的 NN_ENABLE_TESTS 块）。
 #
 #  可调开关（全部沿用库侧命名）：
 #      -DNN_ENABLE_GPU=OFF|AUTO|ON   GPU 开关（smoke 用 OFF 保快速且无 Vulkan 依赖）
