@@ -35,19 +35,28 @@ $proc = Start-Process -FilePath $Exe -ArgumentList $Arguments `
     -NoNewWindow -PassThru
 
 [System.Collections.Generic.List[int]] $samples = @()
+$pdhFailShown = $false
 while (-not $proc.HasExited) {
     if ($usePdh) {
         try {
             $cs = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples
             $maxBytes = ($cs | Measure-Object -Property CookedValue -Maximum).Maximum
             if ($maxBytes -ne $null) { $samples.Add([int][math]::Round($maxBytes / 1MB)) }
-        } catch { }
+        } catch {
+            # 采样点丢失时至少说一次原因（限频：只在首次失败与末次报，避免刷屏）
+            if (-not $pdhFailShown) {
+                Write-Warning "[run_with_vram] PDH 采样失败（首末次各提示一次，期间静默）：$($_.Exception.Message)"
+                $pdhFailShown = $true
+            }
+            $pdhLastError = $_.Exception.Message
+        }
     } else {
         $v = (& $smi --query-gpu=memory.used --format=csv,noheader,nounits 2>$null)
         if ("$v".Trim() -match '^\d+$') { $samples.Add([int]"$v".Trim()) }
     }
     Start-Sleep -Milliseconds 150
 }
+if ($pdhFailShown) { Write-Warning "[run_with_vram] 末次 PDH 失败原因：$pdhLastError" }
 $proc.WaitForExit()
 $exitCode = $proc.ExitCode
 

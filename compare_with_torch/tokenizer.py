@@ -17,6 +17,7 @@
 # ─────────────────────────────────────────────────────────────────────────
 
 import json
+import sys
 from typing import Optional
 
 from tokenizers import Tokenizer
@@ -61,19 +62,26 @@ class TokenizerAdapter:
 
 
 def load_tokenizer_from_string(json_content: str) -> Optional[TokenizerAdapter]:
-    """从 tokenizers 库标准 JSON 字符串加载。"""
+    """从 tokenizers 库标准 JSON 字符串加载；格式不匹配 → None（并打印原因）。"""
     try:
         tok = Tokenizer.from_str(json_content)
-    except Exception:
+    except Exception as e:      # tokenizers 库对格式错误抛通用 Exception，无法按类型收窄
+        print(f"[tokenizer] JSON 字符串解析失败: {e.__class__.__name__}: {e}",
+              file=sys.stderr)
         return None
     return TokenizerAdapter(tok)
 
 
 def load_tokenizer_from_file(path: str) -> Optional[TokenizerAdapter]:
-    """从 tokenizers 库标准 JSON 文件加载。"""
+    """从 tokenizers 库标准 JSON 文件加载；读不到 / 格式不匹配 → None（并打印原因）。"""
     try:
         tok = Tokenizer.from_file(path)
-    except Exception:
+    except OSError as e:
+        print(f"[tokenizer] 读取词表文件失败: {path}: {e}", file=sys.stderr)
+        return None
+    except Exception as e:      # 格式不匹配：同样是通用 Exception
+        print(f"[tokenizer] 词表文件解析失败: {path}: {e.__class__.__name__}: {e}",
+              file=sys.stderr)
         return None
     return TokenizerAdapter(tok)
 
@@ -328,17 +336,22 @@ def load_charbpe_from_string(json_content: str) -> Optional[CharBPEAdapter]:
     # 解析 vocab: { "id_str": "hex_or_name" } → { id_int: bytes }
     raw_vocab = obj.get("vocab", {})
     vocab: dict[int, bytes] = {}
-    for id_str, val in raw_vocab.items():
-        tid = int(id_str)
-        if tid < 4:
-            # 特殊 token: 纯文本名, 不参与编码
-            vocab[tid] = val.encode("utf-8")
-        else:
-            # hex 编码的 UTF-8 字节串
-            vocab[tid] = bytes.fromhex(val)
-
-    # 解析 merges: [[id_a, id_b, new_id], ...]
-    merges = obj.get("merges", [])
+    try:
+        for id_str, val in raw_vocab.items():
+            tid = int(id_str)
+            if tid < 4:
+                # 特殊 token: 纯文本名, 不参与编码
+                vocab[tid] = val.encode("utf-8")
+            else:
+                # hex 编码的 UTF-8 字节串
+                vocab[tid] = bytes.fromhex(val)
+        # 解析 merges: [[id_a, id_b, new_id], ...]
+        merges = obj.get("merges", [])
+    except (ValueError, TypeError, AttributeError) as e:
+        # 坏文件（非法 id / 非法 hex / vocab 不是映射）与 "格式不匹配" 同口径
+        print(f"[tokenizer] CharBPE vocab 字段非法: {e.__class__.__name__}: {e}",
+              file=sys.stderr)
+        return None
 
     return CharBPEAdapter(vocab, merges)
 

@@ -67,7 +67,13 @@ _OPTIMIZER_RE = re.compile(r"优化器:([a-z0-9_/]+)")
 
 
 def cli_help_text(exe_name: str) -> str:
-    """跑一次 CLI 的 --help 取帮助文本；未构建 / 超时 / 异常 → 空串。"""
+    """跑一次 CLI 的 --help 取帮助文本；未构建 / 超时 / 进程失败 → 空串。
+
+    进程层面的失败退回空串是**有意**的（未构建时 GUI 仍要能用，优化器下拉
+    退回 `_OPTIMIZER_FALLBACK`，由 bench/gui_cli_audit.py [4] 节核对退回名单）；
+    但兜底范围只限进程/OS 异常 —— 编程错误（AttributeError / TypeError 等）
+    必须继续抛出，不能被伪装成"没构建"。
+    """
     name = exe_name + (".exe" if os.name == "nt" else "")
     exe = BUILD_DIR / name
     if not exe.exists():
@@ -82,7 +88,7 @@ def cli_help_text(exe_name: str) -> str:
         proc = subprocess.run([str(exe), "--help"], capture_output=True,
                               text=True, errors="replace", timeout=15,
                               env=child_env_for(str(exe)))
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return ""
     return (proc.stdout or "") + (proc.stderr or "")
 
@@ -1215,19 +1221,6 @@ class MnistTrainTab(TabBase):
             return self._w["lr_schedule"].get() != "fixed"
         return True
 
-    def build_pack_config(self):
-        """把当前 MNIST 训练 UI 参数打包为训练包配置"""
-        args = self.collect_args()
-        data = {}
-        if args.get("dataset"):
-            data["train"] = args.pop("dataset")
-        dev = "cpu"
-        if args.pop("gpu", False):
-            dev = "gpu"
-        name = Path(args.get("save", "mnist_model.nnmodel")).stem or "mnist_run"
-        return {"format_version": 1, "name": name, "task": "mnist",
-                "device": dev, "data": data, "hyperparameters": args}
-
     def _on_precision_preset_change(self, *args):
         """精度预设切换时自动填充各精度字段（与 CLI 的 --f16 / --t1_58 逐字段对齐）：
         f16 → {param:F16, compute:F16, stable:F32, optimizer:F32}；
@@ -1342,11 +1335,6 @@ class MnistInferTab(TabBase):
 
     def __init__(self, master):
         super().__init__(master, MnistInferController())
-
-        import tempfile
-        import tkinter as _tk
-        self._tempfile = tempfile
-        self._tk = _tk
 
         p = self.params_frame
         # 普通字段走声明式表（P2-6）；输入方式/画板是自定义控件，见本类注释
@@ -1599,11 +1587,15 @@ class MnistInferTab(TabBase):
             with open(path, "r", encoding="utf-8") as f:
                 line = f.readline()
             values = [float(v) for v in line.strip().split(",") if v.strip()]
-            if len(values) < 784:
-                return
-            self._render_preview(values[:784])
-        except Exception:
-            pass
+        except (OSError, ValueError) as e:
+            # 预览是旁路视图：读不到/解析不了就不刷新，但要让用户看见原因
+            self.output.append(f"[预览] 读取 CSV 失败（{path}）：{e}")
+            return
+        if len(values) < 784:
+            self.output.append(
+                f"[预览] CSV 像素数不足（{len(values)} < 784），预览未更新：{path}")
+            return
+        self._render_preview(values[:784])
 
     def _render_preview(self, pixels: List[float]):
         """将 784 个 0~1 像素放大绘制到预览 canvas（每格 10px 正方形）"""
@@ -1657,7 +1649,7 @@ class MnistInferTab(TabBase):
                 v = self._pixel_buf.getpixel((x, y))
                 pixels.append(str(round(v / 255.0, 4)))
         csv_line = ",".join(pixels)
-        tmp = self._tempfile.NamedTemporaryFile(
+        tmp = tempfile.NamedTemporaryFile(
             mode="w", suffix=".csv", delete=False, newline="")
         tmp.write(csv_line + "\n")
         tmp.close()

@@ -11,11 +11,12 @@
 #   - 每行 = 一个独立训练样本，[BOS] + tokens + [EOS]
 #   - 短行用 pad_id=0 填充，目标 = 输入左移一位（next-token prediction）
 #   - 不忽略 PAD 位置的 loss（与 C++ CrossEntropyLoss 行为一致）
-#   - steps_per_epoch = min(num_samples / batch_size, 1000)
+#   - steps_per_epoch = num_samples // batch_size（与 C++ 一致：无上限）
 # ─────────────────────────────────────────────────────────────────────────
 
 import argparse
 import os
+import random
 import sys
 import time
 
@@ -266,8 +267,6 @@ def main():
 
     # ── 训练循环 ─────────────────────────────────────────────
     # 每个样本每 epoch 恰被访问一次（按 shuffle 后的顺序切片取 batch）。
-    import random as _random
-
     n_samples = len(valid_samples)
     # 一个 epoch 的 step 数 = 全部样本 / batch_size（向下取整，丢弃末尾不足一个 batch 的样本）
     # 与 C++ 一致：无上限
@@ -275,7 +274,7 @@ def main():
     if steps_per_epoch == 0:
         steps_per_epoch = 1
 
-    rng_epoch = _random.Random(42)  # epoch 级别 shuffle 的随机源
+    rng_epoch = random.Random(42)  # epoch 级别 shuffle 的随机源
 
     model.train()
     t_start = time.time()

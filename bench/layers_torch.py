@@ -232,7 +232,6 @@ def main():
         return torch.randn(*shape, generator=g, device="cuda", dtype=torch.float32)
 
     # FLOPs 公式与 layer_bench 一致
-    flops_linear = 2.0 * 64 * 256 * T if args.group == "model" else 2.0 * d * dff * T
     flops_norm = 6.0 * d * T
     flops_softmax = 6.0 * d * T
     flops_attn = 6.0 * d * d * T + 4.0 * T * T * d

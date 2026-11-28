@@ -1,11 +1,22 @@
-from pathlib import Path
-import re
+#!/usr/bin/env python3
+"""fix_inc_macros.py — 一次性：inc/源码里的 NN_* 宏与裸 foundation 符号 → EX_*/exstl::。
 
+用法：python tools/fix_inc_macros.py [仓库根] [--dry-run]
+"""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+MAIN = (Path(sys.argv[1]).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-")
+        else Path(__file__).resolve().parents[1])
+DRY_RUN = "--dry-run" in sys.argv
 ROOTS = [
-    Path(r"C:\Users\ethan\Codes\neuralnet.cpp\engine"),
-    Path(r"C:\Users\ethan\Codes\neuralnet.cpp\include"),
-    Path(r"C:\Users\ethan\Codes\neuralnet.cpp\src"),
-    Path(r"C:\Users\ethan\Codes\neuralnet.cpp\modules"),
+    MAIN / "engine",
+    MAIN / "include",
+    MAIN / "src",
+    MAIN / "modules",
 ]
 SKIP = {".git", "build", "exstl", ".playwright-mcp"}
 
@@ -44,8 +55,10 @@ SYMBOL_MAP = [
 ]
 
 changed = 0
+scanned = 0
 for root in ROOTS:
     if not root.is_dir():
+        print(f"skip (missing): {root}")
         continue
     for p in root.rglob("*"):
         if not p.is_file() or p.suffix.lower() not in {".hpp", ".h", ".cpp", ".cc", ".inc"}:
@@ -56,6 +69,7 @@ for root in ROOTS:
             raw = p.read_text(encoding="utf-8")
         except Exception:
             continue
+        scanned += 1
         text = raw
         for old, new in MACRO_MAP:
             text = re.sub(rf"\b{re.escape(old)}\b", new, text)
@@ -67,6 +81,7 @@ for root in ROOTS:
         text = re.sub(r"(?<![\w:])PARALLEL_THRESHOLD\b", "exstl::PARALLEL_THRESHOLD", text)
         text = text.replace("exstl::exstl::", "exstl::")
         if text != raw:
-            p.write_text(text, encoding="utf-8", newline="\n")
+            if not DRY_RUN:
+                p.write_text(text, encoding="utf-8", newline="\n")
             changed += 1
-print(f"changed {changed}")
+print(f"scanned {scanned}, {'would change' if DRY_RUN else 'changed'} {changed} (root {MAIN})")

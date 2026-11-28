@@ -1,13 +1,16 @@
 # apply_nn_try.ps1 — 把 L2 层里 `auto X = f(); if (!X) return std::unexpected(X.error());`
 # 形态机械收敛为 EX_TRY(X, f()); / EX_TRY_CHECK(X);
 # 只做**逐字等价**改写：模式不匹配的行一律不动。
+# 用法：pwsh -File tools/apply_nn_try.ps1 [-DryRun] [-Root <include/neuralnet.cpp 路径>]
 param(
-    [switch]$DryRun
+    [switch]$DryRun,
+    [string]$Root = ''
 )
 
 $files = @(
     'compute_layer_base.hpp',
     'compute_layer_mlp.hpp',
+    'compute_layer_bitlinear.hpp',
     'compute_layer_conv.hpp',
     'compute_layer_softmax.hpp',
     'compute_layer_attention.hpp',
@@ -15,10 +18,11 @@ $files = @(
     'compute_layer_feedforward.hpp',
     'compute_layer_transformer.hpp',
     'compute_layer_gpt.hpp',
-    'compute_layer_zipt.hpp',
     'compute_layer_rapt.hpp'
 )
-$root = 'D:\Codes\neuralnet.cpp\include\neuralnet.cpp'
+# 默认按本脚本位置推导仓库根（tools/ 的上级），-Root 可覆盖
+if (-not $Root) { $Root = Join-Path (Split-Path -Parent $PSScriptRoot) 'include\neuralnet.cpp' }
+if (-not (Test-Path $Root)) { throw "扫描根不存在：$Root（用 -Root 指定 include/neuralnet.cpp）" }
 
 # Pass 1：跨两行 —— auto X = EXPR;\n<ws>if (!X) return X.error() 或 X;
 $p1 = '(?m)^([ \t]*)auto[ ]*(?:&&[ ]*)?([A-Za-z_]\w*)[ ]*=[ ]*(.+?);[ \t]*\r?\n[ \t]*if[ ]*\(!\2\)[ ]*return[ ]*(?:std::unexpected\(\2\.error\(\)\)|\2);[ \t]*\r?$'
@@ -30,15 +34,15 @@ $p3 = '(?m)^([ \t]*)if[ ]*\(!([A-Za-z_]\w*)\)[ ]*return[ ]*(?:std::unexpected\(\
 $grand = 0
 foreach ($f in $files)
 {
-    $path = Join-Path $root $f
+    $path = Join-Path $Root $f
     if (-not (Test-Path $path)) { Write-Host "SKIP (missing) $f"; continue }
     $raw = [System.IO.File]::ReadAllText($path)
     $n1 = ([regex]::Matches($raw, $p1)).Count
-    $t  = [regex]::Replace($raw, $p1, '$1NN_TRY($2, $3);')
+    $t  = [regex]::Replace($raw, $p1, '$1EX_TRY($2, $3);')
     $n2 = ([regex]::Matches($t, $p2)).Count
-    $t  = [regex]::Replace($t, $p2, '$1NN_TRY($2, $3);')
+    $t  = [regex]::Replace($t, $p2, '$1EX_TRY($2, $3);')
     $n3 = ([regex]::Matches($t, $p3)).Count
-    $t  = [regex]::Replace($t, $p3, '$1NN_TRY_CHECK($2);')
+    $t  = [regex]::Replace($t, $p3, '$1EX_TRY_CHECK($2);')
     $tot = $n1 + $n2 + $n3
     $grand += $tot
     Write-Host ("{0,-36} two-line={1,4}  one-line={2,4}  check={3,4}  total={4,4}" -f $f, $n1, $n2, $n3, $tot)

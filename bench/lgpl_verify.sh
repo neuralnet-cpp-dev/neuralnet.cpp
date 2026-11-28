@@ -5,11 +5,11 @@
 #  证明"改 libnn-*.so → 不重编消费方 → 换 .so → 消费方行为随新 .so 变化"：
 #   1) 符号级：libnn-cpu.so 导出 nn::create_cpu_engine；消费方二进制不含
 #      引擎实现符号（引擎全在 .so，消费方只 include 抽象层头 + 链 .so）；
-#   2) 运行时替换：在临时目录复制 submodule 源码，给 CpuEngine::matmul_impl
-#      注入"输出 ×2"补丁，编出 patched libnn-cpu.so，用 LD_LIBRARY_PATH
-#      指向它跑**同一个** mnist_train 二进制（不重编）→ 训练 loss 显著不同
-#      （行为随 .so 变）；→ 恢复原 .so → loss 复原（行为复原）。
-#  前置：主仓库已构建（build/mnist_train、build/engine/libnn-cpu.so）。
+#   2) 运行时替换：在临时目录复制 submodule 源码，给 CpuEngine::matmul_impl 注入
+#      "输出 ×2" 补丁，编出 patched libnn-cpu.so；观测载体 = `layer_bench --op
+#      matmul --hash`（显式走引擎虚方法，输出位级 FNV hash）——同一二进制、不重编，
+#      换 .so 后 hash 必须改变，恢复原 .so 后必须复原。
+#  前置：主仓库已构建（build/layer_bench、build/engine/libnn-cpu.so）。
 #  用法：bash bench/lgpl_verify.sh
 # ═══════════════════════════════════════════════════════════════════════════
 set -euo pipefail
@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 
 ROOT="$PWD"
 BUILD="$ROOT/build"
-CONSUMER="$BUILD/mnist_train"
+CONSUMER="$BUILD/layer_bench"   # 符号级与运行时替换用同一个消费方二进制
 LIBCPU="$BUILD/engine/libnn-cpu.so"
 SUBMOD="$ROOT/engine"
 PATDIR="$(mktemp -d)"
@@ -34,7 +34,7 @@ else
     failures=$((failures+1))
 fi
 if ! [ -f "$CONSUMER" ]; then
-    echo "  [FAIL] 找不到 $CONSUMER（先构建 mnist_train）"
+    echo "  [FAIL] 找不到 $CONSUMER（先构建 layer_bench）"
     exit 1
 fi
 consumer_syms="$(nm "$CONSUMER" 2>/dev/null || true)"

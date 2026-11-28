@@ -2,50 +2,38 @@
 # -*- coding: utf-8 -*-
 """下载 everyday-conversations 对话数据集并转为 SFT 训练格式。
 
-数据集: HuggingFaceTB/everyday-conversations-llama3.1-2k
-  - 2.2k 条由 Llama-3.1-70B-Instruct 生成的多轮对话（日常话题 + 初等科学）
+数据集: nvidia/Nemotron-Cascade-2-SFT-Data（子集 "chat"）
   - messages 列: [{role, content}, ...]，role ∈ {system, user, assistant}
 
 转换格式（每行 = 一篇对话文档，使用新保留标记，与 tokenizer 词表一致）:
   <|system|>...</|end_of_system|><|user|>...</|end_of_user|><|assistant|>...</|end_of_assistant|>
 
 语言过滤: 仅保留主体为英文的对话（ASCII 字母占比 >= 60%，
-与 download_fineweb.py / download_openwebtext.py 同一兜底启发式），
+与 download_common.py 的 is_english_doc 同一兜底启发式），
 中文/日文/韩文/阿拉伯文/西里尔文等非英文对话直接跳过。
 
-输出:
+输出（仓库根 datasets/，可用 --output-dir 覆盖）:
   datasets/everyday_conversations_train_sft.txt
   datasets/everyday_conversations_test_sft.txt
 
 用法:
   python scripts/download_everyday_conversations.py
-依赖: pip install datasets
+依赖: pip install datasets tqdm
 """
 import argparse
 import os
 import re
 import sys
-from tqdm import tqdm   # 新增导入
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-OUT_DIR = os.path.join(SCRIPT_DIR, "datasets")
+try:
+    from tqdm import tqdm   # 进度条；缺失不挡 --help，运行期显式报错
+except ImportError:
+    tqdm = None
+
+from download_common import OUT_DIR, is_english_doc
+
 _WS_RE = re.compile(r"\s+")
 _SFT_TAG_RE = re.compile(r"<\|[^|]*\|>")
-
-
-def is_english_text(text: str) -> bool:
-    """简单判断文本主体是否为英文（与 download_fineweb.py 同一兜底启发式）。
-
-    要求 ASCII 字母占比 >= 60%，可排除 CJK/阿拉伯/西里尔等非英文对话；
-    注意这是兜底而非严格检测器，法/德/西等拉丁字母语言无法区分。
-    """
-    if not text:
-        return False
-    letters = sum(1 for c in text if c.isalpha())
-    if letters == 0:
-        return False
-    ascii_letters = sum(1 for c in text if ("a" <= c.lower() <= "z"))
-    return ascii_letters / letters >= 0.6
 
 
 def render_content(content) -> str:
@@ -89,6 +77,10 @@ def main() -> int:
     ap.add_argument("--max-size-mb", type=float, default=None, help="限制输出文件大小（MB），达到后停止下载")
     args = ap.parse_args()
 
+    if tqdm is None:
+        print("[错误] 需要 tqdm 库: pip install tqdm", file=sys.stderr)
+        return 1
+
     os.makedirs(args.output_dir, exist_ok=True)
     try:
         from datasets import load_dataset
@@ -126,7 +118,7 @@ def main() -> int:
 
                 # 语言过滤：跳过非英文对话。先剔除 <|...|> 保留标记再检测，
                 # 否则标记自身的 ASCII 字母会让很短的非英文对话误判为英文
-                if not is_english_text(_SFT_TAG_RE.sub(" ", line)):
+                if not is_english_doc(_SFT_TAG_RE.sub(" ", line)):
                     skipped_lang += 1
                     continue
 

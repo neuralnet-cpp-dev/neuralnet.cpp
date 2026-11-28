@@ -51,8 +51,8 @@ try:
 except ImportError:
     tqdm = None
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-OUT_DIR = os.path.join(SCRIPT_DIR, "datasets")
+# 输出统一到仓库根 datasets/（与 GUI 消费目录一致，见 download_common）
+from download_common import OUT_DIR
 
 # 回退链（按序尝试；每个源先试 (config, split) 组合，再退到不指定 split）：
 #   configs : 依次尝试的配置名（None = 不传配置名）
@@ -306,7 +306,7 @@ def main() -> int:
     parser.add_argument(
         "--output",
         default=None,
-        help="输出文件路径 (默认: scripts/datasets/code_pretrain.txt)",
+        help="输出文件路径 (默认: datasets/code_pretrain.txt)",
     )
     args = parser.parse_args()
 

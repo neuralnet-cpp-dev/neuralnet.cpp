@@ -14,11 +14,12 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from download_common import OUT_DIR
+
 REST_URL = "https://zh.wikipedia.org/api/rest_v1/page/random/summary"
 USER_AGENT = "neuralnet.cpp-corpus-builder/1.0 (educational research; local use)"
-# 基于脚本所在目录的绝对路径
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-OUT_FILE = os.path.join(SCRIPT_DIR, "datasets", "chinese_wiki_corpus.txt")
+# 输出统一到仓库根 datasets/（与 GUI 消费目录一致，见 download_common）
+OUT_FILE = os.path.join(OUT_DIR, "chinese_wiki_corpus.txt")
 
 TARGET_LINES = 5000          # 目标句子数
 CONCURRENCY = 6              # 并发请求数

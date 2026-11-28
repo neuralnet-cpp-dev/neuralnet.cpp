@@ -1,10 +1,13 @@
 # Qualify remaining bare foundation names inside nn namespaces / .inc fragments.
+# 用法：python tools/fix_bare_calls.py [仓库根]
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
-MAIN = Path(r"C:\Users\ethan\Codes\neuralnet.cpp")
+_POSARGS = [a for a in sys.argv[1:] if not a.startswith("-")]
+MAIN = Path(_POSARGS[0]).resolve() if _POSARGS else Path(__file__).resolve().parents[1]
 ROOTS = [
     MAIN / "include",
     MAIN / "src",
@@ -25,11 +28,11 @@ REPLACEMENTS = [
     (re.compile(r"(?<![\w:])detail::check_exit\b"), "exstl::detail::check_exit"),
     (re.compile(r"(?<![\w:])detail::check_message\b"), "exstl::detail::check_message"),
     (re.compile(r"(?<![\w:])detail::contextualize\b"), "exstl::detail::contextualize"),
-    (re.compile(r"(?<![\w:])parse_number\s*<"), "exstl::parse_number<"),
-    (re.compile(r"(?<![\w:])parse_number\s*\("), "exstl::parse_number("),
-    (re.compile(r"(?<![\w:])parallel_for_samples\s*\("), "exstl::parallel_for_samples("),
-    (re.compile(r"(?<![\w:])parallel_for_blocks\s*\("), "exstl::parallel_for_blocks("),
-    (re.compile(r"(?<![\w:])check_result\s*\("), "exstl::check_result("),
+    (re.compile(r"(?<![\w:.>])parse_number\s*<"), "exstl::parse_number<"),
+    (re.compile(r"(?<![\w:.>])parse_number\s*\("), "exstl::parse_number("),
+    (re.compile(r"(?<![\w:.>])parallel_for_samples\s*\("), "exstl::parallel_for_samples("),
+    (re.compile(r"(?<![\w:.>])parallel_for_blocks\s*\("), "exstl::parallel_for_blocks("),
+    (re.compile(r"(?<![\w:.>])check_result\s*\("), "exstl::check_result("),
     # bare ThreadPool type usage: ThreadPool pool / ThreadPool&
     (re.compile(r"(?<![\w:])ThreadPool\s+(\w)"), r"exstl::ThreadPool \1"),
     (re.compile(r"(?<![\w:])ThreadPool&"), "exstl::ThreadPool&"),
@@ -83,9 +86,11 @@ def transform_blockwise(text: str, path: Path) -> str:
 
 
 def main():
+    dry_run = "--dry-run" in sys.argv
     changed = 0
     for root in ROOTS:
         if not root.is_dir():
+            print(f"skip (missing): {root}")
             continue
         for p in root.rglob("*"):
             if not p.is_file() or p.suffix.lower() not in TEXT:
@@ -98,9 +103,10 @@ def main():
                 continue
             new = transform_blockwise(raw, p)
             if new != raw:
-                p.write_text(new, encoding="utf-8", newline="\n")
+                if not dry_run:
+                    p.write_text(new, encoding="utf-8", newline="\n")
                 changed += 1
-    print(f"changed {changed}")
+    print(f"{'would change' if dry_run else 'changed'} {changed} (root {MAIN})")
 
 
 if __name__ == "__main__":

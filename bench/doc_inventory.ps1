@@ -87,8 +87,8 @@ Write-Output ("  L2-VIOLATIONS: {0}" -f ($violType.Count + $violVerb.Count))
 # 5) 错误处理宏族手写残留审计（AGENTS.md 铁律 #1 / §12 错误处理宏族）
 #    A 批（传播/错误源 → EX_TRY/EX_TRY_CHECK/EX_FAIL）与 B 批（src/ 退出样板 → EX_EXIT）
 #    迁移后的**手写 `return std::unexpected` 残留**计数。
-#    剔除：注释、字符串字面量内出现、以及 core_assert.hpp 的宏定义体（EX_ASSERT 实现，
-#    其中 `return std::unexpected(exstl::Error{(msg)})` 是宏展开目标，必须保留）。
+#    剔除：注释、字符串字面量内出现、以及 exstl 的宏定义体（exstl/include/exstl/error_macros.hpp
+#    与 assert.hpp，其中 `return std::unexpected(exstl::Error{(msg)})` 是宏展开目标，必须保留）。
 #    验收口径：残留数不高于基线（基线 = 0，2 阶段边缘形态已清零），
 #    且**不随新代码增长**——新增错误检查一律用宏族（EX_TRY/EX_EXIT/EX_FAIL），
 #    不应再出现裸 unexpected。
@@ -100,19 +100,21 @@ foreach ($d in $scanDirs) {
     $dd = Join-Path $root $d
     if (-not (Test-Path $dd)) { continue }
     foreach ($f in (Get-ChildItem $dd -Recurse -Include *.hpp, *.cpp -File)) {
-        if ($f.Name -eq 'core_assert.hpp') { continue }   # 宏定义体，豁免
+        # 宏定义体豁免：exstl 的 error_macros.hpp / assert.hpp / errors.hpp 里
+        # `return std::unexpected(...)` 是宏与检查助手的展开目标，必须保留。
+        $relPath = $f.FullName.Substring($root.Length + 1)
+        if ($relPath -like 'exstl\*' -and $f.Name -in @('error_macros.hpp', 'assert.hpp', 'errors.hpp')) { continue }
         # error_macro_test.cpp 是宏族测试：其 `return std::unexpected` 是**被测夹具**
         # （构造错误值喂给 EX_TRY/EX_UNWRAP 断言宏行为），非手写残留 → 整文件豁免。
         if ($f.Name -eq 'error_macro_test.cpp') { continue }
-        # core_errors.hpp 的 EX_TRY/EX_FAIL 宏定义体（`return std::unexpected(...)` 是
-        # 展开目标，必须保留）——逐行豁免见下。
-        $isCoreErr = ($f.Name -eq 'core_errors.hpp')
-        $inDefine = $false   # core_errors.hpp：#define 宏体（续行以 \ 结尾，末行收尾）
+        # errors.hpp 的检查助手另有 `#define` 形态，逐行豁免见下。
+        $isCoreErr = ($f.Name -eq 'errors.hpp')
+        $inDefine = $false   # errors.hpp：#define 宏体（续行以 \ 结尾，末行收尾）
         $lineNo = 0
         foreach ($raw in (Get-Content $f.FullName)) {
             $lineNo++
             $s = $raw.Trim()
-            # core_errors.hpp：跟踪 #define 宏体（宏定义里的 return std::unexpected 是
+            # errors.hpp：跟踪 #define 宏体（宏定义里的 return std::unexpected 是
             # 展开目标，必须保留）——以 "#define" 起，行尾 "\" 续行，末行收尾。
             if ($isCoreErr) {
                 if ($s -match '^#define\s') { $inDefine = $true }
@@ -152,9 +154,9 @@ Write-Output "  [GATE] PASS — 残留未超基线（新增检查须用宏族）
 #      include/neuralnet.cpp/cli/text_train_checkpoint.hpp（断点/推理模型产出）
 #      src/text_train.cpp                                （入口：接线 + 唯一出口 main）
 #    判据（剥行注释与字符串字面量后）：**除参数解析层外**不得出现 std::exit /
-#    EX_EXIT / EX_UNWRAP —— 三者都会直接终止进程（EX_UNWRAP = abort 语义），
-#    与"错误经 Result 上抛、进程只有一个出口"冲突。基线 0；新增错误检查请用
-#    EX_TRY / EX_TRY_MSG / EX_FAIL（loop 内返回 Result）。
+#    EX_EXIT / EX_UNWRAP / EX_FATAL / EX_ASSERT_ALWAYS —— 都会直接终止进程
+#    （EX_UNWRAP = abort 语义），与"错误经 Result 上抛、进程只有一个出口"冲突。
+#    基线 0；新增错误检查请用 EX_TRY / EX_TRY_MSG / EX_FAIL（loop 内返回 Result）。
 $exitScan = @(
     'include\neuralnet.cpp\cli\text_train_loop.hpp',
     'include\neuralnet.cpp\cli\text_train_recovery.hpp',
@@ -171,7 +173,7 @@ foreach ($rel in $exitScan) {
         $code = [regex]::Replace($raw, '"(?:[^"\\]|\\.)*"', '""')
         $cmt = $code.IndexOf('//')
         if ($cmt -ge 0) { $code = $code.Substring(0, $cmt) }
-        if ($code -match 'std::exit\s*\(|\bNN_EXIT\b|\bNN_UNWRAP\b') {
+        if ($code -match 'std::exit\s*\(|\bEX_EXIT\b|\bEX_UNWRAP\b|\bEX_FATAL\b|\bEX_ASSERT_ALWAYS\b') {
             $exitHits += ("{0}:{1}" -f $rel, $lineNo)
         }
     }
@@ -181,7 +183,7 @@ Write-Output '=== [6] text_train 模块的进程终止审计（P1-1：模块只�
 foreach ($h in $exitHits) { Write-Output ("  [exit] {0}" -f $h) }
 Write-Output ("  TERMINATING-CALLS: {0}   (baseline 0)" -f $exitHits.Count)
 if ($exitHits.Count -gt 0) {
-    Write-Output "  [GATE] FAIL — text_train 的循环/恢复/断点模块与入口不得直接终止进程（std::exit / EX_EXIT / EX_UNWRAP）；请改 Result 上抛（EX_TRY / EX_TRY_MSG / EX_FAIL）。"
+    Write-Output "  [GATE] FAIL — text_train 的循环/恢复/断点模块与入口不得直接终止进程（std::exit / EX_EXIT / EX_UNWRAP / EX_FATAL / EX_ASSERT_ALWAYS）；请改 Result 上抛（EX_TRY / EX_TRY_MSG / EX_FAIL）。"
     exit 1
 }
 Write-Output "  [GATE] PASS — 无终止调用（CLI 参数解析层是唯一例外：cli/text_train_config.hpp）。"

@@ -3,6 +3,8 @@ import urllib.request
 import re
 import os
 
+from download_common import OUT_DIR
+
 # (URL, 文件名)
 BOOKS = [
     ("https://www.gutenberg.org/cache/epub/84/pg84.txt",   "frankenstein.txt"),
@@ -17,8 +19,8 @@ BOOKS = [
     ("https://www.gutenberg.org/cache/epub/345/pg345.txt",   "dracula.txt"),
 ]
 
-RAW_DIR = os.path.join(os.path.dirname(__file__), "datasets", "books")
-OUT_FILE = os.path.join(os.path.dirname(__file__), "dataset.txt")
+RAW_DIR = os.path.join(OUT_DIR, "books")
+OUT_FILE = os.path.join(OUT_DIR, "books_dataset.txt")
 
 GUTENBERG_START = re.compile(
     r"\*\*\*\s*START OF TH[IE]S? PROJECT GUTENBERG EBOOK.*?\*\*\*",
@@ -29,6 +31,14 @@ GUTENBERG_END = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+
+def normalize_text(text: str) -> str:
+    """去制表符/回车、去空行、统一小写（缓存读到与刚下载走同一条路）。"""
+    text = re.sub(r"[\t\r]+", " ", text)
+    text = re.sub(r"\n{2,}", "\n", text)
+    return text.strip().lower()
+
+
 def strip_gutenberg(text: str) -> str:
     m_start = GUTENBERG_START.search(text)
     m_end = GUTENBERG_END.search(text)
@@ -36,20 +46,15 @@ def strip_gutenberg(text: str) -> str:
         text = text[m_start.end():m_end.start()]
     elif m_start:
         text = text[m_start.end():]
-    # 去掉制表符/回车，去掉所有空行
-    text = re.sub(r"[\t\r]+", " ", text)
-    text = re.sub(r"\n{2,}", "\n", text)
-    return text.strip().lower()
+    return normalize_text(text)
+
 
 def download_book(url: str, filename: str) -> str | None:
     filepath = os.path.join(RAW_DIR, filename)
     if os.path.exists(filepath):
         print(f"  [跳过] {filename} 已存在")
         with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            text = f.read()
-        text = re.sub(r"[\t\r]+", " ", text)
-        text = re.sub(r"\n{2,}", "\n", text)
-        return text.strip().lower()
+            return normalize_text(f.read())
     print(f"  [下载] {filename} ...")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -59,9 +64,10 @@ def download_book(url: str, filename: str) -> str | None:
         with open(filepath, "w", encoding="utf-8") as f:
             f.write(cleaned)
         return cleaned
-    except Exception as e:
+    except (OSError, ValueError) as e:
         print(f"  [失败] {filename}: {e}")
         return None
+
 
 def main():
     os.makedirs(RAW_DIR, exist_ok=True)
@@ -77,6 +83,7 @@ def main():
         f.write(combined)
     print(f"\n合并完成: {OUT_FILE}")
     print(f"总计 {len(combined):,} 字符, {len(combined.split()):,} 词")
+
 
 if __name__ == "__main__":
     main()

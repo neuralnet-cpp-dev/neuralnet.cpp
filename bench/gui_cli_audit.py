@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 import subprocess
 import sys
@@ -87,9 +88,24 @@ def exe_path(exe: str) -> Path:
     return ROOT / "build" / f"{exe}.exe"
 
 
+def _exe_env() -> dict[str, str]:
+    """子进程环境：把引擎库目录（.so/.dll 所在）前置到 PATH。
+
+    引擎 .so 化后产物落在 `build/engine/`（ctest 同样 prepend 该目录）。不注入时
+    Windows 上子进程以 0xC0000135 起不来，`--help` 无输出会被误判成「帮助里缺选项」。
+    """
+    env = os.environ.copy()
+    roots = [ROOT / "build"] + [p for p in (ROOT / "build").glob("*") if p.is_dir()]
+    lib_dirs = [str(r / "engine") for r in roots if (r / "engine").is_dir()]
+    if lib_dirs:
+        env["PATH"] = os.pathsep.join(lib_dirs) + os.pathsep + env.get("PATH", "")
+    return env
+
+
 def cli_help_flags(exe: str) -> set[str]:
     out = subprocess.run([str(exe_path(exe)), "--help"],
-                         capture_output=True, text=True, errors="replace")
+                         capture_output=True, text=True, errors="replace",
+                         env=_exe_env())
     flags = set(FLAG_RE.findall(out.stdout + out.stderr))
     return flags - {"--help"}
 
@@ -296,7 +312,7 @@ def cli_optimizer_names(exe: str) -> list[str]:
     if not path.exists():
         return []
     out = subprocess.run([str(path), "--help"], capture_output=True,
-                         text=True, errors="replace")
+                         text=True, errors="replace", env=_exe_env())
     flat = re.sub(r"\s+", "", out.stdout + out.stderr)
     m = OPTIMIZER_LIST_RE.search(flat)
     return m.group(1).split("/") if m else []

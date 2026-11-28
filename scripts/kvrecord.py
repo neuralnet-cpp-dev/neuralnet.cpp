@@ -224,9 +224,6 @@ class KVRecord:
                 out += _U64.pack(child_size)
                 out += cls._serialize_v2_blob(v._fields, cursor + 8)
             cursor += 8 + cls._value_size(t, v)
-        assert cursor == addrs[-1] + 8 + cls._value_size(fields[-1][1], fields[-1][2]) + (
-            0 if fields else 0
-        ) or True  # 游标终值诊断（不强制）
         return bytes(out)
 
     # ── 解析（版本自举）──────────────────────────────────────────────
@@ -295,8 +292,7 @@ class KVRecord:
             if len(value) % 8 != 0:
                 raise KVRecordError(f"字段 '{key}' 值长度错误")
             n = len(value) // 8
-            return (key, type_, list(_U64.unpack_from(value, 0) for _ in range(n)) if False
-                    else [_U64.unpack_from(value, i * 8)[0] for i in range(n)])
+            return (key, type_, [_U64.unpack_from(value, i * 8)[0] for i in range(n)])
         # 未知类型：跳过（向前兼容）
         return None
 

@@ -1,10 +1,13 @@
 # Replace bare Result/Error inside namespace nn(...) with exstl:: qualified names.
+# 用法：python tools/fix_bare_result.py [仓库根]
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
-MAIN = Path(r"C:\Users\ethan\Codes\neuralnet.cpp")
+_POSARGS = [a for a in sys.argv[1:] if not a.startswith("-")]
+MAIN = Path(_POSARGS[0]).resolve() if _POSARGS else Path(__file__).resolve().parents[1]
 ROOTS = [
     MAIN / "include",
     MAIN / "src",
@@ -72,6 +75,7 @@ def transform(text: str, path: Path | None = None) -> str:
 def iter_files():
     for root in ROOTS:
         if not root.is_dir():
+            print(f"skip (missing): {root}")
             continue
         for p in root.rglob("*"):
             if not p.is_file() or p.suffix.lower() not in TEXT:
@@ -82,6 +86,7 @@ def iter_files():
 
 
 def main():
+    dry_run = "--dry-run" in sys.argv
     changed = 0
     scanned = 0
     for p in iter_files():
@@ -93,9 +98,10 @@ def main():
             scanned += 1
             new = transform(raw, p)
             if new != raw:
-                p.write_text(new, encoding="utf-8", newline="\n")
+                if not dry_run:
+                    p.write_text(new, encoding="utf-8", newline="\n")
                 changed += 1
-    print(f"scanned {scanned}, changed {changed}")
+    print(f"scanned {scanned}, {'would change' if dry_run else 'changed'} {changed} (root {MAIN})")
 
 
 if __name__ == "__main__":

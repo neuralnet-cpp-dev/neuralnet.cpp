@@ -51,6 +51,32 @@ class Metric:
     timestamp: Optional[float] = None
 
 
+@dataclass(frozen=True)
+class ArgSpec:
+    """一条 "kwargs 键 → 命令行参数" 的声明（控制器 argv 的唯一真源）。
+
+    每个控制器把自己的 `ARG_TABLE` 写成 `ArgSpec` 列表，`_format_args` 统一按表
+    展开——新增参数只加一行，不必再手改任何 if 链（与 gui.py 的声明式 `Field`
+    表同构：那边声明 "UI 行 → 参数键"，这里声明 "参数键 → CLI 旗标"）。
+
+    kind 的四种形态：
+      value    : 键在 kwargs 里就发 `[flag, 值]`；`flag=None` 表示位置参数（只发值）
+      switch   : 值为真才发 `[flag]`（纯开关，不带值）
+      bool_str : 键存在即发 `[flag, "true"/"false"]`（CLI 收字面量的带值选项）
+      repeat   : 值是可迭代，逐项发 `[flag, 值]`
+
+    互斥组（`group` + `suppressed_by_group`）：同组**第一个**值为真的 switch
+    生效时，组内其余 switch 与所有 `suppressed_by_group` 项一律不发 ——
+    精度预设 `--t1_58` / `--f16` 与逐槽 `--precision-*` 的互斥语义（预设 =
+    整份 profile，见 include/neuralnet.cpp/precision.hpp）。
+    """
+    key: str
+    flag: Optional[str] = None
+    kind: str = "value"
+    group: Optional[str] = None
+    suppressed_by_group: bool = False
+
+
 # ── 多轮对话记录（P0-5 尾项，2026-10-16）──────────────────────────────────
 # 与 CLI 的 `--system` 默认值同源（见 src/text_infer.cpp 的 InferConfig）。
 DEFAULT_SYSTEM_PROMPT = "你是一个有用的AI助手。"
@@ -311,19 +337,62 @@ class CLIController(ABC):
         cmd.extend(self._format_args(**kwargs))
         return cmd
     
-    @abstractmethod
+    # 参数表：子类声明 (kwargs 键 → CLI 旗标)，基类 _format_args 按表展开
+    ARG_TABLE: Tuple[ArgSpec, ...] = ()
+
     def _format_args(self, **kwargs) -> List[str]:
-        """
-        格式化参数为命令行参数列表
-        
+        """按 ARG_TABLE 展开命令行参数列表
+
         Args:
             **kwargs: 参数键值对
-            
+
         Returns:
-            参数列表
+            参数列表（次序 = ARG_TABLE 声明次序）
         """
-        pass
-    
+        # 首遍：哪些互斥组已有为真的预设开关生效（用于抑制逐槽字段；
+        # 与声明次序无关，表里逐槽字段排在开关之前同样正确）
+        active_groups = {
+            spec.group for spec in self.ARG_TABLE
+            if spec.kind == "switch" and spec.group is not None
+            and kwargs.get(spec.key, False)
+        }
+
+        args: List[str] = []
+        emitted_groups = set()
+        for spec in self.ARG_TABLE:
+            if spec.kind == "switch":
+                if not kwargs.get(spec.key, False):
+                    continue
+                if spec.group is not None:
+                    if spec.group in emitted_groups:
+                        continue
+                    emitted_groups.add(spec.group)
+                args.append(spec.flag)
+                continue
+
+            if spec.suppressed_by_group and spec.group in active_groups:
+                continue
+
+            if spec.kind == "repeat":
+                for item in kwargs.get(spec.key) or []:
+                    args.extend([spec.flag, self._format_arg_value(item)])
+                continue
+
+            if spec.key not in kwargs:
+                continue
+
+            value = kwargs[spec.key]
+            if spec.kind == "bool_str":
+                text = ("true" if value else "false") if isinstance(value, bool) \
+                    else str(value)
+            else:
+                text = self._format_arg_value(value)
+            if spec.flag is None:
+                args.append(text)          # 位置参数
+            else:
+                args.extend([spec.flag, text])
+        return args
+
     def _format_arg_value(self, value: Any) -> str:
         """格式化单个参数值为字符串"""
         if isinstance(value, bool):
@@ -332,16 +401,7 @@ class CLIController(ABC):
             return ",".join(str(v) for v in value)
         else:
             return str(value)
-    
-    def _should_add_arg(self, key: str, value: Any) -> bool:
-        """判断是否应该添加这个参数"""
-        # 跳过None值和空字符串
-        if value is None:
-            return False
-        if isinstance(value, str) and value == "":
-            return False
-        return True
-    
+
     def _reader_thread(self, stream, is_error: bool = False):
         """读取流的线程函数"""
         try:
@@ -575,134 +635,50 @@ class MnistTrainController(CLIController):
     def default_executable_name(self) -> str:
         return "mnist_train"
     
-    def _format_args(self, **kwargs) -> List[str]:
-        """格式化MNIST训练参数"""
-        args = []
-        
-        # 架构选择
-        if "arch" in kwargs:
-            args.extend(["--arch", self._format_arg_value(kwargs["arch"])])
-        
-        # 数据集路径
-        if "dataset" in kwargs:
-            args.extend(["--dataset", self._format_arg_value(kwargs["dataset"])])
-        
-        # 保存路径
-        if "save" in kwargs:
-            args.extend(["--save", self._format_arg_value(kwargs["save"])])
-        
-        # 恢复路径
-        if "resume" in kwargs:
-            args.extend(["--resume", self._format_arg_value(kwargs["resume"])])
-        
-        # 训练参数
-        if "epochs" in kwargs:
-            args.extend(["--epochs", self._format_arg_value(kwargs["epochs"])])
-        
-        if "lr" in kwargs:
-            args.extend(["--lr", self._format_arg_value(kwargs["lr"])])
-        
-        if "batch_size" in kwargs:
-            args.extend(["--batch-size", self._format_arg_value(kwargs["batch_size"])])
-        
-        if "optimizer" in kwargs:
-            args.extend(["--optimizer", self._format_arg_value(kwargs["optimizer"])])
-        
-        if "weight_decay" in kwargs:
-            args.extend(["--weight-decay", self._format_arg_value(kwargs["weight_decay"])])
-        
-        # 设备选择
-        if kwargs.get("gpu", False):
-            args.append("--gpu")
-        
-        # 其他参数
-        if "max_samples" in kwargs:
-            args.extend(["--max-samples", self._format_arg_value(kwargs["max_samples"])])
-        
-        if "shuffle_steps" in kwargs:
-            # CLI 取 true/false 字面量（--shuffle-steps 是带值选项，不是开关标志）；
-            # 同时兼容调用方直接传 bool。
-            v = kwargs["shuffle_steps"]
-            if isinstance(v, bool):
-                v = "true" if v else "false"
-            args.extend(["--shuffle-steps", self._format_arg_value(v)])
-        
-        # MLP专用参数
-        if "layer_dims" in kwargs:
-            args.extend(["--layer-dims", self._format_arg_value(kwargs["layer_dims"])])
+    ARG_TABLE: Tuple[ArgSpec, ...] = (
+        ArgSpec("arch", "--arch"),
+        ArgSpec("dataset", "--dataset"),
+        ArgSpec("save", "--save"),
+        ArgSpec("resume", "--resume"),
+        ArgSpec("epochs", "--epochs"),
+        ArgSpec("lr", "--lr"),
+        ArgSpec("batch_size", "--batch-size"),
+        ArgSpec("optimizer", "--optimizer"),
+        ArgSpec("weight_decay", "--weight-decay"),
+        ArgSpec("gpu", "--gpu", kind="switch"),
+        ArgSpec("max_samples", "--max-samples"),
+        # --shuffle-steps 是带值选项（true/false 字面量），不是开关
+        ArgSpec("shuffle_steps", "--shuffle-steps", kind="bool_str"),
+        ArgSpec("layer_dims", "--layer-dims"),
+        ArgSpec("norm", "--norm"),
+        ArgSpec("norm_place", "--norm-place"),
+        ArgSpec("d_model", "--d-model"),
+        ArgSpec("num_heads", "--num-heads"),
+        ArgSpec("num_layers", "--num-layers"),
+        ArgSpec("d_ff", "--d-ff"),
+        ArgSpec("patch_size", "--patch-size"),
+        ArgSpec("eval_samples", "--eval-samples"),
+        ArgSpec("cnn_channels", "--cnn-channels"),
+        ArgSpec("cnn_kernels", "--cnn-kernels"),
+        ArgSpec("cnn_pool", "--cnn-pool"),
+        ArgSpec("cnn_fc", "--cnn-fc"),
+        # 混合精度：预设开关与逐槽覆盖互斥（选预设即整份 profile）
+        ArgSpec("t1_58", "--t1_58", kind="switch", group="precision_preset"),
+        ArgSpec("f16", "--f16", kind="switch", group="precision_preset"),
+        ArgSpec("precision_param", "--precision-param",
+                group="precision_preset", suppressed_by_group=True),
+        ArgSpec("precision_compute", "--precision-compute",
+                group="precision_preset", suppressed_by_group=True),
+        ArgSpec("precision_stable", "--precision-stable",
+                group="precision_preset", suppressed_by_group=True),
+        ArgSpec("precision_optimizer", "--precision-optimizer",
+                group="precision_preset", suppressed_by_group=True),
+        ArgSpec("lr_schedule", "--lr-schedule"),
+        ArgSpec("warmup_epochs", "--warmup-epochs"),
+        ArgSpec("min_lr", "--min-lr"),
+        ArgSpec("lr_per_epoch", "--lr-per-epoch"),
+    )
 
-        if "norm" in kwargs:
-            args.extend(["--norm", self._format_arg_value(kwargs["norm"])])
-
-        if "norm_place" in kwargs:
-            args.extend(["--norm-place", self._format_arg_value(kwargs["norm_place"])])
-        
-        # Transformer专用参数
-        if "d_model" in kwargs:
-            args.extend(["--d-model", self._format_arg_value(kwargs["d_model"])])
-        
-        if "num_heads" in kwargs:
-            args.extend(["--num-heads", self._format_arg_value(kwargs["num_heads"])])
-        
-        if "num_layers" in kwargs:
-            args.extend(["--num-layers", self._format_arg_value(kwargs["num_layers"])])
-        
-        if "d_ff" in kwargs:
-            args.extend(["--d-ff", self._format_arg_value(kwargs["d_ff"])])
-        
-        if "patch_size" in kwargs:
-            args.extend(["--patch-size", self._format_arg_value(kwargs["patch_size"])])
-        
-        if "eval_samples" in kwargs:
-            args.extend(["--eval-samples", self._format_arg_value(kwargs["eval_samples"])])
-        
-        # CNN专用参数 (LeNet-5 风格)
-        if "cnn_channels" in kwargs:
-            args.extend(["--cnn-channels", self._format_arg_value(kwargs["cnn_channels"])])
-        
-        if "cnn_kernels" in kwargs:
-            args.extend(["--cnn-kernels", self._format_arg_value(kwargs["cnn_kernels"])])
-        
-        if "cnn_pool" in kwargs:
-            args.extend(["--cnn-pool", self._format_arg_value(kwargs["cnn_pool"])])
-        
-        if "cnn_fc" in kwargs:
-            args.extend(["--cnn-fc", self._format_arg_value(kwargs["cnn_fc"])])
-        
-        # 振荡检测（--osc-*）**已从 CLI 移除**：mnist_train 帮助曾声明这三个选项，
-        # 但解析分支与实现均不存在（传入即"未知参数"退出）。详见 docs/history/history.md。
-        
-        # 混合精度
-        # 预设：t1_58（三值权重 + f16 存储）与 f16（f16 存储）各是一个 flag；
-        # 预设与逐字段覆盖互斥（选预设即整份 profile，见 precision.hpp）。
-        if kwargs.get("t1_58", False):
-            args.append("--t1_58")
-        elif kwargs.get("f16", False):
-            args.append("--f16")
-        else:
-            if "precision_param" in kwargs:
-                args.extend(["--precision-param", self._format_arg_value(kwargs["precision_param"])])
-            if "precision_compute" in kwargs:
-                args.extend(["--precision-compute", self._format_arg_value(kwargs["precision_compute"])])
-            if "precision_stable" in kwargs:
-                args.extend(["--precision-stable", self._format_arg_value(kwargs["precision_stable"])])
-            if "precision_optimizer" in kwargs:
-                args.extend(["--precision-optimizer", self._format_arg_value(kwargs["precision_optimizer"])])
-
-        # 学习率调度
-        if "lr_schedule" in kwargs:
-            args.extend(["--lr-schedule", self._format_arg_value(kwargs["lr_schedule"])])
-        
-        if "warmup_epochs" in kwargs:
-            args.extend(["--warmup-epochs", self._format_arg_value(kwargs["warmup_epochs"])])
-        
-        if "min_lr" in kwargs:
-            args.extend(["--min-lr", self._format_arg_value(kwargs["min_lr"])])
-        
-        if "lr_per_epoch" in kwargs:
-            args.extend(["--lr-per-epoch", self._format_arg_value(kwargs["lr_per_epoch"])])
-        
-        return args
     
     def _parse_metric(self, line: str) -> Optional[Union[Metric, List[Metric]]]:
         """解析MNIST训练输出的指标"""
@@ -755,31 +731,14 @@ class MnistInferController(CLIController):
     def default_executable_name(self) -> str:
         return "mnist_infer"
     
-    def _format_args(self, **kwargs) -> List[str]:
-        """格式化MNIST推理参数"""
-        args = []
-        
-        # 输入文件或目录（第一个位置参数）
-        if "input" in kwargs:
-            args.append(self._format_arg_value(kwargs["input"]))
-        
-        # 模型路径
-        if "model" in kwargs:
-            args.extend(["--model", self._format_arg_value(kwargs["model"])])
-        
-        # 显示前k个预测
-        if "topk" in kwargs:
-            args.extend(["--topk", self._format_arg_value(kwargs["topk"])])
-        
-        # 显示像素
-        if kwargs.get("show_pixels", False):
-            args.append("--show-pixels")
-        
-        # 设备选择
-        if kwargs.get("gpu", False):
-            args.append("--gpu")
-        
-        return args
+    ARG_TABLE: Tuple[ArgSpec, ...] = (
+        ArgSpec("input"),                       # 位置参数：输入文件或目录
+        ArgSpec("model", "--model"),
+        ArgSpec("topk", "--topk"),
+        ArgSpec("show_pixels", "--show-pixels", kind="switch"),
+        ArgSpec("gpu", "--gpu", kind="switch"),
+    )
+
     
     def _parse_metric(self, line: str) -> Optional[Union[Metric, List[Metric]]]:
         """解析MNIST推理输出的指标"""
@@ -787,7 +746,6 @@ class MnistInferController(CLIController):
         pred_match = re.search(r'Prediction:\s*(\d+)\s*\(confidence:\s*([\d.]+)\)', line)
         if pred_match:
             digit = int(pred_match.group(1))
-            confidence = float(pred_match.group(2))
             return Metric(
                 name="prediction",
                 value=digit,
@@ -812,35 +770,16 @@ class TokenizerTrainController(CLIController):
     def default_executable_name(self) -> str:
         return "tokenizer_train"
     
-    def _format_args(self, **kwargs) -> List[str]:
-        """格式化分词器训练参数"""
-        args = []
-        
-        # 训练文本文件（第一个位置参数）
-        if "text_file" in kwargs:
-            args.append(self._format_arg_value(kwargs["text_file"]))
-        
-        # 分词器类型
-        if "tokenizer" in kwargs:
-            args.extend(["--tokenizer", self._format_arg_value(kwargs["tokenizer"])])
-        
-        # 输出路径
-        if "output" in kwargs:
-            args.extend(["--output", self._format_arg_value(kwargs["output"])])
-        
-        # 词表大小
-        if "vocab_size" in kwargs:
-            args.extend(["--vocab-size", self._format_arg_value(kwargs["vocab_size"])])
-        
-        # 最小频率
-        if "min_freq" in kwargs:
-            args.extend(["--min-freq", self._format_arg_value(kwargs["min_freq"])])
-        
+    ARG_TABLE: Tuple[ArgSpec, ...] = (
+        ArgSpec("text_file"),                   # 位置参数：训练文本文件
+        ArgSpec("tokenizer", "--tokenizer"),
+        ArgSpec("output", "--output"),
+        ArgSpec("vocab_size", "--vocab-size"),
+        ArgSpec("min_freq", "--min-freq"),
         # 预分词并行线程数（0=自动, 1=顺序, >1=指定）
-        if "threads" in kwargs:
-            args.extend(["--threads", self._format_arg_value(kwargs["threads"])])
-        
-        return args
+        ArgSpec("threads", "--threads"),
+    )
+
     
     def _parse_metric(self, line: str) -> Optional[Union[Metric, List[Metric]]]:
         """解析分词器训练输出的指标"""
@@ -884,47 +823,20 @@ class TokenizerInferController(CLIController):
     def default_executable_name(self) -> str:
         return "tokenizer_infer"
     
-    def _format_args(self, **kwargs) -> List[str]:
-        """格式化分词器推理参数"""
-        args = []
-        
-        # 词表路径
-        if "vocab" in kwargs:
-            args.extend(["--vocab", self._format_arg_value(kwargs["vocab"])])
-        
-        # 编码文本
-        if "encode" in kwargs:
-            args.extend(["--encode", self._format_arg_value(kwargs["encode"])])
-        
-        # 解码文本
-        if "decode" in kwargs:
-            args.extend(["--decode", self._format_arg_value(kwargs["decode"])])
-        
-        # 编码文件
-        if "encode_file" in kwargs:
-            args.extend(["--encode-file", self._format_arg_value(kwargs["encode_file"])])
-        
+    ARG_TABLE: Tuple[ArgSpec, ...] = (
+        ArgSpec("vocab", "--vocab"),
+        ArgSpec("encode", "--encode"),
+        ArgSpec("decode", "--decode"),
+        ArgSpec("encode_file", "--encode-file"),
         # 位置参数：直接给文本文件即统计每行 token 数（配合 --top）
-        if "text_file" in kwargs:
-            args.append(self._format_arg_value(kwargs["text_file"]))
-        
-        # 最长行排行榜行数
-        if "top" in kwargs:
-            args.extend(["--top", self._format_arg_value(kwargs["top"])])
-        
+        ArgSpec("text_file"),
+        ArgSpec("top", "--top"),
         # encode 并行度（0=自动, 1=顺序, >1=指定；保序并行，输出与顺序执行逐字节一致）
-        if "threads" in kwargs:
-            args.extend(["--threads", self._format_arg_value(kwargs["threads"])])
-        
-        # 交互模式
-        if kwargs.get("interactive", False):
-            args.append("--interactive")
-        
-        # 显示字节
-        if kwargs.get("show_bytes", False):
-            args.append("--show-bytes")
-        
-        return args
+        ArgSpec("threads", "--threads"),
+        ArgSpec("interactive", "--interactive", kind="switch"),
+        ArgSpec("show_bytes", "--show-bytes", kind="switch"),
+    )
+
     
     def _parse_metric(self, line: str) -> Optional[Union[Metric, List[Metric]]]:
         """解析分词器推理输出的指标"""
@@ -950,7 +862,6 @@ class GptTrainController(CLIController):
     - 多种优化器
     - 学习率调度
     - GPU(Vulkan)加速
-    - TDR防护
     - Checkpoint管理
     """
     
@@ -958,158 +869,65 @@ class GptTrainController(CLIController):
     def default_executable_name(self) -> str:
         return "text_train"
     
-    def _format_args(self, **kwargs) -> List[str]:
-        """格式化GPT训练参数"""
-        args = []
-        
-        # 数据集文件（第一个位置参数，.nndataset；词表/掩码/test 子集随数据集）
-        if "text_file" in kwargs:
-            args.append(self._format_arg_value(kwargs["text_file"]))
-        
-        # 保存路径
-        if "save" in kwargs:
-            args.extend(["--save", self._format_arg_value(kwargs["save"])])
-        
-        # 恢复路径（--resume-epoch / --resume-step 需配合 --resume）
-        if "resume" in kwargs:
-            args.extend(["--resume", self._format_arg_value(kwargs["resume"])])
-        
-        if "resume_epoch" in kwargs:
-            args.extend(["--resume-epoch", self._format_arg_value(kwargs["resume_epoch"])])
-        
-        if "resume_step" in kwargs:
-            args.extend(["--resume-step", self._format_arg_value(kwargs["resume_step"])])
-
-        # 训练参数
-        if "epochs" in kwargs:
-            args.extend(["--epochs", self._format_arg_value(kwargs["epochs"])])
-        
-        if "lr" in kwargs:
-            args.extend(["--lr", self._format_arg_value(kwargs["lr"])])
-        
-        if "batch_size" in kwargs:
-            args.extend(["--batch-size", self._format_arg_value(kwargs["batch_size"])])
-        
-        if "accum_steps" in kwargs:
-            args.extend(["--accum-steps", self._format_arg_value(kwargs["accum_steps"])])
-        
-        if "seq_len" in kwargs:
-            args.extend(["--seq-len", self._format_arg_value(kwargs["seq_len"])])
-        
-        if "stride" in kwargs:
-            args.extend(["--stride", self._format_arg_value(kwargs["stride"])])
-        
-        if "optimizer" in kwargs:
-            args.extend(["--optimizer", self._format_arg_value(kwargs["optimizer"])])
-        
-        if "weight_decay" in kwargs:
-            args.extend(["--weight-decay", self._format_arg_value(kwargs["weight_decay"])])
-        
+    ARG_TABLE: Tuple[ArgSpec, ...] = (
+        # 位置参数：数据集文件（.nndataset；词表/掩码/test 子集随数据集）
+        ArgSpec("text_file"),
+        ArgSpec("save", "--save"),
+        # --resume-epoch / --resume-step 需配合 --resume
+        ArgSpec("resume", "--resume"),
+        ArgSpec("resume_epoch", "--resume-epoch"),
+        ArgSpec("resume_step", "--resume-step"),
+        ArgSpec("epochs", "--epochs"),
+        ArgSpec("lr", "--lr"),
+        ArgSpec("batch_size", "--batch-size"),
+        ArgSpec("accum_steps", "--accum-steps"),
+        ArgSpec("seq_len", "--seq-len"),
+        ArgSpec("stride", "--stride"),
+        ArgSpec("optimizer", "--optimizer"),
+        ArgSpec("weight_decay", "--weight-decay"),
         # Adam/AdamW 动量衰减（sgd/muon 忽略；LLM 预训练常取 beta2=0.95）
-        if "beta1" in kwargs:
-            args.extend(["--beta1", self._format_arg_value(kwargs["beta1"])])
-        
-        if "beta2" in kwargs:
-            args.extend(["--beta2", self._format_arg_value(kwargs["beta2"])])
-        
-        # 模型参数
-        if "d_model" in kwargs:
-            args.extend(["--d-model", self._format_arg_value(kwargs["d_model"])])
-        
-        if "num_heads" in kwargs:
-            args.extend(["--num-heads", self._format_arg_value(kwargs["num_heads"])])
-        
-        if "num_layers" in kwargs:
-            args.extend(["--num-layers", self._format_arg_value(kwargs["num_layers"])])
-        
-        if "d_ff" in kwargs:
-            args.extend(["--d-ff", self._format_arg_value(kwargs["d_ff"])])
-        
-        # 设备选择
-        if kwargs.get("gpu", False):
-            args.append("--gpu")
-        
-        # 位置编码
-        if "positional_encoding" in kwargs:
-            args.extend(["--positional-encoding", self._format_arg_value(kwargs["positional_encoding"])])
-        
-        # 激活函数
-        if "activation" in kwargs:
-            args.extend(["--activation", self._format_arg_value(kwargs["activation"])])
-        
-        # 归一化
-        if "norm" in kwargs:
-            args.extend(["--norm", self._format_arg_value(kwargs["norm"])])
-        
-        # 模型架构（gpt / rapt；zipt(AttnZip) 已移除）
-        if "model" in kwargs:
-            args.extend(["--model", self._format_arg_value(kwargs["model"])])
-        
-        # 日志和保存间隔
-        if "log_interval" in kwargs:
-            args.extend(["--log-interval", self._format_arg_value(kwargs["log_interval"])])
-        
-        if "save_interval" in kwargs:
-            args.extend(["--save-interval", self._format_arg_value(kwargs["save_interval"])])
-        
+        ArgSpec("beta1", "--beta1"),
+        ArgSpec("beta2", "--beta2"),
+        ArgSpec("d_model", "--d-model"),
+        ArgSpec("num_heads", "--num-heads"),
+        ArgSpec("num_layers", "--num-layers"),
+        ArgSpec("d_ff", "--d-ff"),
+        ArgSpec("gpu", "--gpu", kind="switch"),
+        ArgSpec("positional_encoding", "--positional-encoding"),
+        ArgSpec("activation", "--activation"),
+        ArgSpec("norm", "--norm"),
+        # 模型架构（gpt / rapt）
+        ArgSpec("model", "--model"),
+        ArgSpec("log_interval", "--log-interval"),
+        ArgSpec("save_interval", "--save-interval"),
         # 最大训练步数（0/缺省 = 不限；吞吐实测 / 分段跑）
-        if "max_steps" in kwargs:
-            args.extend(["--max-steps", self._format_arg_value(kwargs["max_steps"])])
-        
-        # 梯度日志
-        if kwargs.get("grad_log", False):
-            args.append("--grad-log")
-        
-        # Batch录制粒度
-        if "flush_interval" in kwargs:
-            args.extend(["--flush-interval", self._format_arg_value(kwargs["flush_interval"])])
-        
+        ArgSpec("max_steps", "--max-steps"),
+        ArgSpec("grad_log", "--grad-log", kind="switch"),
+        ArgSpec("flush_interval", "--flush-interval"),
         # 梯度检查点（激活重计算 L1）：每 N 个 Transformer block 重算一次
-        if "checkpoint_every" in kwargs:
-            args.extend(["--checkpoint-every", self._format_arg_value(kwargs["checkpoint_every"])])
-
+        ArgSpec("checkpoint_every", "--checkpoint-every"),
         # activation offload（L1-offload）：把激活搬 host-visible
         # （可与 checkpoint 混合：checkpoint 块重算、其余块 offload；仅 GPU 有效）
-        if kwargs.get("activation_offload", False):
-            args.append("--activation-offload")
+        ArgSpec("activation_offload", "--activation-offload", kind="switch"),
+        # 混合精度：预设开关与逐槽覆盖互斥（选预设即整份 profile）
+        ArgSpec("t1_58", "--t1_58", kind="switch", group="precision_preset"),
+        ArgSpec("f16", "--f16", kind="switch", group="precision_preset"),
+        ArgSpec("precision_param", "--precision-param",
+                group="precision_preset", suppressed_by_group=True),
+        ArgSpec("precision_compute", "--precision-compute",
+                group="precision_preset", suppressed_by_group=True),
+        ArgSpec("precision_stable", "--precision-stable",
+                group="precision_preset", suppressed_by_group=True),
+        ArgSpec("precision_optimizer", "--precision-optimizer",
+                group="precision_preset", suppressed_by_group=True),
+        ArgSpec("lr_schedule", "--lr-schedule"),
+        ArgSpec("warmup_epochs", "--warmup-epochs"),
+        ArgSpec("warmup_steps", "--warmup-steps"),
+        ArgSpec("min_lr", "--min-lr"),
+        ArgSpec("lr_per_epoch", "--lr-per-epoch"),
+        ArgSpec("max_norm", "--max-norm"),
+    )
 
-        # 混合精度
-        # 预设：t1_58（三值权重 + f16 存储）与 f16（f16 存储）各是一个 flag；
-        # 预设与逐字段覆盖互斥（选预设即整份 profile，见 precision.hpp）。
-        if kwargs.get("t1_58", False):
-            args.append("--t1_58")
-        elif kwargs.get("f16", False):
-            args.append("--f16")
-        else:
-            if "precision_param" in kwargs:
-                args.extend(["--precision-param", self._format_arg_value(kwargs["precision_param"])])
-            if "precision_compute" in kwargs:
-                args.extend(["--precision-compute", self._format_arg_value(kwargs["precision_compute"])])
-            if "precision_stable" in kwargs:
-                args.extend(["--precision-stable", self._format_arg_value(kwargs["precision_stable"])])
-            if "precision_optimizer" in kwargs:
-                args.extend(["--precision-optimizer", self._format_arg_value(kwargs["precision_optimizer"])])
-
-        # 学习率调度
-        if "lr_schedule" in kwargs:
-            args.extend(["--lr-schedule", self._format_arg_value(kwargs["lr_schedule"])])
-        
-        if "warmup_epochs" in kwargs:
-            args.extend(["--warmup-epochs", self._format_arg_value(kwargs["warmup_epochs"])])
-        
-        if "warmup_steps" in kwargs:
-            args.extend(["--warmup-steps", self._format_arg_value(kwargs["warmup_steps"])])
-        
-        if "min_lr" in kwargs:
-            args.extend(["--min-lr", self._format_arg_value(kwargs["min_lr"])])
-        
-        if "lr_per_epoch" in kwargs:
-            args.extend(["--lr-per-epoch", self._format_arg_value(kwargs["lr_per_epoch"])])
-        
-        if "max_norm" in kwargs:
-            args.extend(["--max-norm", self._format_arg_value(kwargs["max_norm"])])
-        
-        return args
     
     def _parse_metric(self, line: str) -> Optional[Union[Metric, List[Metric]]]:
         """解析GPT训练输出的指标"""
@@ -1189,74 +1007,29 @@ class GptInferController(CLIController):
     def default_executable_name(self) -> str:
         return "text_infer"
     
-    def _format_args(self, **kwargs) -> List[str]:
-        """格式化GPT推理参数"""
-        args = []
-        
-        # 模型路径
-        if "model" in kwargs:
-            args.extend(["--model", self._format_arg_value(kwargs["model"])])
-        
-        # 词表路径
-        if "vocab" in kwargs:
-            args.extend(["--vocab", self._format_arg_value(kwargs["vocab"])])
-        
-        # 提示文本
-        if "prompt" in kwargs:
-            args.extend(["--prompt", self._format_arg_value(kwargs["prompt"])])
+    ARG_TABLE: Tuple[ArgSpec, ...] = (
+        ArgSpec("model", "--model"),
+        ArgSpec("vocab", "--vocab"),
+        ArgSpec("prompt", "--prompt"),
+        # 多轮对话：turns = ["user:…", "assistant:…", …]（交替）→ 逐个 --turn；
+        # reply_out = 本轮回复落盘路径（GUI 靠它取回复，不解析日志）；
+        # system = 对话模板的系统提示
+        ArgSpec("turns", "--turn", kind="repeat"),
+        ArgSpec("reply_out", "--reply-out"),
+        ArgSpec("system", "--system"),
+        ArgSpec("interactive", "--interactive", kind="switch"),
+        ArgSpec("max_tokens", "--max-tokens"),
+        ArgSpec("temperature", "--temperature"),
+        # 采样截断：top-k / top-p / 重复惩罚 / 种子
+        ArgSpec("top_k", "--top-k"),
+        ArgSpec("top_p", "--top-p"),
+        ArgSpec("repeat_penalty", "--repeat-penalty"),
+        ArgSpec("repeat_window", "--repeat-window"),
+        ArgSpec("seed", "--seed"),
+        ArgSpec("gpu", "--gpu", kind="switch"),
+        ArgSpec("show_tokens", "--show-tokens", kind="switch"),
+    )
 
-        # 多轮对话（P0-5 尾项）：
-        #   turns      = ["user:…", "assistant:…", …]（交替）→ 逐个 --turn
-        #   reply_out  = 本轮回复落盘路径（GUI 靠它取回复，不解析日志）
-        #   system     = 对话模板的系统提示（--system）
-        for turn in kwargs.get("turns", None) or []:
-            args.extend(["--turn", self._format_arg_value(turn)])
-
-        if "reply_out" in kwargs:
-            args.extend(["--reply-out", self._format_arg_value(kwargs["reply_out"])])
-
-        if "system" in kwargs:
-            args.extend(["--system", self._format_arg_value(kwargs["system"])])
-
-        # 交互模式
-        if kwargs.get("interactive", False):
-            args.append("--interactive")
-        
-        # 最大生成token数
-        if "max_tokens" in kwargs:
-            args.extend(["--max-tokens", self._format_arg_value(kwargs["max_tokens"])])
-        
-        # 温度
-        if "temperature" in kwargs:
-            args.extend(["--temperature", self._format_arg_value(kwargs["temperature"])])
-
-        # 采样截断（P0-5）：top-k / top-p / 重复惩罚 / 种子
-        if "top_k" in kwargs:
-            args.extend(["--top-k", self._format_arg_value(kwargs["top_k"])])
-
-        if "top_p" in kwargs:
-            args.extend(["--top-p", self._format_arg_value(kwargs["top_p"])])
-
-        if "repeat_penalty" in kwargs:
-            args.extend(["--repeat-penalty",
-                         self._format_arg_value(kwargs["repeat_penalty"])])
-
-        if "repeat_window" in kwargs:
-            args.extend(["--repeat-window",
-                         self._format_arg_value(kwargs["repeat_window"])])
-
-        if "seed" in kwargs:
-            args.extend(["--seed", self._format_arg_value(kwargs["seed"])])
-        
-        # 设备选择
-        if kwargs.get("gpu", False):
-            args.append("--gpu")
-        
-        # 显示token
-        if kwargs.get("show_tokens", False):
-            args.append("--show-tokens")
-        
-        return args
     
     def _parse_metric(self, line: str) -> Optional[Union[Metric, List[Metric]]]:
         """解析GPT推理输出的指标"""

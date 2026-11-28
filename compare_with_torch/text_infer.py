@@ -25,6 +25,7 @@ from tokenizer import (
     CharBPEAdapter,
     load_tokenizer_from_file,
     load_tokenizer_from_string,
+    load_charbpe_from_file,
     load_charbpe_from_string,
 )
 from model import GPTModel
@@ -42,7 +43,8 @@ def parse_args():
     parser.add_argument("--interactive", action="store_true", help="交互式生成模式")
     parser.add_argument("--max-tokens", type=int, default=200, help="最大生成 token 数")
     parser.add_argument(
-        "--temperature", type=float, default=1.0, help="温度参数 (0=贪心, 1.0=贪心)"
+        "--temperature", type=float, default=1.0,
+        help="温度参数 (0=贪心, >0=采样且按该系数缩放 logits；1.0=不缩放)",
     )
     parser.add_argument(
         "--device",

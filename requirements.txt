@@ -1,6 +1,12 @@
+# GUI / 数据脚本 / PyTorch 对拍脚本的运行依赖。
+# 钉版口径：GUI 与数据侧的包钉 `==`（界面与数据格式对版本敏感，需可复现）；
+# 重依赖 / 可选项给下界（torch 的精确版本取决于用户环境的 CUDA/ABI 选型）。
 numpy>=2.5.0
 customtkinter==6.0.0
 pillow==12.3.0
 openai==2.48.0
 Markdown==3.10.2
 datasets==5.0.1
+tqdm>=4.67.0
+tokenizers>=0.22.0
+torch>=2.9.0

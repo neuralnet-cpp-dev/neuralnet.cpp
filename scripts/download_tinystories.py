@@ -23,8 +23,7 @@ import re
 import sys
 import time
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-OUT_DIR = os.path.join(SCRIPT_DIR, "datasets")
+from download_common import OUT_DIR
 
 DEFAULT_TARGET_MB = 60          # 目标语料体积（足够 10M 模型快速演示）
 MIN_LEN = 60                    # 过短故事丢弃（噪声）
@@ -90,8 +89,11 @@ def main() -> int:
 
             try:
                 text = clean(item["text"])
-            except Exception:
+            except (KeyError, TypeError, AttributeError) as e:
+                # 坏样本跳过，但要可观测（否则只剩一个 skipped 计数）
                 skipped += 1
+                if skipped % 20 == 0:
+                    print(f"  [跳过] 样本清洗失败 {e.__class__.__name__}: {e}")
                 continue
 
             if len(text) < MIN_LEN:

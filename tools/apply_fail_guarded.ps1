@@ -1,7 +1,7 @@
 # apply_fail_guarded.ps1 — 守卫 + Error 源：if (<cond>) return std::unexpected(Error{"..."});
 #   → if (<cond>) EX_FAIL("...");
 # EX_FAIL 含 return，接在 if() 后等价。cond 保留原样（!w_.valid() 等）。
-# 排除 core_assert.hpp（宏定义体，不能改）。
+# 排除 exstl 的宏/助手定义体（error_macros.hpp / assert.hpp / errors.hpp），不能改。
 param([switch]$DryRun)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -11,7 +11,7 @@ foreach ($r in @('include', 'src', 'tools', 'examples', 'bench')) {
     $dir = Join-Path $root $r
     if (-not (Test-Path $dir)) { continue }
     foreach ($f in (Get-ChildItem $dir -Recurse -Include *.hpp, *.cpp -File)) {
-        if ($f.Name -eq 'core_assert.hpp') { continue }   # 宏定义体，排除
+        if ($f.Name -in @('error_macros.hpp', 'assert.hpp', 'errors.hpp')) { continue }   # 宏/助手定义体，排除
         $orig = [System.IO.File]::ReadAllText($f.FullName)
         if ($orig -notmatch 'if\s*\(.*\)\s*return\s+std::unexpected\(\s*(?:nn::)?Error') { continue }
         $script:n = 0

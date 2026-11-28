@@ -1,6 +1,6 @@
 # ── apply_nn_exit.ps1 — B 批迁移：src/ 手写「失败即退出」样板 → EX_EXIT ──────
 #
-# 目标形态（铁律 #1 宏族；见 include/neuralnet.cpp/core_errors.hpp）：
+# 目标形态（铁律 #1 宏族；真源 exstl/include/exstl/error_macros.hpp）：
 #     if (!x) { std::cerr << "ctx" << x.error().message << "\n"; return 1; }
 #   → EX_EXIT(x, 1, "ctx")
 #     if (!x) return 1;

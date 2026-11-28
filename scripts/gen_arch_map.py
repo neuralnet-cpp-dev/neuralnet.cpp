@@ -175,7 +175,6 @@ def main():
         if not fs:
             continue
         loc = sum(len(f.read_text(encoding='utf-8', errors='replace').splitlines()) for f in fs)
-        rep = ", ".join(sorted(fs, key=lambda x: -len(open(x, errors='replace').readlines()))[0].stem for _ in [0]) if False else ""
         tops = sorted(fs, key=lambda f: -len(f.read_text(encoding='utf-8', errors='replace').splitlines()))[:3]
         w(f"| {g} | {len(fs)} | {loc:,} | {', '.join(t.name for t in tops)} |")
     w("")

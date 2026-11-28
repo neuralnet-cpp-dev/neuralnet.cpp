@@ -62,17 +62,11 @@ def seg_h2d():
 
 t_h2d = ev_time(lambda: seg_h2d())
 
-def seg_fwd():
-    global xb, yb, mb
-    return model(xb, targets=yb, loss_mask=mb)
-
 # forward 计时（含 CE）
 def fwd_only():
     with torch.no_grad():
         model(xb)
 t_fwd_noloss = ev_time(fwd_only)
-
-_, loss0 = model(xb, targets=yb, loss_mask=mb)
 
 def seg_fwdloss():
     _, l = model(xb, targets=yb, loss_mask=mb)

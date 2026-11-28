@@ -7,8 +7,9 @@
 #               # 普通函数按大括号配对判定；单行语句删 1 行。
 #   "replace":  [ { "file", "pattern", "replacement", "note" } ... ]
 #               # .NET 正则全文替换；要求至少命中 1 次（否则报错中止）。
-#   "include":  [ { "file", "text", "note" } ... ]
+#   "include":  [ { "file", "text", "note"[, "sentinel"] } ... ]
 #               # 在文件最后一个 #include 行之后插入 text（多行原文）。
+#               # "sentinel" = 「已存在则跳过」的哨兵文本；缺省取 text 第一条非空行。
 # }
 # 所有阶段：先全量断言，任一失败 = 整体中止不写盘。-DryRun 只打印计划。
 param([Parameter(Mandatory)][string]$SpecPath, [switch]$DryRun)
@@ -104,7 +105,13 @@ if ($spec.include) {
     foreach ($inc in $spec.include) {
         $p = Resolve-Path2 $inc.file
         $lines = [IO.File]::ReadAllLines($p)
-        if (($lines -join "`n").Contains('test_common.hpp')) { Write-Host ("[skip] {0}: 已含 test_common" -f (Split-Path $p -Leaf)); continue }
+        # 幂等守卫：哨兵由 spec 提供（"sentinel"），缺省 = 插入文本的第一条非空行——
+        # 同一 include 重跑即被识别，不重复插入。
+        $sentinel = if ($inc.sentinel) { [string]$inc.sentinel } else {
+            [string](([string]$inc.text -split "`n") | Where-Object { $_.Trim() } | Select-Object -First 1) }
+        if ($sentinel -and ($lines -join "`n").Contains($sentinel)) {
+            Write-Host ("[skip] {0}: 已含哨兵 '{1}'" -f (Split-Path $p -Leaf), $sentinel); continue
+        }
         $last = -1
         for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^\s*#include\s') { $last = $i } }
         if ($last -lt 0) { throw "${p}: 找不到任何 #include 行" }

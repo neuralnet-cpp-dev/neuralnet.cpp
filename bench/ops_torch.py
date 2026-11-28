@@ -10,8 +10,8 @@
 #   matmul_at    A(k,m)^T @ B(k,n)        — a 存 (k,m)，transA
 #   batched      (B,m,k) bmm (B,k,n)      — layer_bench: a=(batch*m,k), b=(batch*k,n)
 #   add          a += b                   — in-place, 3N 字节
-#   exp          c = exp(a)               — 出点, 2N 字节
-#   broadcast_col  a += row(1,n)          — in-place, 2N+n
+#   exp          c = exp(a)               — 出点, 2N 字节（**仅 torch 侧**：layer_bench 无此算子）
+#   broadcast_col  a += row(1,n)          — in-place, 2N+n（**仅 torch 侧**：同上）
 #   row_reduce   sum(dim=1) → (m,)        — N+m 字节（记账与 layer_bench 一致）
 #   col_reduce   sum(dim=0) → (n,)        — N+n 字节
 #   transpose    c = a^T（物化）           — 2N 字节
@@ -77,12 +77,6 @@ def main():
     dev_name = torch.cuda.get_device_name(0)
     print(f"=== ops_torch (torch CUDA, {dev_name}, fp32) ===")
 
-    results = []
-
-    def report(r):
-        print(f"  {r['op']:<16}: {r['ms_str']}")
-        results.append(r)
-
     # ── 形状组（与 layer_bench 调用参数一致，见 bench/run_ops.ps1）────────
     # 组1: 方阵1024（matmul 系 + 小逐元素）
     # 组2: 方阵2048
@@ -124,6 +118,8 @@ def main():
 
         cases.append((f"{prefix}add_inplace[{m}x{n}]", s2,
                       lambda c: c["a"].add_(c["b"]), 3.0 * N * 4, False))
+        # exp / broadcast_col 仅 torch 侧有：layer_bench 的 op_registry() 已无这两个算子，
+        # 这两行不参与 nn/torch 配对（见 bench/run_ops.ps1 的形状组注释）。
         cases.append((f"{prefix}elementwise_exp[{m}x{n}]", s1,
                       lambda c: c["a"].exp(), 2.0 * N * 4, False))
         cases.append((f"{prefix}broadcast_col[{m}x{n}]", srow,
@@ -176,7 +172,6 @@ def main():
         out_all.append({"op": name, "rounds_ms": rounds, "best_ms": best,
                         "unit": unit, "value": val, "work": work,
                         "is_flops": is_flops})
-        results.clear()
 
     if args.out:
         os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
