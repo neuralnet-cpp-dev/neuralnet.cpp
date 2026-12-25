@@ -6706,3 +6706,33 @@ DSL 完成（与 AdamWQuant 逐位一致）；参数更新用重建值 m̂ = sm�
   GptSpec.arch_layout）、`compute_layer_gpt.hpp`（逐层建块 + leader 索引 +
   generate/检查点）、`domain_gpt.hpp`（GptConfig.arch_layout / 工厂）、
   `cli/text_train_config.hpp`（--arch-layout 解析与组合校验）、`src/cla_test.cpp`。
+
+# GUI 模型架构编辑器（拖拽排层 / 多头优化 / 实时预估，2026-12-25）
+
+- 类型：GUI 能力扩展（架构可组合性的可视化入口）
+- 背景：`--arch-layout` 与 `--cla-group` 落地后，手写 `own:4,share,...` 对用户
+  不友好；本面板把逐层排布变成"看得见、拖得动、有即时反馈"的编辑行为，
+  并把"不同方案优劣"变成角落实时数字（不训练也能看出代价）。
+- 交互（无第三方 DnD 依赖，纯 Canvas 鼠标事件）：
+  · 点击层块 = own（自持 K/V，可配 GQA 头数）↔ share（CLA 复用最近 own 层的 K/V）；
+    首层禁止 share（无可共享来源，点击给出提示）。
+  · 右键 own 层 = 循环 GQA 头数（全部头 → H/2 → H/4 …，只取整除项）。
+  · 按住层块上下拖动 = 重排层序（share 链随顺序变化），拖动时画插入线。
+  · 悬停层块 = 角标说明（own/share 语义、GQA 分组、当前头数）。
+  · 顶部形状控件（层数/d_model/heads/d_ff/seq/位置编码/FFN 激活/权重存储）+
+    「示例：CLA 2:1」/「全部 own」预设；「应用到 GPT 训练页」把形状 +
+    `--arch-layout` 写回该页字段（再点训练按钮即生效）。
+- 实时预估（右侧角标，随任何编辑刷新）：层数 own/share 分解、参数量（含嵌入与
+  FFN）、每 token KV 字节（按权重存储 f32/f16）、8 GiB 显存可容上下文 token 数、
+  每 token 前向 FLOPs（近似口径：注意力项 + 投影 + FFN，seq 线性项按当前 seq）。
+  口径是**解析估算**（非实测），用途是方案间相对比较。
+- 门禁：`bench/gui_cli_audit.py` 七节全 PASS（新字段 cla_group/arch_layout 进
+  声明式表与 Controller ARG_TABLE；arch_layout 空串不发；禁列集合与 CLI 对齐）；
+  无头冒烟覆盖控件构建、点击/右键/预设/应用/预估文本（临时脚本，未入库）。
+- 端到端验证（构建目录临时数据，未入库）：tokenizer_train → dataset_gen →
+  `text_train --arch-layout "own:0,share,own:0,share"` 2 步 loss 5.88→5.84 →
+  存 .nnmodel → `text_infer` 载入生成 8 token 正常。
+- 已知边界：预估不含激活/临时张量（只算权重+KV+FLOPs 近似）；面板只编辑
+  GPT 架构的"K/V 归属 + GQA + 位置编码 + FFN 激活"，尚无层类型（线性/滑窗）。
+- 关键文件：`gui.py`（ArchEditorTab / GptTrainTab.apply_arch / 字段表）、
+  `cli_controllers.py`（cla_group / arch_layout 两条 ArgSpec）。

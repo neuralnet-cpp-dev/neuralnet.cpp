@@ -25,6 +25,7 @@ import math
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Callable, Optional, Dict, Any, List, Tuple
+import tkinter as tk
 from tkinter import filedialog, messagebox
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
@@ -1811,6 +1812,9 @@ class GptTrainTab(TabBase):
             _o("activation", "FFN 激活", ACTIVATION_OPTIONS, "gelu"),
             _o("norm_type", "归一化层", GPT_NORM_OPTIONS, "layernorm", arg="norm"),
             _o("model_type", "模型架构", GPT_MODEL_OPTIONS, "gpt", arg="model"),
+            # CLA / 自定义逐层排布（「架构编辑器」页写入；空 = 经典同构）
+            _i("cla_group", "CLA 分组 (1=关)", "1", emit="always"),
+            _e("arch_layout", "逐层排布 (own:N,share,...)", ""),
             _sep("── GPU 保护 ──"),
             _i("flush_interval", "flush 间隔", "1", emit="always"),
             _i("checkpoint_every", "梯度检查点间隔", "0", emit="always"),
@@ -1854,6 +1858,25 @@ class GptTrainTab(TabBase):
         name = Path(args.get("save", "gpt_model.nnmodel")).stem or "gpt_run"
         return {"format_version": 1, "name": name, "task": "gpt",
                 "device": dev, "data": data, "hyperparameters": args}
+
+    def apply_arch(self, payload: dict) -> None:
+        """「架构编辑器」页 → 本页：把形状/位置编码/逐层排布写回控件。
+
+        payload 的键与 fields() 一致（字符串值）；只写本页存在的键。
+        """
+        for key, value in payload.items():
+            w = self._w.get(key)
+            if w is None:
+                continue
+            try:
+                if isinstance(w, (ctk.CTkOptionMenu,)):
+                    w.set(value)
+                else:
+                    w.delete(0, "end")
+                    w.insert(0, value)
+            except Exception:  # 控件类型不匹配时忽略该键（不打断应用流程）
+                pass
+        self._apply_groups()
 
     def _field_active(self, f: Field) -> bool:
         if f.group == "ckpt_resume":
@@ -2042,6 +2065,358 @@ class GptInferTab(TabBase):
 
 
 # ================================================================
+#  模型架构编辑器（CTA 面板：拖拽排层 / 多头优化 / 位置编码 / 实时预估）
+# ================================================================
+ARCH_POS_OPTIONS = ("learned", "sinusoidal", "alibi", "rope")
+ARCH_ACT_OPTIONS = ("gelu", "swiglu", "relu2")
+ARCH_LAYER_COLORS = {"own": "#1f4e79", "share": "#2d6a4f"}
+
+
+class ArchEditorTab(ctk.CTkFrame):
+    """可视化模型架构编辑器。
+
+    交互：
+      · 点击层块 = 在 own（自持 K/V，可配 GQA）/ share（复用最近 own 层的 K/V，
+        CLA 跨层共享）之间切换；首层不能 share。
+      · 右键层块 = 循环该 own 层的 GQA KV 头数（全部头 → H/2 → H/4 …）。
+      · 鼠标按住层块上下拖动 = 重排层顺序（share 链随顺序变化）。
+      · 悬停层块 = 角标提示该层语义；右侧实时显示预估（参数量 / 每 token KV /
+        指定显存可容上下文 / 每 token 计算量）。
+      · 「应用到训练页」把形状 + 位置编码 + 逐层排布（--arch-layout）写回 GPT 训练页。
+    """
+
+    BLOCK_H = 34
+    BLOCK_GAP = 4
+    LEFT = 14
+
+    def __init__(self, master, on_apply=None):
+        super().__init__(master, fg_color="transparent")
+        self.on_apply = on_apply
+        self.layers = [{"share": False, "kv": 0} for _ in range(4)]
+        self._drag_from = None
+        self._drag_y = 0
+        self._hover_idx = None
+        self._tip = None
+        self._stat_res = None
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_columnconfigure(1, weight=0)
+        self.grid_rowconfigure(2, weight=1)
+
+        # ── 顶部：形状/位置编码/精度 ──
+        top = ctk.CTkFrame(self, fg_color="transparent")
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(6, 4))
+        self.vars = {
+            "num_layers": ctk.StringVar(value="4"),
+            "d_model": ctk.StringVar(value="128"),
+            "num_heads": ctk.StringVar(value="4"),
+            "d_ff": ctk.StringVar(value="512"),
+            "seq_len": ctk.StringVar(value="256"),
+            "positional_encoding": ctk.StringVar(value="learned"),
+            "activation": ctk.StringVar(value="gelu"),
+            "precision": ctk.StringVar(value="f16"),
+        }
+        def _entry(col, key, label, width=64):
+            ctk.CTkLabel(top, text=label).grid(row=0, column=col, padx=(10, 2))
+            e = ctk.CTkEntry(top, textvariable=self.vars[key], width=width)
+            e.grid(row=0, column=col + 1)
+            self.vars[key].trace_add("write", lambda *a: self._on_shape_change())
+            return e
+        _entry(0, "num_layers", "层数")
+        _entry(2, "d_model", "d_model")
+        _entry(4, "num_heads", "heads")
+        _entry(6, "d_ff", "d_ff")
+        _entry(8, "seq_len", "seq")
+        ctk.CTkLabel(top, text="位置编码").grid(row=0, column=10, padx=(10, 2))
+        ctk.CTkOptionMenu(top, values=list(ARCH_POS_OPTIONS),
+                          variable=self.vars["positional_encoding"],
+                          command=lambda *a: self._on_shape_change()
+                          ).grid(row=0, column=11)
+        ctk.CTkLabel(top, text="FFN 激活").grid(row=0, column=12, padx=(10, 2))
+        ctk.CTkOptionMenu(top, values=list(ARCH_ACT_OPTIONS),
+                          variable=self.vars["activation"],
+                          command=lambda *a: self._on_shape_change()
+                          ).grid(row=0, column=13)
+        ctk.CTkLabel(top, text="权重存储").grid(row=0, column=14, padx=(10, 2))
+        ctk.CTkOptionMenu(top, values=["f32", "f16"],
+                          variable=self.vars["precision"],
+                          command=lambda *a: self._update_stats()
+                          ).grid(row=0, column=15)
+
+        # ── 中部：层块画布 ──
+        self.canvas = tk.Canvas(self, bg="#141414", highlightthickness=0, width=520)
+        self.canvas.grid(row=2, column=0, sticky="nsew", padx=(8, 4), pady=4)
+        self.canvas.bind("<Button-1>", self._on_click)
+        self.canvas.bind("<Button-3>", self._on_right_click)
+        self.canvas.bind("<ButtonPress-1>", self._on_press, add="+")
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release, add="+")
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Leave>", lambda e: self._hide_tip())
+
+        # ── 右侧：实时预估 ──
+        side = ctk.CTkFrame(self)
+        side.grid(row=2, column=1, sticky="nsew", padx=(4, 8), pady=4)
+        ctk.CTkLabel(side, text="📊 实时预估", font=("", 15, "bold")).pack(pady=(10, 4))
+        self.stat_lbl = ctk.CTkLabel(side, text="—", justify="left", anchor="w",
+                                     font=("Consolas", 12))
+        self.stat_lbl.pack(fill="x", padx=10)
+        ctk.CTkLabel(side, text="拖拽重排 · 点击 own/share\n右键循环 GQA 头数\n悬停看说明",
+                     text_color="#888", justify="left").pack(side="bottom", pady=10)
+
+        # ── 底部按钮 ──
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.grid(row=3, column=0, columnspan=2, sticky="ew", pady=6)
+        ctk.CTkButton(bar, text="应用到 GPT 训练页", command=self._apply).pack(side="left",
+                                                                             padx=10)
+        ctk.CTkButton(bar, text="示例：CLA 2:1", command=self._preset_cla21,
+                      fg_color="#2d6a4f").pack(side="left", padx=6)
+        ctk.CTkButton(bar, text="全部 own", command=self._preset_all_own,
+                      fg_color="#555").pack(side="left", padx=6)
+        self.hint = ctk.CTkLabel(bar, text="", text_color="#888")
+        self.hint.pack(side="left", padx=10)
+
+        self._redraw()
+        self._update_stats()
+
+    # ── 形状/层数 ─────────────────────────────────────────────────
+    def _num(self, key, fallback):
+        try:
+            v = int(self.vars[key].get())
+            return v if v > 0 else fallback
+        except (ValueError, TypeError):
+            return fallback
+
+    def _on_shape_change(self):
+        n = self._num("num_layers", len(self.layers))
+        n = max(1, min(n, 64))
+        while len(self.layers) < n:
+            self.layers.append({"share": False, "kv": 0})
+        del self.layers[n:]
+        self._sanitize()
+        self._redraw()
+        self._update_stats()
+
+    def _sanitize(self):
+        heads = self._num("num_heads", 4)
+        for entry in self.layers:
+            if entry["kv"] and (heads % entry["kv"] != 0 or entry["kv"] > heads):
+                entry["kv"] = 0
+        if self.layers:
+            self.layers[0]["share"] = False
+
+    # ── 绘制 ─────────────────────────────────────────────────────
+    def _leader_of(self, idx):
+        for j in range(idx - 1, -1, -1):
+            if not self.layers[j]["share"]:
+                return j
+        return None
+
+    def _redraw(self):
+        c = self.canvas
+        c.delete("all")
+        heads = self._num("num_heads", 4)
+        for i, entry in enumerate(self.layers):
+            y0 = 8 + i * (self.BLOCK_H + self.BLOCK_GAP)
+            y1 = y0 + self.BLOCK_H
+            kind = "share" if entry["share"] else "own"
+            c.create_rectangle(self.LEFT, y0, self.LEFT + 470, y1,
+                               fill=ARCH_LAYER_COLORS[kind], outline="#666")
+            if entry["share"]:
+                leader = self._leader_of(i)
+                desc = f"L{i}   share → L{leader} 的 K/V（CLA，无独立 KV cache）"
+            else:
+                kv = entry["kv"] or heads
+                tag = "MHA" if kv == heads else f"GQA {kv}/{heads}"
+                desc = f"L{i}   own · {tag}（自持 K/V + cache）"
+            c.create_text(self.LEFT + 12, (y0 + y1) / 2, text=desc, anchor="w",
+                          fill="white", font=("Consolas", 12))
+            # 拖动时画插入线
+        if self._drag_from is not None:
+            slot = self._slot_at(self._drag_y)
+            ly = 8 + slot * (self.BLOCK_H + self.BLOCK_GAP) - self.BLOCK_GAP / 2
+            c.create_line(self.LEFT, ly, self.LEFT + 470, ly, fill="#ffd166", width=3)
+
+    def _slot_at(self, y):
+        n = len(self.layers)
+        step = self.BLOCK_H + self.BLOCK_GAP
+        return max(0, min(n, int(round((y - 8) / step))))
+
+    def _idx_at(self, y):
+        step = self.BLOCK_H + self.BLOCK_GAP
+        for i in range(len(self.layers)):
+            y0 = 8 + i * step
+            if y0 <= y <= y0 + self.BLOCK_H:
+                return i
+        return None
+
+    # ── 交互 ─────────────────────────────────────────────────────
+    def _on_press(self, event):
+        self._drag_from = self._idx_at(event.y)
+        self._drag_y = event.y
+
+    def _on_drag(self, event):
+        self._drag_y = event.y
+        self._redraw()
+
+    def _on_release(self, event):
+        src = self._drag_from
+        self._drag_from = None
+        if src is None:
+            return
+        dst = self._slot_at(event.y)
+        if dst > src:
+            dst -= 1
+        if dst != src:
+            self.layers.insert(dst, self.layers.pop(src))
+            self._sanitize()
+        self._redraw()
+        self._update_stats()
+
+    def _on_click(self, event):
+        idx = self._idx_at(event.y)
+        if idx is None:
+            return
+        if idx == 0:
+            self.hint.configure(text="首层必须 own（没有可共享的 K/V 来源）")
+            return
+        self.layers[idx]["share"] = not self.layers[idx]["share"]
+        self.hint.configure(text="")
+        self._redraw()
+        self._update_stats()
+
+    def _on_right_click(self, event):
+        idx = self._idx_at(event.y)
+        if idx is None or self.layers[idx]["share"]:
+            return
+        heads = self._num("num_heads", 4)
+        options = [0]
+        k = heads // 2
+        while k >= 1:
+            if heads % k == 0 and k not in options:
+                options.append(k)
+            k //= 2
+        cur = self.layers[idx]["kv"]
+        nxt = options[(options.index(cur) + 1) % len(options)] if cur in options else 0
+        self.layers[idx]["kv"] = nxt
+        self._redraw()
+        self._update_stats()
+
+    def _on_motion(self, event):
+        idx = self._idx_at(event.y)
+        if idx == self._hover_idx:
+            return
+        self._hover_idx = idx
+        self._hide_tip()
+        if idx is None:
+            return
+        entry = self.layers[idx]
+        heads = self._num("num_heads", 4)
+        if entry["share"]:
+            text = (f"L{idx}：CLA 共享层\n把 K/V 复用最近 own 层（L{self._leader_of(idx)}）——\n"
+                    "省一组 K/V 投影 + 整层 KV cache。\n点击切回 own。")
+        else:
+            kv = entry["kv"] or heads
+            text = (f"L{idx}：自持 K/V 层\nKV 头数 {kv}/{heads}"
+                    + ("（MHA）" if kv == heads else "（GQA 分组共享）")
+                    + "。\n右键循环头数；点击切换为 share（CLA）。")
+        self._tip = tk.Toplevel(self)
+        self._tip.wm_overrideredirect(True)
+        self._tip.wm_geometry(f"+{event.x_root + 16}+{event.y_root + 12}")
+        ctk.CTkLabel(self._tip, text=text, justify="left", fg_color="#333",
+                     corner_radius=6).pack()
+
+    def _hide_tip(self):
+        if self._tip is not None:
+            self._tip.destroy()
+            self._tip = None
+
+    # ── 预估 ─────────────────────────────────────────────────────
+    def _update_stats(self):
+        d = self._num("d_model", 128)
+        h = self._num("num_heads", 4)
+        d_ff = self._num("d_ff", 512)
+        seq = self._num("seq_len", 256)
+        dk = max(1, d // h)
+        bpe = 4 if self.vars["precision"].get() == "f32" else 2  # 权重/KV 每元素字节
+
+        kv_per_tok = 0
+        own_layers = 0
+        params = 0
+        for entry in self.layers:
+            if entry["share"]:
+                kv_heads = 0
+            else:
+                own_layers += 1
+                kv_heads = entry["kv"] or h
+                kv_per_tok += 2 * kv_heads * dk * bpe       # K + V
+                params += 2 * d * d + 2 * d                     # Q、O（w+b）
+                params += 2 * (d * kv_heads * dk + kv_heads * dk)  # K、V
+            params += 2 * d * d_ff + d_ff + 2 * d_ff * d + d    # SwiGLU/gelu FFN
+        emb = 2 * 32768 * d  # 词表 32k 的嵌入（in+out，未 tie）
+        params += emb
+        # 每 token 计算量（近似，前向）：注意力 4·seq·d（QK + AV）+ 投影 8·d²·own 部分
+        # + FFN 6·d·d_ff（门控 3 个矩阵 ×2）
+        flops = 0
+        for entry in self.layers:
+            own = not entry["share"]
+            flops += 4 * seq * d * (1 if own else 1)  # 注意力对每个 query 一样（共享也计算相同 Q·K）
+            flops += 8 * d * d
+            flops += 6 * d * d_ff
+        ctx8g = int((8 * 1024 ** 3) / kv_per_tok) if kv_per_tok else 0
+        lines = [
+            f"层数      {len(self.layers)}（own {own_layers} / share "
+            f"{len(self.layers) - own_layers}）",
+            f"参数量    ≈ {params / 1e6:.2f} M",
+            f"KV/token  {kv_per_tok / 1024:.1f} KB/层总（或逐层累计）",
+            f"8 GiB 可容 ≈ {ctx8g:,} tokens",
+            f"前向/token ≈ {flops / 1e9:.2f} GFLOPs @ seq {seq}",
+            "",
+            "提示：share 层越多，KV 越小、长上下文越省；",
+            "     但每层表达能力下降，常见配比 2:1 ~ 4:1。",
+        ]
+        self.stat_lbl.configure(text="\n".join(lines))
+
+    # ── 预设与导出 ───────────────────────────────────────────────
+    def _preset_cla21(self):
+        n = self._num("num_layers", 4)
+        self.layers = [{"share": (i % 2 == 1), "kv": 0} for i in range(n)]
+        self._sanitize()
+        self._redraw()
+        self._update_stats()
+
+    def _preset_all_own(self):
+        for entry in self.layers:
+            entry["share"] = False
+        self._redraw()
+        self._update_stats()
+
+    def _layout_text(self):
+        parts = []
+        for entry in self.layers:
+            parts.append("share" if entry["share"] else f"own:{entry['kv']}")
+        return ",".join(parts)
+
+    def _apply(self):
+        if self.on_apply is None:
+            self.hint.configure(text="没有可应用的训练页")
+            return
+        payload = {
+            "num_layers": str(len(self.layers)),
+            "d_model": self.vars["d_model"].get(),
+            "num_heads": self.vars["num_heads"].get(),
+            "d_ff": self.vars["d_ff"].get(),
+            "seq_len": self.vars["seq_len"].get(),
+            "positional_encoding": self.vars["positional_encoding"].get(),
+            "activation": self.vars["activation"].get(),
+            "arch_layout": self._layout_text(),
+            "cla_group": "1",
+        }
+        self.on_apply(payload)
+        self.hint.configure(text=f"已应用到「GPT 训练」：{payload['arch_layout']}")
+
+
+# ================================================================
 #  主窗口
 # ================================================================
 class NeuralNetApp(ctk.CTk):
@@ -2072,9 +2447,14 @@ class NeuralNetApp(ctk.CTk):
             ("GPT 训练",   GptTrainTab),
             ("GPT 推理",   GptInferTab),
         ]
+        self._tab_instances = {}
         for name, cls in tabs:
             tab = self.tabview.add(name)
-            cls(tab)
+            self._tab_instances[name] = cls(tab)
+        # 架构编辑器（拖拽排层 + 多头优化 + 实时预估）：应用目标 = GPT 训练页
+        arch_parent = self.tabview.add("架构编辑器")
+        self._tab_instances["架构编辑器"] = ArchEditorTab(
+            arch_parent, on_apply=self._tab_instances["GPT 训练"].apply_arch)
 
     def on_closing(self):
         self.destroy()
