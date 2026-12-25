@@ -2076,10 +2076,11 @@ class ArchEditorTab(ctk.CTkFrame):
     """可视化模型架构编辑器。
 
     交互：
-      · 点击层块 = 在 own（自持 K/V，可配 GQA）/ share（复用最近 own 层的 K/V，
-        CLA 跨层共享）之间切换；首层不能 share。
-      · 右键层块 = 循环该 own 层的 GQA KV 头数（全部头 → H/2 → H/4 …）。
-      · 鼠标按住层块上下拖动 = 重排层顺序（share 链随顺序变化）。
+      · **左键按住拖动层块 = 重排层顺序**（只做拖动，不触发任何切换；share 链随
+        顺序变化）。单击不动 = 无操作。
+      · **右键层块 = 打开该层的设置弹窗**：注意力机制（当前只有因果全注意力）/
+        KV 复用（自持 own ↔ 复用最近 own 层 CLA）/ 多头优化（GQA KV 头数）。
+        首层的"CLA 复用"与 share 层的 GQA 项按语义禁用。
       · 悬停层块 = 角标提示该层语义；右侧实时显示预估（参数量 / 每 token KV /
         指定显存可容上下文 / 每 token 计算量）。
       · 「应用到训练页」把形状 + 位置编码 + 逐层排布（--arch-layout）写回 GPT 训练页。
@@ -2097,7 +2098,7 @@ class ArchEditorTab(ctk.CTkFrame):
         self._drag_y = 0
         self._hover_idx = None
         self._tip = None
-        self._stat_res = None
+        self._layer_menu = None
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_columnconfigure(1, weight=0)
@@ -2161,7 +2162,7 @@ class ArchEditorTab(ctk.CTkFrame):
         self.stat_lbl = ctk.CTkLabel(side, text="—", justify="left", anchor="w",
                                      font=("Consolas", 12))
         self.stat_lbl.pack(fill="x", padx=10)
-        ctk.CTkLabel(side, text="拖拽重排 · 点击 own/share\n右键循环 GQA 头数\n悬停看说明",
+        ctk.CTkLabel(side, text="左键拖动 = 重排层序\n右键层块 = 层设置（KV 复用 / GQA）\n悬停 = 说明",
                      text_color="#888", justify="left").pack(side="bottom", pady=10)
 
         # ── 底部按钮 ──
@@ -2178,6 +2179,9 @@ class ArchEditorTab(ctk.CTkFrame):
 
         self._redraw()
         self._update_stats()
+        # 与 TabBase 同一约定：ctk 组件不会自动铺满 tabview.add() 的容器，
+        # 必须显式 pack —— 漏掉时页面区域全空（无控件、无报错）。
+        self.pack(fill="both", expand=True)
 
     # ── 形状/层数 ─────────────────────────────────────────────────
     def _num(self, key, fallback):
@@ -2252,8 +2256,10 @@ class ArchEditorTab(ctk.CTkFrame):
 
     # ── 交互 ─────────────────────────────────────────────────────
     def _on_press(self, event):
+        # 左键只用于拖动重排：记录源块与起点（单击不动 = 不改变任何设置）
         self._drag_from = self._idx_at(event.y)
         self._drag_y = event.y
+        self.hint.configure(text="")
 
     def _on_drag(self, event):
         self._drag_y = event.y
@@ -2274,33 +2280,72 @@ class ArchEditorTab(ctk.CTkFrame):
         self._update_stats()
 
     def _on_click(self, event):
+        # 左键不再切换 own/share（避免与拖动抢手势）——切换在右键设置弹窗里
+        pass
+
+    def _on_right_click(self, event):
+        """右键 = 打开该层的设置弹窗（注意力机制 / KV 复用 / GQA 头数）。
+
+        与左键拖动解耦：左键只负责重排，本弹窗是唯一修改层设置的入口。
+        """
         idx = self._idx_at(event.y)
         if idx is None:
             return
-        if idx == 0:
-            self.hint.configure(text="首层必须 own（没有可共享的 K/V 来源）")
-            return
-        self.layers[idx]["share"] = not self.layers[idx]["share"]
+        self._hide_tip()
         self.hint.configure(text="")
-        self._redraw()
-        self._update_stats()
-
-    def _on_right_click(self, event):
-        idx = self._idx_at(event.y)
-        if idx is None or self.layers[idx]["share"]:
-            return
+        entry = self.layers[idx]
         heads = self._num("num_heads", 4)
-        options = [0]
-        k = heads // 2
-        while k >= 1:
-            if heads % k == 0 and k not in options:
-                options.append(k)
-            k //= 2
-        cur = self.layers[idx]["kv"]
-        nxt = options[(options.index(cur) + 1) % len(options)] if cur in options else 0
-        self.layers[idx]["kv"] = nxt
-        self._redraw()
-        self._update_stats()
+        leader = self._leader_of(idx)
+
+        menu = tk.Menu(self, tearoff=0, bg="#1e1e1e", fg="#dddddd",
+                       activebackground="#2f5f99", activeforeground="#ffffff",
+                       disabledforeground="#888888", bd=1)
+        menu.add_command(label=f"  L{idx} 层设置  ", state="disabled")
+        menu.add_separator()
+
+        # ── 注意力机制（当前只有因果全注意力；更多种类随层类型表扩展）──
+        mech = tk.IntVar(value=1)
+        menu.add_radiobutton(label="注意力机制：全注意力（因果）", variable=mech, value=1,
+                             state="disabled")
+        menu.add_radiobutton(label="注意力机制：线性 RLA（尚未接入）", variable=mech, value=2,
+                             state="disabled")
+        menu.add_separator()
+
+        # ── KV 复用 ──
+        kv = tk.IntVar(value=1 if entry["share"] else 0)
+        def _set_kv(v=kv, e=entry):
+            e["share"] = bool(v.get())
+            self._redraw()
+            self._update_stats()
+        share_state = "disabled" if idx == 0 else "normal"
+        menu.add_command(label="KV 复用", state="disabled")
+        menu.add_radiobutton(label=f"  复用最近 own 层（CLA）"
+                             + (f" → L{leader}" if entry["share"] and leader is not None else ""),
+                             variable=kv, value=1, command=_set_kv, state=share_state)
+        menu.add_radiobutton(label="  自持 K/V（own）", variable=kv, value=0, command=_set_kv)
+        menu.add_separator()
+
+        # ── 多头优化（GQA KV 头数；share 层继承组长，禁用）──
+        menu.add_command(label="多头优化（GQA）", state="disabled")
+        gqa = tk.IntVar(value=entry["kv"])
+        def _set_gqa(v=gqa, e=entry):
+            e["kv"] = int(v.get())
+            self._redraw()
+            self._update_stats()
+        gqa_state = "disabled" if entry["share"] else "normal"
+        menu.add_radiobutton(label=f"  全部 {heads} 头（MHA）", variable=gqa, value=0,
+                             command=_set_gqa, state=gqa_state)
+        cand = sorted({v for k in range(1, 16)
+                       if (v := heads // (2 ** k)) >= 1 and heads % v == 0}, reverse=True)
+        for v in cand:
+            menu.add_radiobutton(label=f"  {v} 个 KV 头（GQA {v}:{heads}）", variable=gqa,
+                                 value=v, command=_set_gqa, state=gqa_state)
+        if entry["share"]:
+            menu.add_command(label="  （share 层头数继承组长）", state="disabled")
+
+        self._layer_menu = menu  # 保持引用：menu 在关闭前必须存活
+        menu.tk_popup(event.x_root, event.y_root)
+        menu.bind("<Unmap>", lambda e: setattr(self, "_layer_menu", None))
 
     def _on_motion(self, event):
         idx = self._idx_at(event.y)
@@ -2313,13 +2358,13 @@ class ArchEditorTab(ctk.CTkFrame):
         entry = self.layers[idx]
         heads = self._num("num_heads", 4)
         if entry["share"]:
-            text = (f"L{idx}：CLA 共享层\n把 K/V 复用最近 own 层（L{self._leader_of(idx)}）——\n"
-                    "省一组 K/V 投影 + 整层 KV cache。\n点击切回 own。")
+            text = (f"L{idx}：CLA 共享层\nK/V 复用最近 own 层（L{self._leader_of(idx)}）——\n"
+                    "省一组 K/V 投影 + 整层 KV cache。\n右键 → 层设置（可切回 own）。")
         else:
             kv = entry["kv"] or heads
             text = (f"L{idx}：自持 K/V 层\nKV 头数 {kv}/{heads}"
                     + ("（MHA）" if kv == heads else "（GQA 分组共享）")
-                    + "。\n右键循环头数；点击切换为 share（CLA）。")
+                    + "。\n右键 → 层设置（KV 复用 / GQA 头数）。")
         self._tip = tk.Toplevel(self)
         self._tip.wm_overrideredirect(True)
         self._tip.wm_geometry(f"+{event.x_root + 16}+{event.y_root + 12}")
@@ -2455,6 +2500,8 @@ class NeuralNetApp(ctk.CTk):
         arch_parent = self.tabview.add("架构编辑器")
         self._tab_instances["架构编辑器"] = ArchEditorTab(
             arch_parent, on_apply=self._tab_instances["GPT 训练"].apply_arch)
+        # 新增 tab 会改变 CTkTabview 的默认选中页 → 显式回到首屏（与旧行为一致）
+        self.tabview.set("MNIST 训练")
 
     def on_closing(self):
         self.destroy()
