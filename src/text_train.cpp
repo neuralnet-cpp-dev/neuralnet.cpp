@@ -284,7 +284,7 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
             *engine, tokenizer->vocab_size(), cfg.d_model, cfg.seq_len, cfg.num_heads, cfg.d_ff,
             cfg.num_layers, cfg.pos_encoding, cfg.activation, cfg.norm_type, cfg.precision,
             /*subln=*/false, /*n_head_kv=*/0, /*tie_embeddings=*/false,
-            /*inference_only=*/false, cfg.cla_group);
+            /*inference_only=*/false, cfg.cla_group, cfg.arch_layout);
     }
     EX_TRY_MSG(model_build_r, "构建模型失败", std::move(model_build));
     auto model = std::move(*model_build_r);
@@ -360,7 +360,7 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
         spec = nn::make_gpt_spec(tokenizer->vocab_size(), cfg.d_model, cfg.seq_len, cfg.num_heads,
                                  cfg.d_ff, cfg.num_layers, cfg.pos_encoding, cfg.activation,
                                  cfg.norm_type, /*subln=*/false, /*n_head_kv=*/0,
-                                 /*tie_embeddings=*/false, cfg.cla_group);
+                                 /*tie_embeddings=*/false, cfg.cla_group, cfg.arch_layout);
 
     // 三值权重（P1.5，docs 21 §4.7/§4.8.3）：param=t1_58 → 线性层用 BitLinear。
     // 规格是**加载时的权威来源**（缺键 = None → 旧文件零破坏）；--resume 时下面

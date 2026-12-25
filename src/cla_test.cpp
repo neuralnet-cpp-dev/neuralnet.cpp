@@ -249,6 +249,59 @@ int main(int argc, char* argv[])
         std::filesystem::remove(path, ec);
     }
 
+    // ── 4. 逐层排布（arch-layout）：语法 / 结构 / 与 CLA 等价 / 逐层 GQA ──
+    {
+        // 语法：own:N 与 share；首层 share 必须被拒
+        auto p1 = nn::parse_gpt_layout("own:4,share,share,own:2,share");
+        check(p1.has_value() && p1->size() == 5 && (*p1)[1].share_kv && (*p1)[3].n_head_kv == 2,
+              "arch-layout 解析 own/share");
+        auto p2 = nn::parse_gpt_layout("share,own:0");
+        check(!p2.has_value(), "arch-layout 首层 share 被拒");
+        auto p3 = nn::parse_gpt_layout("own:abc");
+        check(!p3.has_value(), "arch-layout 非法头数被拒");
+        auto p4 = nn::parse_gpt_layout("own:2,,share");
+        check(!p4.has_value(), "arch-layout 空条目被拒");
+
+        // 与 cla_group=2 等价：own,share,own,share ≡ 每 2 块一组
+        GPTModel a(vocab, d_model, seq_len, num_heads, d_ff, 4, PosEncodingType::Learned,
+                   nn::ActivationType::GeLU, NormType::LayerNorm, nn::PrecisionProfile{}, false,
+                   0, false, nn::WeightQuant::None, false, /*cla_group=*/2);
+        std::vector<nn::GptLayerEntry> lay = {
+            {false, 0}, {true, 0}, {false, 0}, {true, 0}};
+        GPTModel b(vocab, d_model, seq_len, num_heads, d_ff, 4, PosEncodingType::Learned,
+                   nn::ActivationType::GeLU, NormType::LayerNorm, nn::PrecisionProfile{}, false,
+                   0, false, nn::WeightQuant::None, false, /*cla_group=*/1, lay);
+        EX_EXIT(a.init(eng), 1, "a init: ");
+        EX_EXIT(b.init(eng), 1, "b init: ");
+        check(a.parameters().size() == b.parameters().size(),
+              "arch-layout own,share,... 参数表 ≡ cla_group=2");
+        check(b.layer_layout_text() == "own:0,share,own:0,share", "arch-layout 规范文本往返");
+
+        // 逐层 GQA：每层 own:1（heads=2 → kv 头 1）应可用且前向可跑
+        std::vector<nn::GptLayerEntry> lay_gqa = {{false, 1}, {false, 1}};
+        GPTModel g(vocab, d_model, seq_len, num_heads, d_ff, 2, PosEncodingType::Learned,
+                   nn::ActivationType::GeLU, NormType::LayerNorm, nn::PrecisionProfile{}, false,
+                   0, false, nn::WeightQuant::None, false, /*cla_group=*/1, lay_gqa);
+        EX_EXIT(g.init(eng), 1, "gqa layout init: ");
+        std::mt19937_64 rng2(7);
+        std::uniform_int_distribution<std::size_t> tok2(0, vocab - 1);
+        Matrix ids2(seq_len, 1);
+        for (std::size_t t = 0; t < seq_len; ++t) ids2.set_value_unchecked(t, 0, Scalar(tok2(rng2)));
+        auto tk2 = eng.from_matrix(ids2);
+        EX_EXIT(tk2, 1, "from_matrix: ");
+        const auto lg = forward_last_logits(eng, g, *tk2);
+        check(!lg.empty() && std::isfinite(lg[0]), "逐层 GQA（own:1）前向可用");
+
+        // 规格往返：arch_layout 存进 GptSpec 并能读回
+        nn::ModelSpec spec = nn::make_gpt_spec(vocab, d_model, seq_len, num_heads, d_ff, 4,
+                                               PosEncodingType::Learned, nn::ActivationType::GeLU,
+                                               NormType::LayerNorm, false, 0, false, 1,
+                                               "own:0,share,share,own:0");
+        const auto* gspec = spec.as<nn::GptSpec>();
+        check(gspec != nullptr && gspec->arch_layout == "own:0,share,share,own:0",
+              "make_gpt_spec 记录 arch_layout");
+    }
+
     std::printf("\ncla_test: %d failure(s)\n", g_failures);
     return g_failures != 0 ? 1 : 0;
 }

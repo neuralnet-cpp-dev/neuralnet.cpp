@@ -52,6 +52,8 @@ struct GptConfig
     bool inference_only = false;
     // CLA（Cross-Layer Attention）：每 N 块共用一组 K/V（1 = 关闭）
     std::size_t cla_group = 1;
+    // 自定义逐层排布（format_gpt_layout 文本；空 = 由 cla_group 派生同构布局）
+    std::string arch_layout;
 };
 
 // ── 构建 GPT 模型（GptConfig 版本，推荐使用） ────────────────────────────
@@ -66,13 +68,25 @@ struct GptConfig
     if (cfg.d_model % cfg.num_heads != 0) EX_FAIL("GPT d_model must be divisible by num_heads");
     if (cfg.n_head_kv != 0 && (cfg.n_head_kv > cfg.num_heads || cfg.num_heads % cfg.n_head_kv != 0))
         EX_FAIL("GPT n_head_kv must be a divisor of num_heads (0 = MHA)");
+    // 逐层排布：非空时解析成 vector（首层必须 own、项数必须等于 num_layers
+    // 由 GPTModel 构造期断言）；空 = 经典同构/由 cla_group 派生。
+    std::vector<GptLayerEntry> layout;
+    if (!cfg.arch_layout.empty())
+    {
+        EX_TRY(parsed, parse_gpt_layout(cfg.arch_layout));
+        layout = std::move(*parsed);
+        if (layout.size() != cfg.num_layers)
+            EX_FAIL("GPT model: arch_layout 项数（" + std::to_string(layout.size()) +
+                    "）必须等于 num_layers（" + std::to_string(cfg.num_layers) + "）");
+    }
     Model model(engine);
     {
         auto r =
             model.add<GPTModel>(cfg.vocab_size, cfg.d_model, cfg.seq_len, cfg.num_heads, cfg.d_ff,
                                 cfg.num_layers, cfg.pos_enc, cfg.activation, cfg.norm_type,
                                 cfg.precision, cfg.subln, cfg.n_head_kv, cfg.tie_embeddings,
-                                WeightQuant::None, cfg.inference_only, cfg.cla_group);
+                                WeightQuant::None, cfg.inference_only, cfg.cla_group,
+                                std::move(layout));
         EX_TRY_CHECK(r);
     }
     return model;
@@ -89,12 +103,13 @@ build_gpt_model(ComputeEngine& engine, std::size_t vocab_size = GPT_VOCAB_SIZE,
                 NormType norm_type = NormType::LayerNorm,
                 PrecisionProfile precision = PrecisionProfile{}, bool subln = false,
                 std::size_t n_head_kv = 0, bool tie_embeddings = false,
-                bool inference_only = false, std::size_t cla_group = 1)
+                bool inference_only = false, std::size_t cla_group = 1,
+                const std::string& arch_layout = "")
 {
     return build_gpt_model(engine, GptConfig{vocab_size, d_model, seq_len, num_heads, d_ff,
                                              num_layers, pos_enc_type, activation, norm_type,
                                              precision, subln, n_head_kv, tie_embeddings,
-                                             inference_only, cla_group});
+                                             inference_only, cla_group, arch_layout});
 }
 
 // ── 从 ModelSpec 构建 GPT 模型 ──────────────────────────────────────────
@@ -117,7 +132,7 @@ build_gpt_model_from_spec(ComputeEngine& engine, const ModelSpec& spec,
         build_gpt_model(engine, g->vocab_size, g->d_model, g->seq_len, g->num_heads, g->d_ff,
                         g->num_layers, g->pos_encoding, g->activation, g->norm_type, precision,
                         g->subln, g->n_head_kv, g->tie_embeddings, inference_only,
-                        g->cla_group);
+                        g->cla_group, g->arch_layout);
     if (model) model->set_spec(spec);  // 记录架构规格，供 load_model 校验
     return model;
 }
@@ -130,7 +145,7 @@ make_gpt_spec(std::size_t vocab_size, std::size_t d_model, std::size_t seq_len,
               ActivationType activation = ActivationType::GeLU,
               NormType norm_type = NormType::LayerNorm, bool subln = false,
               std::size_t n_head_kv = 0, bool tie_embeddings = false,
-              std::size_t cla_group = 1)
+              std::size_t cla_group = 1, const std::string& arch_layout = "")
 {
     ModelSpec spec;
     auto& g = spec.emplace<GptSpec>();
@@ -147,6 +162,12 @@ make_gpt_spec(std::size_t vocab_size, std::size_t d_model, std::size_t seq_len,
     g.n_head_kv = n_head_kv;
     g.tie_embeddings = tie_embeddings;
     g.cla_group = cla_group;
+    // 排布文本规范化（`own:0` 形式统一），便于 arch_compatible 逐字比较
+    if (!arch_layout.empty())
+    {
+        auto parsed = parse_gpt_layout(arch_layout);
+        if (parsed) g.arch_layout = format_gpt_layout(*parsed);
+    }
     return spec;
 }
 

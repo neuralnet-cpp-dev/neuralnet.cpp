@@ -19,6 +19,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <iostream>
 #include <optional>
 #include <span>
@@ -114,6 +117,11 @@ inline void print_text_train_usage(const char* prog)  // inline：同 parse_text
     help.opt("--num-heads <n>", "注意力头数 (默认: 4)");
     help.opt("--num-layers <n>", "Transformer 层数 (默认: 4)");
     help.opt("--d-ff <n>", "FFN 中间维度 (默认: 512)");
+    help.opt("--arch-layout <text|file>",
+             "自定义逐层排布：逗号分隔的 own:<n_head_kv> / share\n如 "
+             "own:4,share,share,own:2,share（5 层：两个共享组；share 复用最近 own 层的 "
+             "K/V）\nown 的 <n_head_kv> 可逐层不同（逐层 GQA），0 = 全部头（MHA）；"
+             "参数是文件路径时读文件内容。\n与 --cla-group 互斥、与 --checkpoint-every 互斥");
     help.opt("--cla-group <n>",
              "CLA 跨层 KV 共享的分组大小 (默认: 1=关闭)\n每 N 个相邻 block 共用一组 K/V"
              "（Cross-Layer Attention）：\n组内首块持 K/V 投影，其余块不建 K/V 投影、反向只反向一次；\n"
@@ -187,6 +195,7 @@ struct TrainConfig : nn::TextTrainConfig
     nn::ActivationType activation = nn::ActivationType::GeLU;  // FFN 激活
     nn::NormType norm_type = nn::NormType::LayerNorm;           // 归一化层类型
     std::size_t cla_group = 1;                                  // CLA 分组（1=关闭）
+    std::string arch_layout;                                     // 逐层排布（空=同构）
 
     // batch 录制粒度：在 Transformer block 间按间隔 flush，拆分大提交。
     // 探针实测：flush 粒度是显存与速度的双重杠杆——
@@ -234,6 +243,7 @@ inline constexpr std::string_view kForbiddenResumeFlags[] = {
     "--num-layers",
     "--d-ff",
     "--cla-group",
+    "--arch-layout",
     "--model",
     "--f16",
     "--t1_58",
@@ -502,6 +512,40 @@ inline bool parse_text_train_model_flags(int argc, char* argv[], int& i, TrainCo
         cfg.cla_group = text_train_number<std::size_t>(argc, argv, i, arg);
         return true;
     }
+    if (arg == "--arch-layout")
+    {
+        if (i + 1 >= argc)
+        {
+            std::fprintf(stderr, "--arch-layout 缺少参数\n");
+            std::exit(1);
+        }
+        std::string v = argv[++i];
+        // 文件路径形式：读入内容（首尾空白裁剪）；否则当作内联文本
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(v, ec))
+        {
+            std::ifstream in(v);
+            if (!in)
+            {
+                std::fprintf(stderr, "无法读取 --arch-layout 文件: %s\n", v.c_str());
+                std::exit(1);
+            }
+            std::string content((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+            const auto b = content.find_first_not_of(" \t\r\n");
+            const auto e = content.find_last_not_of(" \t\r\n");
+            v = (b == std::string::npos) ? std::string{} : content.substr(b, e - b + 1);
+        }
+        // 语法校验与规范化（层数校验留到建模型时按 num_layers 做）
+        auto parsed = nn::parse_gpt_layout(v);
+        if (!parsed)
+        {
+            std::fprintf(stderr, "--arch-layout 无效: %s\n", parsed.error().message.c_str());
+            std::exit(1);
+        }
+        cfg.arch_layout = nn::format_gpt_layout(*parsed);
+        return true;
+    }
     if (arg == "--positional-encoding")
     {
         const std::string v(text_train_take_value(argc, argv, i, arg));
@@ -763,6 +807,43 @@ inline TrainConfig parse_text_train_args(int argc, char* argv[])  // inline：�
     if (auto combo_err = precision_offload_combo_error(cfg))
     {
         std::cerr << *combo_err;
+        std::exit(1);
+    }
+
+    // ── 逐层排布组合校验（fail-fast 前移到命令行层，报错好读）──────────
+    if (!cfg.arch_layout.empty())
+    {
+        auto parsed = nn::parse_gpt_layout(cfg.arch_layout);
+        if (!parsed)
+        {
+            std::cerr << "--arch-layout 无效: " << parsed.error().message << "\n";
+            std::exit(1);
+        }
+        if (parsed->size() != cfg.num_layers)
+        {
+            std::cerr << "--arch-layout 层数（" << parsed->size() << "）必须等于 --num-layers（"
+                      << cfg.num_layers << "）\n";
+            std::exit(1);
+        }
+        if (cfg.cla_group > 1)
+        {
+            std::cerr << "--arch-layout 与 --cla-group 互斥（layout 自带 share 语义）\n";
+            std::exit(1);
+        }
+        const bool any_share =
+            std::any_of(parsed->begin(), parsed->end(),
+                        [](const nn::GptLayerEntry& e) { return e.share_kv; });
+        if (any_share && cfg.checkpoint_every > 0)
+        {
+            std::cerr << "--arch-layout 含 share 层时不能与 --checkpoint-every 同用"
+                         "（共享 K/V 的组长缓存无法随检查点重算顺序重建）\n";
+            std::exit(1);
+        }
+        cfg.arch_layout = nn::format_gpt_layout(*parsed);
+    }
+    else if (cfg.cla_group > 1 && cfg.checkpoint_every > 0)
+    {
+        std::cerr << "--cla-group>1 不能与 --checkpoint-every 同用\n";
         std::exit(1);
     }
 

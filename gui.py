@@ -329,6 +329,7 @@ CKPT_RESUME_FORBIDDEN_KEYS = frozenset({
     "precision_param", "precision_compute", "precision_stable", "precision_optimizer",
     "lr_schedule", "warmup_epochs", "warmup_steps", "min_lr", "lr_per_epoch",
     "max_norm", "positional_encoding", "activation", "norm_type", "cla_group",
+    "arch_layout",
 })
 
 # 断点续训时仍允许的（C 类：完全不改变训练）

@@ -329,6 +329,12 @@ private:
     std::size_t checkpoint_every_ = 0;
     // CLA 分组大小（1 = 关闭）：每 N 块共用一组 K/V（见构造器注释）
     std::size_t cla_group_ = 1;
+    // 逐层排布（解析后）：share 层复用最近 own 层的 K/V；kv_leader_index_[i]
+    // 指向该组长（kNoLeader = 本层自持 K/V）
+    static constexpr std::size_t kNoLeader = static_cast<std::size_t>(-1);
+    std::vector<GptLayerEntry> layout_;
+    std::vector<std::size_t> kv_leader_index_;
+    bool has_shared_kv_ = false;
     std::vector<Tensor> checkpoint_inputs_;  // 各 checkpoint 块的输入 (d_model, batch*seq)
 
     // activation offload（L1-offload）：把每块内部激活搬 host-visible，backward 拷回
@@ -356,7 +362,7 @@ public:
              PrecisionProfile precision = PrecisionProfile{}, bool subln = false,
              std::size_t n_head_kv = 0, bool tie_embeddings = false,
              WeightQuant weight_quant = WeightQuant::None, bool inference_only = false,
-             std::size_t cla_group = 1)
+             std::size_t cla_group = 1, std::vector<GptLayerEntry> layer_layout = {})
         : vocab_size_(vocab_size), d_model_(d_model), seq_len_(seq_len),
           ln_f_(make_norm_layer(d_model, norm_type)),
           // 三值模式：`precision.param == T1_58` 与显式 weight_quant 等价（唯一判据）
@@ -395,27 +401,56 @@ public:
         // **自持**（经 make_attention_position_encoder），模型不再下发。
         pos_encoder_ = make_embedding_position_encoder(pos_enc_type, d_model, seq_len);
 
-        // ── CLA（Cross-Layer Attention）分组 ──────────────────────────────
-        // cla_group = N（>1）：每 N 个相邻块共用一组 K/V —— 组内首块（组长）
-        //   持 w_k/w_v 并把（RoPE 后）K/V 缓存共享给其后 N-1 块；跟随块不建
-        //   w_k/w_v（参数/梯度/序列化条目随之消失），反向时整组只反向一次投影。
-        //   0/1 = 关闭（既有结构逐位不变）。
+        // ── 逐层排布（自定义层级排布）───────────────────────────────────
+        // layer_layout 空 → 由 cla_group 派生同构 layout（每 N 层一组的 CLA）；
+        // 非空 → 逐层 share/own + 逐层 GQA 头数（cla_group 必须为 1，避免双口径）。
+        // own 层持 w_k/w_v；share 层不建 K/V 投影，复用**最近一个 own 层**
+        //   （CLA），反向时把 dK/dV 交回该组长、整组只反向一次投影。
         cla_group_ = (cla_group <= 1) ? 1 : cla_group;
+        EX_ASSERT_ALWAYS(layer_layout.empty() || cla_group_ == 1,
+                         "GPTModel: arch_layout 与 cla_group 不能同时指定");
+        if (layer_layout.empty())
+        {
+            layer_layout.resize(num_layers);
+            for (std::size_t i = 0; i < num_layers; ++i)
+            {
+                layer_layout[i].share_kv = (cla_group_ > 1) && (i % cla_group_ != 0);
+                layer_layout[i].n_head_kv = n_head_kv;
+            }
+        }
+        EX_ASSERT_ALWAYS(layer_layout.size() == num_layers,
+                         "GPTModel: layer_layout 项数必须等于 num_layers");
+        layout_ = std::move(layer_layout);
+        kv_leader_index_.assign(num_layers, kNoLeader);
+        std::size_t last_own = kNoLeader;
+        for (std::size_t i = 0; i < num_layers; ++i)
+        {
+            GptLayerEntry& e = layout_[i];
+            if (e.share_kv)
+            {
+                EX_ASSERT_ALWAYS(last_own != kNoLeader,
+                                 "GPTModel: 首层不能是 share（无共享 K/V 来源）");
+                e.n_head_kv = layout_[last_own].n_head_kv; // 跟随层继承组长头数
+                kv_leader_index_[i] = last_own;
+                has_shared_kv_ = true;
+            }
+            else
+            {
+                last_own = i;
+            }
+        }
         blocks_.reserve(num_layers);
         for (std::size_t i = 0; i < num_layers; ++i)
         {
-            const bool follower = (cla_group_ > 1) && (i % cla_group_ != 0);
+            const bool follower = layout_[i].share_kv;
             blocks_.emplace_back(d_model, num_heads, d_ff, seq_len, seq_len, pos_enc_type,
-                                 activation, norm_type, precision, subln, n_head_kv, weight_quant_,
-                                 inference_only, follower);
+                                 activation, norm_type, precision, subln,
+                                 layout_[i].n_head_kv, weight_quant_, inference_only, follower);
         }
-        if (cla_group_ > 1)
+        for (std::size_t i = 0; i < num_layers; ++i)
         {
-            for (std::size_t i = 0; i < num_layers; ++i)
-            {
-                if (i % cla_group_ != 0)
-                    blocks_[i].set_kv_leader(&blocks_[i - (i % cla_group_)]);
-            }
+            if (kv_leader_index_[i] != kNoLeader)
+                blocks_[i].set_kv_leader(&blocks_[kv_leader_index_[i]]);
         }
 
         // 位置编码器是辅助对象（非 Layer）→ profile 需单独下传：
@@ -713,11 +748,14 @@ public:
     {
         // CLA 跟随层的 K/V 由组长缓存，重算顺序（反向逐块回放）无法保证组长
         // 的缓存已重建 → 组合未定义，fail-fast（要用检查点就关掉 CLA）。
-        EX_ASSERT_ALWAYS(cla_group_ <= 1 || stride == 0,
-                         "GPTModel: CLA（cla_group>1）与梯度检查点不兼容");
+        EX_ASSERT_ALWAYS(!has_shared_kv_ || stride == 0,
+                         "GPTModel: 共享 K/V（CLA / arch_layout 的 share 层）与梯度检查点不兼容");
         checkpoint_every_ = stride;
     }
     [[nodiscard]] std::size_t cla_group() const noexcept { return cla_group_; }
+    [[nodiscard]] const std::vector<GptLayerEntry>& layer_layout() const noexcept { return layout_; }
+    [[nodiscard]] std::string layer_layout_text() const
+    { return format_gpt_layout(std::span<const GptLayerEntry>(layout_)); }
     [[nodiscard]] std::size_t checkpoint_every() const noexcept { return checkpoint_every_; }
 
     // ── activation offload（L1-offload）开关 ──
@@ -838,9 +876,9 @@ public:
         {
             // CLA：跟随块与组长共用同一对 cache（Tensor 浅拷贝 = 同一缓存；
             // 组长先写、跟随层后读，1 份 cache 服务整组）
-            if (cla_group_ > 1 && i % cla_group_ != 0)
+            if (kv_leader_index_[i] != kNoLeader)
             {
-                const std::size_t li = i - (i % cla_group_);
+                const std::size_t li = kv_leader_index_[i];
                 Tensor kc = k_caches[li];
                 Tensor vc = v_caches[li];
                 k_caches.push_back(std::move(kc));

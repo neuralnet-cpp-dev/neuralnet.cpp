@@ -6674,3 +6674,35 @@ DSL 完成（与 AdamWQuant 逐位一致）；参数更新用重建值 m̂ = sm�
   `compute_layer_gpt.hpp`（kv_leader_ 接线、generate 共享 cache、检查点互斥）、
   `model_spec.hpp` / `domain_gpt.hpp` / `cli/text_train_config.hpp`（cla_group
   规格与 CLI）、`src/cla_test.cpp`、`src/gpt_gradcheck.cpp`（--cla-group）。
+
+# 自定义层级排布（arch-layout）与逐层 GQA/CLA（2026-12-25）
+
+- 类型：能力扩展（架构维度的可组合性骨架）
+- 背景：混合层间架构（Qwen3.5 3:1 / Kimi 3:1 / MiniMax 7:1）是 2026 主流形态；
+  本库此前只有"同构 N 层"（GQA/CLA 只能整模一组）。本轮把**每层**的 K/V 归属与
+  GQA 头数变成可配置项，为后续线性注意力子层 / 滑窗层挂进同一张表留好接口。
+- 结构：`GptLayerEntry { share_kv, n_head_kv }` 的逐层表——
+  · `share_kv=false`（own 层）：自持 w_k/w_v，n_head_kv 可**逐层不同**（逐层 GQA）；
+  · `share_kv=true`（share 层）：复用**最近一个 own 层**的 K/V（CLA），头数继承；
+    多个 share 指向同一组长（组长反向累加所有跟随层的 dK/dV）。
+- 文本格式（CLI / GUI / 文件三处共用）：逗号分隔的 `own:<n_head_kv>` / `share`，
+  如 `own:4,share,share,own:2,share`。校验：首层必须 own、条目非空、
+  头数非负整数；`arch_layout` 为空 = 经典同构（逐位不变）。
+- 接线：`GPTModel` 构造期解析表 → 逐层建块（follower=share）→ 组长指针接线
+  （`kv_leader_index_`）；解码 `generate` 按同一索引共享 cache；梯度检查点与
+  任何 share 层互斥（fail-fast）。`cla_group` 保留为"同构快捷方式"（与
+  arch_layout 互斥，二者同一份内部表示）。
+- 规格/CLI：`GptSpec.arch_layout`（规范文本；进 arch_compatible，缺键=空，旧文件
+  零破坏）；`--arch-layout <text|file>`（文件路径则读内容）；组合校验前移到
+  argparse 层（层数、首层 share、与 cla_group/checkpoint 互斥都报可读错误）；
+  `--arch-layout` 进断点续训禁列（结构类旗标）。
+- 验收：`cla_test` 新增 10 项（语法接受/拒绝、`own,share,own,share` 与
+  cla_group=2 参数账一致、规范文本往返、逐层 GQA 前向、make_gpt_spec 记录）；
+  主仓 ctest **83/83**；`gui_cli_audit.py` PASS（gui.py 禁列补 arch_layout）。
+- 已知边界：share 层不能再自带 GQA 头数（继承组长）；不校验"逐层 n_head_kv 是否
+  整除 num_heads"以外的语义（由 AttentionBase 构造期断言兜底）；RLA/滑窗等
+  "注意力种类"字段尚未进表（下一步：把 layer kind 扩成枚举）。
+- 关键文件：`model_spec.hpp`（GptLayerEntry / parse_gpt_layout / format_gpt_layout /
+  GptSpec.arch_layout）、`compute_layer_gpt.hpp`（逐层建块 + leader 索引 +
+  generate/检查点）、`domain_gpt.hpp`（GptConfig.arch_layout / 工厂）、
+  `cli/text_train_config.hpp`（--arch-layout 解析与组合校验）、`src/cla_test.cpp`。
