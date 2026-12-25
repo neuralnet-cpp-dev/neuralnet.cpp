@@ -6642,3 +6642,35 @@ DSL 完成（与 AdamWQuant 逐位一致）；参数更新用重建值 m̂ = sm�
   （v2 生成器）、`compute_cpu_engine.hpp`（fold 求值）、`kernel_cache.hpp`
   （序列化 + genver）、`compute_layer_attention.hpp`（四个 fold 构造 + 反向）、
   `attn_gradcheck.cpp` / `attn_test.cpp`（验收）。
+
+# CLA（Cross-Layer Attention）跨层 KV 共享（2026-12-25）
+
+- 类型：能力扩展（KV 压缩第二腿；与 GQA 正交）
+- 背景：四方对照（Qwen GQA / DeepSeek MLA / Kimi+MiniMax 混合）后裁定 CLA 先落——
+  它是最便宜的一档 KV 压缩：不做低秩、不做稀疏，只把**相邻 N 层的 K/V 合成一份**。
+- 结构：`cla_group`（1=关，N>1=每 N 块一组）——
+  · 组内**首块（组长）**持 w_k/w_v，算出（RoPE 后）K/V 缓存；
+  · 其后 N-1 块（跟随块）以 `external_kv` 构造：**不建 w_k/w_v**（参数表、梯度表、
+    序列化条目一并消失），forward 走 `forward_with_kv`（Q 仍出自本层输入），
+    解码走 `forward_step_with_kv`（只算 Q，K/V 读组长的共享 cache）；
+  · 反向：跟随块把 dK/dV（**已做反角旋转**的原始空间梯度）交回组长
+    （`add_shared_kv_grad`），组长并入自身梯度后整组只做一次 fold_kv + w_k/w_v
+    反向；组长的输入梯度因此同时含自身与跟随块两路贡献。
+  · 解码 cache：`generate` 里同组共用同一对 Tensor（1 份 cache 服务整组）。
+- 约束（fail-fast）：CLA 与梯度检查点互斥（反向逐块回放时组长的缓存重建顺序
+  无法保证）；跟随块单输入 forward/backward/forward_step 直接报错并指向
+  `*_with_kv` 变体。
+- 规格/CLI：`GptSpec.cla_group`（缺键 = 1，旧文件零破坏；进 arch_compatible）；
+  `--cla-group N`（进断点续训禁列——结构类旗标）；`--checkpoint-every` 与
+  cla_group>1 同时给会被 `set_checkpoint_every` 断言拒绝。
+- 验收：`cla_test`（参数账 34 vs 38、解码共享 cache 末列 ≡ 整段 forward、
+  .nnmodel 往返前向一致）；`gpt_gradcheck --cla-group 2`（整链数值梯度，
+  组长参数收到的两路梯度只有对拍能抓住）；主仓 ctest **83/83**；
+  `gui_cli_audit.py` PASS（禁列集合与 CLI 同步）。
+- 已知边界：CLA 省的是 **KV cache 与 KV 投影参数**，不改变 Q/O/FFN；组内
+  跟随块的注意力输入仍各自投影 Q，"跨层"只跨 K/V。
+- 关键文件：`compute_layer_attention.hpp`（external_kv / forward_with_kv /
+  backward_with_kv / add_shared_kv_grad / forward_step_with_kv）、
+  `compute_layer_gpt.hpp`（kv_leader_ 接线、generate 共享 cache、检查点互斥）、
+  `model_spec.hpp` / `domain_gpt.hpp` / `cli/text_train_config.hpp`（cla_group
+  规格与 CLI）、`src/cla_test.cpp`、`src/gpt_gradcheck.cpp`（--cla-group）。

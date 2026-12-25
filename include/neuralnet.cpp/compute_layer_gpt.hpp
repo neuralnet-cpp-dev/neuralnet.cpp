@@ -33,6 +33,13 @@ private:
 
     Tensor residual2_cache_;
 
+    // ── CLA（Cross-Layer Attention）：本块若为跟随层，K/V 来自组长块 ──
+    // kv_leader_ 非空 = 跟随层（self_attn_ 以 external_kv 构造，无 w_k/w_v）：
+    //   forward 走 forward_with_kv（组长的 RoPE 后 K/V 缓存），backward 把
+    //   dK/dV 交回组长，组长整组只做一次 w_k/w_v 反向。
+    // 组长 = 组内首块；GPTModel 构造后 set_kv_leader() 接线。
+    GPTBlock* kv_leader_ = nullptr;
+
     // ── activation offload（L1-offload）状态 ──
     // 实现见 compute_layer_base.hpp 的 ActivationOffloader（与 RAPTBlock 共用）
     ActivationOffloader offloader_;
@@ -45,9 +52,9 @@ public:
              NormType norm_type = NormType::LayerNorm,
              PrecisionProfile precision = PrecisionProfile{}, bool subln = false,
              std::size_t n_head_kv = 0, WeightQuant weight_quant = WeightQuant::None,
-             bool inference_only = false)
+             bool inference_only = false, bool kv_external = false)
         : self_attn_(d_model, num_heads, max_len, seq_len, pos_enc, subln, norm_type, n_head_kv,
-                     weight_quant, inference_only),
+                     weight_quant, inference_only, kv_external),
           norm1_(make_norm_layer(d_model, norm_type)),
           ff_(d_model, d_ff, activation, subln, norm_type, weight_quant, inference_only),
           norm2_(make_norm_layer(d_model, norm_type)), weight_quant_(weight_quant)
@@ -169,10 +176,33 @@ public:
     // 新一轮 forward 入口：上一轮导出未被 backward 消费（推理/评估）时作废
     void discard_offloaded_activations() noexcept { offloader_.discard(); }
 
+    // ── CLA 接线（GPTModel 构造后调用；仅跟随层需要）──────────────────
+    void set_kv_leader(GPTBlock* leader)
+    {
+        EX_ASSERT_ALWAYS(leader != nullptr, "GPTBlock: CLA leader required");
+        kv_leader_ = leader;
+    }
+    [[nodiscard]] bool is_kv_follower() const noexcept { return kv_leader_ != nullptr; }
+    [[nodiscard]] const CausalSelfAttention& attention() const noexcept { return self_attn_; }
+    [[nodiscard]] CausalSelfAttention& attention() noexcept { return self_attn_; }
+
     [[nodiscard]] exstl::Result<Tensor> forward(const Tensor& input) override
     {
         ComputeEngine& engine = engine_ref();
         // 残差分支 1（Pre-Norm + 自注意力），与 TransformerEncoderLayer/RAPTBlock 同骨架
+        // CLA 跟随层：注意力改用组长的（RoPE 后）K/V 缓存
+        if (kv_leader_ != nullptr)
+        {
+            const CausalSelfAttention& la = kv_leader_->attention();
+            EX_TRY(n1, norm1_->forward(input));
+            EX_TRY(a, self_attn_.forward_with_kv(*n1, la.cached_k(), la.cached_v()));
+            auto r2 = dsl::compute(engine, dsl::leaf(input) + dsl::leaf(*a), input.rows(),
+                                   input.cols(), p_.compute);
+            EX_TRY_CHECK(r2);
+            Tensor res2 = std::move(*r2);
+            if (!checkpoint_mode_) residual2_cache_ = res2;
+            return prenorm_residual_forward_(engine, res2, *norm2_, ff_, p_.compute);
+        }
         EX_TRY(r2, prenorm_residual_forward_(engine, input, *norm1_, self_attn_, p_.compute));
         Tensor res2 = std::move(*r2);
         if (!checkpoint_mode_) residual2_cache_ = res2;
@@ -187,6 +217,22 @@ public:
         if (offloader_.offloaded()) { EX_TRY(im, import_activations(engine)); }
 
         // 两处残差分流 + 子层正反向（与 TransformerEncoderLayer / RAPTBlock 同一骨架）
+        if (kv_leader_ != nullptr)
+        {
+            // 跟随层：dK/dV 交回组长累加（组长 backward 时整组只反向一次投影）
+            EX_TRY(grad_s2, ff_.backward(grad_output));
+            EX_TRY(b_n2, norm2_->backward(*grad_s2));
+            auto gx2 = dsl::compute(engine, dsl::leaf(grad_output) + dsl::leaf(*b_n2),
+                                    grad_output.rows(), grad_output.cols(), p_.compute);
+            EX_TRY_CHECK(gx2);
+            Tensor grad_s1, grad_K, grad_V;
+            EX_TRY(ab, self_attn_.backward_with_kv(*gx2, grad_s1, grad_K, grad_V));
+            // 交回**组长**的累加器（组长 backward 时整组只反向一次投影）
+            EX_TRY(acc, kv_leader_->attention().add_shared_kv_grad(engine, grad_K, grad_V));
+            EX_TRY(b_n1, norm1_->backward(grad_s1));
+            return dsl::compute(engine, dsl::leaf(*gx2) + dsl::leaf(*b_n1), gx2->rows(),
+                                gx2->cols(), p_.compute);
+        }
         return prenorm_residual_backward_(engine, grad_output, *norm1_, self_attn_, *norm2_, ff_,
                                           p_.compute);
     }
@@ -202,7 +248,11 @@ public:
     {
         EX_TRY(n1, norm1_->forward(x_new));
 
-        EX_TRY(a, self_attn_.forward_step(engine, *n1, k_cache, v_cache, cur_len));
+        // CLA 跟随层：只算 Q，K/V 读组长的共享 cache（组长在同一步先写入）
+        auto a = (kv_leader_ != nullptr)
+                     ? self_attn_.forward_step_with_kv(engine, *n1, k_cache, v_cache, cur_len)
+                     : self_attn_.forward_step(engine, *n1, k_cache, v_cache, cur_len);
+        EX_TRY_CHECK(a);
 
         auto r2 = dsl::compute(engine, dsl::leaf(x_new) + dsl::leaf(*a), x_new.rows(), x_new.cols(),
                                p_.compute);
@@ -277,6 +327,8 @@ private:
     // 梯度检查点（激活重计算 L1）：每隔 checkpoint_every_ 个 GPTBlock 保存一次
     // 块输入，backward 时重算以省去驻留整层激活。0 = 不启用。
     std::size_t checkpoint_every_ = 0;
+    // CLA 分组大小（1 = 关闭）：每 N 块共用一组 K/V（见构造器注释）
+    std::size_t cla_group_ = 1;
     std::vector<Tensor> checkpoint_inputs_;  // 各 checkpoint 块的输入 (d_model, batch*seq)
 
     // activation offload（L1-offload）：把每块内部激活搬 host-visible，backward 拷回
@@ -303,7 +355,8 @@ public:
              NormType norm_type = NormType::LayerNorm,
              PrecisionProfile precision = PrecisionProfile{}, bool subln = false,
              std::size_t n_head_kv = 0, bool tie_embeddings = false,
-             WeightQuant weight_quant = WeightQuant::None, bool inference_only = false)
+             WeightQuant weight_quant = WeightQuant::None, bool inference_only = false,
+             std::size_t cla_group = 1)
         : vocab_size_(vocab_size), d_model_(d_model), seq_len_(seq_len),
           ln_f_(make_norm_layer(d_model, norm_type)),
           // 三值模式：`precision.param == T1_58` 与显式 weight_quant 等价（唯一判据）
@@ -342,12 +395,27 @@ public:
         // **自持**（经 make_attention_position_encoder），模型不再下发。
         pos_encoder_ = make_embedding_position_encoder(pos_enc_type, d_model, seq_len);
 
+        // ── CLA（Cross-Layer Attention）分组 ──────────────────────────────
+        // cla_group = N（>1）：每 N 个相邻块共用一组 K/V —— 组内首块（组长）
+        //   持 w_k/w_v 并把（RoPE 后）K/V 缓存共享给其后 N-1 块；跟随块不建
+        //   w_k/w_v（参数/梯度/序列化条目随之消失），反向时整组只反向一次投影。
+        //   0/1 = 关闭（既有结构逐位不变）。
+        cla_group_ = (cla_group <= 1) ? 1 : cla_group;
         blocks_.reserve(num_layers);
         for (std::size_t i = 0; i < num_layers; ++i)
         {
+            const bool follower = (cla_group_ > 1) && (i % cla_group_ != 0);
             blocks_.emplace_back(d_model, num_heads, d_ff, seq_len, seq_len, pos_enc_type,
                                  activation, norm_type, precision, subln, n_head_kv, weight_quant_,
-                                 inference_only);
+                                 inference_only, follower);
+        }
+        if (cla_group_ > 1)
+        {
+            for (std::size_t i = 0; i < num_layers; ++i)
+            {
+                if (i % cla_group_ != 0)
+                    blocks_[i].set_kv_leader(&blocks_[i - (i % cla_group_)]);
+            }
         }
 
         // 位置编码器是辅助对象（非 Layer）→ profile 需单独下传：
@@ -641,7 +709,15 @@ public:
     // ── 梯度检查点（激活重计算 L1）粒度控制 ──
     // stride：每 N 个 GPTBlock 保存一次块输入，backward 时重算该块 forward。
     // 0 = 不启用（默认）。stride=1 时显存收益最大（仅保留块输入 + 单块激活）。
-    void set_checkpoint_every(std::size_t stride) override { checkpoint_every_ = stride; }
+    void set_checkpoint_every(std::size_t stride) override
+    {
+        // CLA 跟随层的 K/V 由组长缓存，重算顺序（反向逐块回放）无法保证组长
+        // 的缓存已重建 → 组合未定义，fail-fast（要用检查点就关掉 CLA）。
+        EX_ASSERT_ALWAYS(cla_group_ <= 1 || stride == 0,
+                         "GPTModel: CLA（cla_group>1）与梯度检查点不兼容");
+        checkpoint_every_ = stride;
+    }
+    [[nodiscard]] std::size_t cla_group() const noexcept { return cla_group_; }
     [[nodiscard]] std::size_t checkpoint_every() const noexcept { return checkpoint_every_; }
 
     // ── activation offload（L1-offload）开关 ──
@@ -760,6 +836,17 @@ public:
         v_caches.reserve(blocks_.size());
         for (std::size_t i = 0; i < blocks_.size(); ++i)
         {
+            // CLA：跟随块与组长共用同一对 cache（Tensor 浅拷贝 = 同一缓存；
+            // 组长先写、跟随层后读，1 份 cache 服务整组）
+            if (cla_group_ > 1 && i % cla_group_ != 0)
+            {
+                const std::size_t li = i - (i % cla_group_);
+                Tensor kc = k_caches[li];
+                Tensor vc = v_caches[li];
+                k_caches.push_back(std::move(kc));
+                v_caches.push_back(std::move(vc));
+                continue;
+            }
             k_caches.push_back(engine.create_tensor(seq_len_, d_model_, p_.compute));
             v_caches.push_back(engine.create_tensor(seq_len_, d_model_, p_.compute));
         }

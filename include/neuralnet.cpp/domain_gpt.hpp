@@ -50,6 +50,8 @@ struct GptConfig
     // 推理入口（text_infer）在载入 role=Model 的 .nnmodel 时置位，消除
     // "先建 GB 级 latent 再被部署条目丢弃"的载入期瞬时峰值。
     bool inference_only = false;
+    // CLA（Cross-Layer Attention）：每 N 块共用一组 K/V（1 = 关闭）
+    std::size_t cla_group = 1;
 };
 
 // ── 构建 GPT 模型（GptConfig 版本，推荐使用） ────────────────────────────
@@ -70,7 +72,7 @@ struct GptConfig
             model.add<GPTModel>(cfg.vocab_size, cfg.d_model, cfg.seq_len, cfg.num_heads, cfg.d_ff,
                                 cfg.num_layers, cfg.pos_enc, cfg.activation, cfg.norm_type,
                                 cfg.precision, cfg.subln, cfg.n_head_kv, cfg.tie_embeddings,
-                                WeightQuant::None, cfg.inference_only);
+                                WeightQuant::None, cfg.inference_only, cfg.cla_group);
         EX_TRY_CHECK(r);
     }
     return model;
@@ -87,12 +89,12 @@ build_gpt_model(ComputeEngine& engine, std::size_t vocab_size = GPT_VOCAB_SIZE,
                 NormType norm_type = NormType::LayerNorm,
                 PrecisionProfile precision = PrecisionProfile{}, bool subln = false,
                 std::size_t n_head_kv = 0, bool tie_embeddings = false,
-                bool inference_only = false)
+                bool inference_only = false, std::size_t cla_group = 1)
 {
     return build_gpt_model(engine, GptConfig{vocab_size, d_model, seq_len, num_heads, d_ff,
                                              num_layers, pos_enc_type, activation, norm_type,
                                              precision, subln, n_head_kv, tie_embeddings,
-                                             inference_only});
+                                             inference_only, cla_group});
 }
 
 // ── 从 ModelSpec 构建 GPT 模型 ──────────────────────────────────────────
@@ -114,7 +116,8 @@ build_gpt_model_from_spec(ComputeEngine& engine, const ModelSpec& spec,
     auto model =
         build_gpt_model(engine, g->vocab_size, g->d_model, g->seq_len, g->num_heads, g->d_ff,
                         g->num_layers, g->pos_encoding, g->activation, g->norm_type, precision,
-                        g->subln, g->n_head_kv, g->tie_embeddings, inference_only);
+                        g->subln, g->n_head_kv, g->tie_embeddings, inference_only,
+                        g->cla_group);
     if (model) model->set_spec(spec);  // 记录架构规格，供 load_model 校验
     return model;
 }
@@ -126,7 +129,8 @@ make_gpt_spec(std::size_t vocab_size, std::size_t d_model, std::size_t seq_len,
               PosEncodingType pos_encoding = PosEncodingType::Learned,
               ActivationType activation = ActivationType::GeLU,
               NormType norm_type = NormType::LayerNorm, bool subln = false,
-              std::size_t n_head_kv = 0, bool tie_embeddings = false)
+              std::size_t n_head_kv = 0, bool tie_embeddings = false,
+              std::size_t cla_group = 1)
 {
     ModelSpec spec;
     auto& g = spec.emplace<GptSpec>();
@@ -142,6 +146,7 @@ make_gpt_spec(std::size_t vocab_size, std::size_t d_model, std::size_t seq_len,
     g.subln = subln;
     g.n_head_kv = n_head_kv;
     g.tie_embeddings = tie_embeddings;
+    g.cla_group = cla_group;
     return spec;
 }
 

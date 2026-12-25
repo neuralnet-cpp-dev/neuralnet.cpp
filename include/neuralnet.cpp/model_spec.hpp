@@ -229,6 +229,9 @@ public:
     std::size_t n_head_kv = 0;       // GQA 的 KV 头数（0 = MHA）
     bool tie_embeddings = false;     // head 复用 token embedding
     WeightQuant weight_quant = WeightQuant::None;
+    // CLA（Cross-Layer Attention）：每 N 个相邻块共用一组 K/V（1 = 关闭）。
+    // 跟随块不建 w_k/w_v → 参数表条目数随组大小变化（旧文件缺键 = 1，零破坏）。
+    std::size_t cla_group = 1;
 
     [[nodiscard]] std::size_t n_head_kv_or_heads() const noexcept
     { return n_head_kv == 0 ? num_heads : n_head_kv; }
@@ -243,7 +246,8 @@ public:
                pos_encoding == p->pos_encoding && activation == p->activation &&
                norm_type == p->norm_type && subln == p->subln &&
                n_head_kv_or_heads() == p->n_head_kv_or_heads() &&
-               tie_embeddings == p->tie_embeddings && weight_quant == p->weight_quant;
+               tie_embeddings == p->tie_embeddings && weight_quant == p->weight_quant &&
+               cla_group == p->cla_group;
     }
     [[nodiscard]] std::string summary(const ModelSpec& shell) const override;
     void write_kv(KeyValueRecord& kv) const override;
@@ -507,7 +511,8 @@ private:
            ",layers=" + std::to_string(num_layers) + (subln ? ",subln=1" : "") +
            (n_head_kv_or_heads() != num_heads ? ",kv_heads=" + std::to_string(n_head_kv_or_heads())
                                               : "") +
-           (tie_embeddings ? ",tied=1" : "") + ")";
+           (tie_embeddings ? ",tied=1" : "") + (cla_group > 1 ? ",cla=" + std::to_string(cla_group) : "") +
+           ")";
 }
 
 [[nodiscard]] inline std::string CnnSpec::summary(const ModelSpec&) const
@@ -569,6 +574,7 @@ inline void GptSpec::write_kv(KeyValueRecord& kv) const
     kv.set("n_head_kv", static_cast<std::uint64_t>(n_head_kv));
     kv.set("tie_embeddings", static_cast<std::uint64_t>(tie_embeddings ? 1 : 0));
     kv.set("weight_quant", static_cast<std::uint64_t>(weight_quant));
+    kv.set("cla_group", static_cast<std::uint64_t>(cla_group));
 }
 
 inline void CnnSpec::write_kv(KeyValueRecord& kv) const
@@ -695,6 +701,8 @@ inline exstl::Result<void> GptSpec::read_kv(const KeyValueRecord& kv)
     v = static_cast<std::uint64_t>(weight_quant);
     get_u64(kv, "weight_quant", v);
     weight_quant = static_cast<WeightQuant>(v);
+    // 缺键 → 保持默认 1（旧文件 = 无 CLA，零破坏）
+    get_size(kv, "cla_group", cla_group);
     return {};
 }
 

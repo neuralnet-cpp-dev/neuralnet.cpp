@@ -114,6 +114,11 @@ inline void print_text_train_usage(const char* prog)  // inline：同 parse_text
     help.opt("--num-heads <n>", "注意力头数 (默认: 4)");
     help.opt("--num-layers <n>", "Transformer 层数 (默认: 4)");
     help.opt("--d-ff <n>", "FFN 中间维度 (默认: 512)");
+    help.opt("--cla-group <n>",
+             "CLA 跨层 KV 共享的分组大小 (默认: 1=关闭)\n每 N 个相邻 block 共用一组 K/V"
+             "（Cross-Layer Attention）：\n组内首块持 K/V 投影，其余块不建 K/V 投影、反向只反向一次；\n"
+             "KV cache 减少为 1/N。与 --checkpoint-every 互斥（检查点下无法保证组长的\n"
+             "缓存重建顺序）");
 
     help.section("学习率调度");
     help.opt("--lr-schedule <type>",
@@ -181,6 +186,7 @@ struct TrainConfig : nn::TextTrainConfig
     nn::PosEncodingType pos_encoding = nn::PosEncodingType::Learned;
     nn::ActivationType activation = nn::ActivationType::GeLU;  // FFN 激活
     nn::NormType norm_type = nn::NormType::LayerNorm;           // 归一化层类型
+    std::size_t cla_group = 1;                                  // CLA 分组（1=关闭）
 
     // batch 录制粒度：在 Transformer block 间按间隔 flush，拆分大提交。
     // 探针实测：flush 粒度是显存与速度的双重杠杆——
@@ -227,6 +233,7 @@ inline constexpr std::string_view kForbiddenResumeFlags[] = {
     "--num-heads",
     "--num-layers",
     "--d-ff",
+    "--cla-group",
     "--model",
     "--f16",
     "--t1_58",
@@ -488,6 +495,11 @@ inline bool parse_text_train_model_flags(int argc, char* argv[], int& i, TrainCo
     if (arg == "--d-ff")
     {
         cfg.d_ff = text_train_number<std::size_t>(argc, argv, i, arg);
+        return true;
+    }
+    if (arg == "--cla-group")
+    {
+        cfg.cla_group = text_train_number<std::size_t>(argc, argv, i, arg);
         return true;
     }
     if (arg == "--positional-encoding")

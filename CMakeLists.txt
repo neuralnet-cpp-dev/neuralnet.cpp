@@ -1358,6 +1358,9 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
     # ── Attention（梯度检查 + forward 一致性 + batch 行号回归）──────────
     nn_add_test_target(attn_test)
 
+    # ── CLA（跨层 KV 共享：参数账 / 解码共享 cache / 保存载入）────────────
+    nn_add_test_target(cla_test)
+
     # ── CrossAttention（issue #33：双输入 / 矩形 / 双路梯度）─────────────
     nn_add_test_target(cross_attention_test)
 
