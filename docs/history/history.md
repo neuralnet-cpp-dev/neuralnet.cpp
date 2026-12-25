@@ -6596,3 +6596,49 @@ DSL 完成（与 AdamWQuant 逐位一致）；参数更新用重建值 m̂ = sm�
 - 关键文件：`audit-report/`（总报告 + 10 分片）、`CMakeLists.txt`、
   `cmake/downstream_smoke.cmake`、`bench/doc_inventory.ps1`、`bench/gui_cli_audit.py`、
   `include/neuralnet.cpp/{training_session,run_driver,text_trainer}.hpp`。
+
+# fold v3：注意力反向改为 fold 表达式生成（LSE/dQ/dK/dV 四折叠，2026-12-25）
+
+- 类型：能力扩展（fold v3）+ 反向重写（去物化）
+- 背景：注意力反向（`attention_backward_rx_`）把 W/P/X 三张 (BH·seq, seq) f32
+  全部物化（b32/h12/seq4096 ⇒ 每张 ~2GB，三者并存），长序列训练显存被 O(seq²)
+  中间量主导；正向早已是单 fold kernel（S 不物化），反向是最后的物化残留。
+- 裁定：用户选「B. fold v3 引擎扩展（单 kernel 反向）」路线（而非层内分块流式）。
+- 引擎扩展（abstraction + CPU/GPU 实现）：
+  ① `FoldSpec.matmul_b`（第二内层收缩段）：与 `matmul` 同网格/同 PC 槽，
+     k/batch 必须逐值相同（validate 强制）；槽位/转置进 key，k/batch 不进；
+  ② `ExprOperandKind::Matmul2` 操作数（仅 fold body；顶层/尾链一律拒）；
+  ③ GPU 生成器（`generate_glsl_fold_v2`）：`Ash2` 预载 + `smm2` 结果槽，
+     块首串行算两段收缩（复用 spart，中间屏障隔开）；`matmul_b` 存在时
+     `invert_kv` 强制关（反转路径的按行分槽与第二预载叠加，收益未实测）；
+  ④ CPU fold 求值：`compute_mm` 提取为可复用 lambda，按段各算一次 C；
+  ⑤ `kernel_cache.hpp` 序列化补 matmul_b；genver **"6"→"7"**（旧缓存 shader
+     不含第二段，必须整代作废）。
+- 层侧（`compute_layer_attention.hpp`）：
+  ① 反向数学换锚：`D = rowsum(dO ⊙ O)`（恒等变形 rowsum(W ⊙ P)，P 也随之消失），
+     O 由 forward 缓存（`O_cache_`）；`LSE = m + log l` 由独立标量 fold 现算；
+  ② 三个梯度 fold：dQ（行=查询，matmul=Q·Kᵀ + matmul_b=dO·Vᵀ，vecacc b=Kᵀ 布局）、
+     dK（行=键的转置网格，matmul=K·Qᵀ + matmul_b=V·dOᵀ，vecacc b=Qᵀ）、
+     dV（行=键，单段 matmul，vecacc b=dOᵀ）；转置网格的因果掩码用 Lt(Col,Row)、
+     ALiBi 用 (Row−Col)，与正向镜像（`emit_bwd_mask` 统一发射）；
+  ③ GQA：反向在"满头"空间做（转置收缩无法在 kernel 内做头分组累加，dK/dV 的
+     B 侧会落到 n_rep 个查询头），K/V 先 gather 展开（索引按 batch 缓存），
+     梯度仍由既有 `fold_kv` 归并回 n_head_kv 头；
+  ④ scale 补乘保持旧语义（forward 把 1/√d_k 折进 Q → dQ 补乘同因子）；
+  ⑤ 删除 `recompute_W_`（唯一调用点已换）。
+- 验收：主仓 ctest **82/82**（含 downstream_smoke）；`attn_test` 新增
+  `--n-head-kv` 数值梯度（MQA 变体，含 doc/alibi 变体照旧）与 GQA(MQA)
+  CPU/GPU 反向 + 参数梯度一致性（max_abs 5.96e-07）。`doc_attn_test` /
+  `expr_cpu_test`（fold 前向对拍）/ `gpt` 系模型测试全绿（前向路径逐位不变——
+  只新增反向结构，forward fold spec 未改）。
+- 成本口径：反向的 QKᵀ 由 1 次变 4 次（LSE/dQ/dK/dV 各一次；dP 由 matmul_b
+  在同一 kernel 内算，不额外建 kernel），大 matmul 总数 5→6；换来 O(seq²) 中间量
+  全部消失（峰值只剩每头行标量 + 块局部 (BLOCK,seq) 级流量）。
+- 未做（登记）：① dK/dV 的转置网格未做 tri_skip（三角方向相反，v1 全量算，
+  半区靠 exp(−inf)=0 丢弃）；② dK+dV 合并为单 fold（需多 vecacc 槽）未做；
+  ③ `invert_kv` 与 matmul_b 的组合未实测（当前强制关）；④ LSE 若能从 forward
+  导出（fold 标量态 extras）可省一次 QKᵀ——列为后续优化。
+- 关键文件：`expr_spec.hpp`（FoldSpec/Matmul2/validate/key）、`expr_glsl_gen.hpp`
+  （v2 生成器）、`compute_cpu_engine.hpp`（fold 求值）、`kernel_cache.hpp`
+  （序列化 + genver）、`compute_layer_attention.hpp`（四个 fold 构造 + 反向）、
+  `attn_gradcheck.cpp` / `attn_test.cpp`（验收）。

@@ -212,6 +212,299 @@ enum class AttnMaskKind
     return s;
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// 反向 fold 构造（fold v3）：LSE / dQ / dK / dV
+//
+// 数学（单头，P=softmax 权重，D_i = Σ_j dO_i·O_i 已由调用方算好）：
+//   LSE_i  = m_i + log l_i               （dK/dV 的归一化输入）
+//   dQ_i   = Σ_j K_j · e^{S_ij−LSE_i} · (dO_i·V_j − D_i)
+//   dK_j   = Σ_i Q_i · e^{S_ij−LSE_i} · (dO_i·V_j − D_i)   （转置网格：行=键）
+//   dV_j   = Σ_i dO_i · e^{S_ij−LSE_i}                      （转置网格：行=键）
+// 与 FlashAttention-2 反向的数学等价（W 不物化、逐块消费），差异是归一化
+//   用**外部传入的 LSE**（本库不复用前向 m/l，故用一次独立 fold 现算）。
+// 网格朝向：dQ/LSE 行=查询（与 forward 同）；dK/dV 行=键（"转置收缩"）——
+//   因果掩码用 Lt(Col,Row)、ALiBi 偏置用 (Row−Col)，与正向镜像。
+// ══════════════════════════════════════════════════════════════════════════
+struct BwdMaskParams
+{
+    bool causal = false;
+    bool doc = false;
+    bool slope = false;
+    bool transposed = false;
+    std::uint8_t slot_slope = 0;
+    std::uint8_t slot_dc = 0;
+    std::uint8_t slot_ids = 0;
+};
+
+// 掩码 + 位置偏置链（与 make_fold_attn_o 的指令序同构：因果 → 文档 → ALiBi）
+[[nodiscard]] inline std::uint8_t emit_bwd_mask(std::vector<ExprInstr>& body, std::uint8_t nreg,
+                                                std::uint8_t& S, const BwdMaskParams& mp)
+{
+    const auto ins2 = [](ExprOp op, std::uint8_t dst, ExprOperand a, ExprOperand b)
+    {
+        ExprInstr i;
+        i.op = static_cast<uint8_t>(op);
+        i.dst = dst;
+        i.a = a;
+        i.b = b;
+        return i;
+    };
+    const auto ins3 = [](ExprOp op, std::uint8_t dst, ExprOperand a, ExprOperand b, ExprOperand c)
+    {
+        ExprInstr i;
+        i.op = static_cast<uint8_t>(op);
+        i.dst = dst;
+        i.a = a;
+        i.b = b;
+        i.c = c;
+        return i;
+    };
+    if (mp.causal)
+    {
+        const std::uint8_t cmp = nreg++;
+        body.push_back(mp.transposed ? ins2(ExprOp::Lt, cmp, col(), row())
+                                     : ins2(ExprOp::Gt, cmp, col(), row()));
+        const std::uint8_t sel = nreg++;
+        body.push_back(ins3(ExprOp::Select, sel, reg(cmp), cst(1), cst(0)));
+        const std::uint8_t sm = nreg++;
+        body.push_back(ins2(ExprOp::Add, sm, reg(S), reg(sel)));
+        S = sm;
+    }
+    if (mp.doc)
+    {
+        const std::uint8_t ne = nreg++;
+        body.push_back(ins2(ExprOp::Ne, ne, input(mp.slot_dc), input(mp.slot_ids)));
+        const std::uint8_t ds = nreg++;
+        body.push_back(ins3(ExprOp::Select, ds, reg(ne), cst(1), cst(0)));
+        const std::uint8_t sm = nreg++;
+        body.push_back(ins2(ExprOp::Add, sm, reg(S), reg(ds)));
+        S = sm;
+    }
+    if (mp.slope)
+    {
+        const std::uint8_t off = nreg++;
+        body.push_back(mp.transposed ? ins2(ExprOp::Sub, off, row(), col())
+                                     : ins2(ExprOp::Sub, off, col(), row()));
+        const std::uint8_t sl = nreg++;
+        body.push_back(ins2(ExprOp::Mul, sl, input(mp.slot_slope), reg(off)));
+        const std::uint8_t sa = nreg++;
+        body.push_back(ins2(ExprOp::Add, sa, reg(S), reg(sl)));
+        S = sa;
+    }
+    return nreg;
+}
+
+// 尾部可选输入的槽位/视图追加（顺序：slope → doc_col → doc_ids，与 forward 一致）
+inline void append_bwd_mask_views(std::vector<ExprView>& views, std::uint32_t bh, std::uint32_t seq,
+                                  BwdMaskParams& mp)
+{
+    std::uint8_t slot = static_cast<std::uint8_t>(views.size());
+    if (mp.slope)
+    {
+        mp.slot_slope = slot++;
+        views.push_back(batch_mod(bh));
+    }
+    if (mp.doc)
+    {
+        mp.slot_dc = slot++;
+        views.push_back(row_broadcast());
+        mp.slot_ids = slot++;
+        views.push_back(batch_col(seq));
+    }
+}
+
+// LSE fold：行=查询，输出 (rows,1) = m + log l
+[[nodiscard]] inline ExprSpec make_fold_attn_lse(std::uint32_t seq, std::uint32_t dk,
+                                                 std::uint32_t bh, AttnMaskKind mask,
+                                                 bool score_bias)
+{
+    ExprSpec s;
+    FoldSpec f;
+    f.k = seq;
+    f.num_state = 2; // 0 = m, 1 = l
+    f.inits = {-std::numeric_limits<Scalar>::infinity(), Scalar{0}};
+    f.matmul = MatmulSpec{0, 1, 1, 0, dk, bh};
+    s.consts = {Scalar{0}, -std::numeric_limits<Scalar>::infinity()};
+    const bool has_doc = (mask == AttnMaskKind::CausalDoc);
+    const bool has_causal = (mask != AttnMaskKind::Plain);
+    f.tri_skip = has_causal;
+    s.views = {linear(), linear()};
+    BwdMaskParams mp{has_causal, has_doc, score_bias, false, 0, 0, 0};
+    append_bwd_mask_views(s.views, bh, seq, mp);
+
+    std::uint8_t nreg = 2;
+    std::vector<ExprInstr> body;
+    const auto ins2 = [](ExprOp op, std::uint8_t dst, ExprOperand a, ExprOperand b)
+    {
+        ExprInstr i;
+        i.op = static_cast<uint8_t>(op);
+        i.dst = dst;
+        i.a = a;
+        i.b = b;
+        return i;
+    };
+    const std::uint8_t s0 = nreg++;
+    body.push_back(ins2(ExprOp::Add, s0, matmul_op(), cst(0)));
+    std::uint8_t S = s0;
+    nreg = emit_bwd_mask(body, nreg, S, mp);
+    const std::uint8_t m_old = nreg++;
+    body.push_back(ins2(ExprOp::Add, m_old, reg(0), cst(0)));
+    const std::uint8_t blk_m = nreg++;
+    body.push_back(ins2(ExprOp::RowMax, blk_m, reg(S), {}));
+    body.push_back(ins2(ExprOp::Max, 0, reg(m_old), reduce(blk_m)));
+    const std::uint8_t dm = nreg++;
+    body.push_back(ins2(ExprOp::Sub, dm, reg(m_old), reg(0)));
+    const std::uint8_t alpha = nreg++;
+    body.push_back(ins2(ExprOp::Exp, alpha, reg(dm), {}));
+    const std::uint8_t es = nreg++;
+    body.push_back(ins2(ExprOp::Sub, es, reg(S), reg(0)));
+    const std::uint8_t e = nreg++;
+    body.push_back(ins2(ExprOp::Exp, e, reg(es), {}));
+    const std::uint8_t blk_l = nreg++;
+    body.push_back(ins2(ExprOp::RowSum, blk_l, reg(e), {}));
+    const std::uint8_t la = nreg++;
+    body.push_back(ins2(ExprOp::Mul, la, reg(1), reg(alpha)));
+    body.push_back(ins2(ExprOp::Add, 1, reg(la), reduce(blk_l)));
+    f.body = std::move(body);
+    // finalize：LSE = m + log(l)（单列输出）
+    const std::uint8_t lg = nreg++;
+    const std::uint8_t fout = nreg++;
+    f.finalize = {ins2(ExprOp::Log, lg, reg(1), {}),
+                  ins2(ExprOp::Add, fout, reg(0), reg(lg))};
+    s.fold = std::move(f);
+    s.num_regs = nreg;
+    return s;
+}
+
+// dQ fold：行=查询、列=键；两段收缩 S=Q·Kᵀ（matmul）、dP=dO·Vᵀ（matmul_b）
+[[nodiscard]] inline ExprSpec make_fold_attn_dq(std::uint32_t seq, std::uint32_t dk,
+                                                std::uint32_t bh, AttnMaskKind mask,
+                                                bool score_bias)
+{
+    ExprSpec s;
+    FoldSpec f;
+    f.k = seq;
+    f.num_state = 1;
+    f.inits = {Scalar{0}};
+    f.vec_state_len = dk;
+    f.matmul = MatmulSpec{0, 1, 1, 0, dk, bh};    // A=Q, B=K
+    f.matmul_b = MatmulSpec{2, 3, 1, 0, dk, bh};  // A=dO, B=V
+    s.consts = {Scalar{0}, -std::numeric_limits<Scalar>::infinity()};
+    const bool has_doc = (mask == AttnMaskKind::CausalDoc);
+    const bool has_causal = (mask != AttnMaskKind::Plain);
+    f.tri_skip = has_causal;
+    // 视图：0=Q 1=K 2=dO 3=V 4=K_t 5=LSE 6=D [+slope/doc]
+    s.views = {linear(), linear(), linear(), linear(), linear(), row_broadcast(),
+               row_broadcast()};
+    BwdMaskParams mp{has_causal, has_doc, score_bias, false, 0, 0, 0};
+    append_bwd_mask_views(s.views, bh, seq, mp);
+
+    std::uint8_t nreg = 1;
+    std::vector<ExprInstr> body;
+    const auto ins2 = [](ExprOp op, std::uint8_t dst, ExprOperand a, ExprOperand b)
+    {
+        ExprInstr i;
+        i.op = static_cast<uint8_t>(op);
+        i.dst = dst;
+        i.a = a;
+        i.b = b;
+        return i;
+    };
+    const std::uint8_t s0 = nreg++;
+    body.push_back(ins2(ExprOp::Add, s0, matmul_op(), cst(0)));
+    std::uint8_t S = s0;
+    nreg = emit_bwd_mask(body, nreg, S, mp);
+    // e = exp(S − LSE)
+    const std::uint8_t es = nreg++;
+    body.push_back(ins2(ExprOp::Sub, es, reg(S), input(5)));
+    const std::uint8_t e = nreg++;
+    body.push_back(ins2(ExprOp::Exp, e, reg(es), {}));
+    // x = e · (dP − D)
+    const std::uint8_t dp = nreg++;
+    body.push_back(ins2(ExprOp::Sub, dp, matmul_op2(), input(6)));
+    const std::uint8_t x = nreg++;
+    body.push_back(ins2(ExprOp::Mul, x, reg(e), reg(dp)));
+    f.body = std::move(body);
+    f.vecacc = VecAccSpec{0, x, 4, 0, 0}; // weight=x, b=K_t, 无 rescale
+    const std::uint8_t fout = nreg++;
+    f.finalize = {ins2(ExprOp::Add, fout, vec_state(0), cst(0))};
+    s.fold = std::move(f);
+    s.num_regs = nreg;
+    return s;
+}
+
+// dK / dV fold：行=键、列=查询（转置收缩）
+//   is_dv=false：两段收缩（Sᵀ=K·Qᵀ、dPᵀ=V·dOᵀ），weight=e·(dPᵀ−D)，b=Q_t
+//   is_dv=true ：一段收缩（Sᵀ=K·Qᵀ），weight=e，b=dO_t
+[[nodiscard]] inline ExprSpec make_fold_attn_dkv(std::uint32_t seq, std::uint32_t dk,
+                                                 std::uint32_t bh, AttnMaskKind mask,
+                                                 bool score_bias, bool is_dv)
+{
+    ExprSpec s;
+    FoldSpec f;
+    f.k = seq;
+    f.num_state = 1;
+    f.inits = {Scalar{0}};
+    f.vec_state_len = dk;
+    f.matmul = MatmulSpec{0, 1, 1, 0, dk, bh}; // A=K, B=Q（行=键的镜像读）
+    if (!is_dv) f.matmul_b = MatmulSpec{2, 3, 1, 0, dk, bh}; // A=V, B=dO
+    s.consts = {Scalar{0}, -std::numeric_limits<Scalar>::infinity()};
+    const bool has_doc = (mask == AttnMaskKind::CausalDoc);
+    const bool has_causal = (mask != AttnMaskKind::Plain);
+    f.tri_skip = false; // 转置网格的三角方向相反，不做整块跳过（v1）
+    // 视图：is_dv=false → 0=K 1=Q 2=V 3=dO 4=Q_t 5=LSE_t 6=D_t
+    //       is_dv=true  → 0=K 1=Q 2=dO_t 3=LSE_t
+    if (is_dv)
+    {
+        s.views = {linear(), linear(), linear(), batch_col(seq)};
+    }
+    else
+    {
+        s.views = {linear(), linear(), linear(), linear(), linear(), batch_col(seq),
+                   batch_col(seq)};
+    }
+    BwdMaskParams mp{has_causal, has_doc, score_bias, true, 0, 0, 0};
+    append_bwd_mask_views(s.views, bh, seq, mp);
+    const std::uint8_t slot_lse = is_dv ? 3 : 5;
+    const std::uint8_t slot_d = 6; // 仅 is_dv=false 使用
+
+    std::uint8_t nreg = 1;
+    std::vector<ExprInstr> body;
+    const auto ins2 = [](ExprOp op, std::uint8_t dst, ExprOperand a, ExprOperand b)
+    {
+        ExprInstr i;
+        i.op = static_cast<uint8_t>(op);
+        i.dst = dst;
+        i.a = a;
+        i.b = b;
+        return i;
+    };
+    const std::uint8_t s0 = nreg++;
+    body.push_back(ins2(ExprOp::Add, s0, matmul_op(), cst(0)));
+    std::uint8_t S = s0;
+    nreg = emit_bwd_mask(body, nreg, S, mp);
+    const std::uint8_t es = nreg++;
+    body.push_back(ins2(ExprOp::Sub, es, reg(S), input(slot_lse)));
+    const std::uint8_t e = nreg++;
+    body.push_back(ins2(ExprOp::Exp, e, reg(es), {}));
+    std::uint8_t weight = e;
+    if (!is_dv)
+    {
+        const std::uint8_t dp = nreg++;
+        body.push_back(ins2(ExprOp::Sub, dp, matmul_op2(), input(slot_d)));
+        const std::uint8_t x = nreg++;
+        body.push_back(ins2(ExprOp::Mul, x, reg(e), reg(dp)));
+        weight = x;
+    }
+    f.body = std::move(body);
+    f.vecacc = VecAccSpec{0, weight, static_cast<std::uint8_t>(is_dv ? 2 : 4), 0, 0};
+    const std::uint8_t fout = nreg++;
+    f.finalize = {ins2(ExprOp::Add, fout, vec_state(0), cst(0))};
+    s.fold = std::move(f);
+    s.num_regs = nreg;
+    return s;
+}
+
 
 } // namespace expr
 
@@ -486,8 +779,16 @@ protected:
     std::unique_ptr<Layer> attn_sub_norm_;
 
     // forward 缓存（rearranged 版本，供 backward 直接使用；得分矩阵类量
-    // 不作缓存——W/m/l/attn 均不物化，W 在 backward 重算）
+    // 不作缓存——W/m/l/attn 均不物化）
     Tensor Q_cache_, K_cache_, V_cache_;  // (batch*H*d_k, seq) rearranged
+    // fold v3 反向所需的每头注意力输出（(batch*H*seq, d_k) 行主序，未除 l 前
+    // 即 O_t）——D = rowsum(dO ⊙ O) 取代旧路径的 rowsum(W ⊙ P)，把 P 从反向里
+    // 整个消掉；只在 forward 非 checkpoint 模式缓存（recompute 时逐层回填）。
+    Tensor O_cache_;
+    // GQA 满头展开索引（(batch·H·d_k, 1)）：反向 fold 的转置收缩做不到 kernel
+    // 内头分组累加，dK/dV 在"满头"空间算完再走既有 fold_kv 归并；按 batch 缓存。
+    mutable Tensor gqa_expand_full_idx_;
+    mutable std::size_t gqa_full_batch_ = 0;
 
     // ── 掩码策略工厂 ────────────────────────────────────────────────────
     //  子类按自己的掩码语义覆写；只在**配置期**调用（构造 / set_doc_ids），
@@ -658,6 +959,7 @@ public:
         Q_cache_ = Tensor{};
         K_cache_ = Tensor{};
         V_cache_ = Tensor{};
+        O_cache_ = Tensor{};
         // 掩码/偏置描述子（掩码策略持有的 doc/slopes 缓存）小而常驻，
         // 不随激活清理
         w_q_->clear_cache();
@@ -674,6 +976,7 @@ public:
         if (Q_cache_.valid()) r.emplace_back(Q_cache_);
         if (K_cache_.valid()) r.emplace_back(K_cache_);
         if (V_cache_.valid()) r.emplace_back(V_cache_);
+        if (O_cache_.valid()) r.emplace_back(O_cache_);
         auto wq = w_q_->activation_cache();
         r.insert(r.end(), wq.begin(), wq.end());
         auto wk = w_k_->activation_cache();
@@ -797,7 +1100,7 @@ public:
             Q_cache_ = std::move(Q);
             K_cache_ = std::move(K);
             V_cache_ = std::move(V);
-            // m/l 不作缓存（backward 内 softmax 归一化，见 recompute_W_ 注释）
+            O_cache_ = std::move(O_t);
         }
         // 掩码恒在 fold body 内生效（mask_->mask_kind() 选掩码种类），绝不物化；
         // 位置偏置作为正交的第二维一并交给 fold 构造（pos_->has_score_bias()）
@@ -1018,114 +1321,152 @@ public:
     }
 
 protected:
-    // ── 注意力 R/X 反向分解（backward 的 3-7 步）────────────────────────────
+    // ── 注意力反向（fold v3：LSE / dQ / dK / dV 四个折叠表达式）───────────
     // 输入 grad_concat_re = dO，布局 (batch*H*d_k, seq)；输出 Q/K/V 的梯度（同布局，
-    // 已含位置编码的反角旋转）。公式（单头）：
-    //   P = dO^T × V，W 由 Q/K 重算（见 recompute_W_），R = row_sum(W ⊙ P)
-    //   X = W ⊙ (P − R)，gQ = K × X^T，gK = Q × X，gV = W^T × G
-    // 与 recompute_W_ 同一粒度：一个自洽的数学段，调用点只剩"进布局、出布局"。
+    // 已含位置编码的反角旋转）。数学（单头，W = softmax(mask+bias(S))，D = dO·O）：
+    //   LSE = m + log l                          （一次标量 fold，行标量→(rows,1)）
+    //   dQ  = Σ_j K_j·e^{S_ij−LSE_i}·(dO_i·V_j − D_i)   （fold：行=查询，两段收缩）
+    //   dK  = Σ_i Q_i·e^{S_ij−LSE_i}·(dO_i·V_j − D_i)   （fold：行=键，两段收缩）
+    //   dV  = Σ_i dO_i·e^{S_ij−LSE_i}                  （fold：行=键，一段收缩）
+    // 与旧物化路径（W/P/X 三张 (BH·seq, seq)）数学等价；中间量只剩每头行标量，
+    // 不再有 O(seq²) 的物化张量。dQ/dK 的 S 与 dP 两段收缩由 fold v3 的
+    // matmul + matmul_b 在同一 kernel 内一次算完（Matmul2 操作数）。
+
+    // GQA：把 K/V（n_head_kv 个头）按块映射展开到 num_heads 个头（gather）。
+    // 只在反向用（前向仍走 fold 的 HeadGroup 视图，零展开）。
+    [[nodiscard]] exstl::Result<Tensor> expand_kv_rows_(ComputeEngine& engine, const Tensor& kv,
+                                                        std::size_t batch)
+    {
+        const std::size_t rows = batch * num_heads_ * d_k_;
+        if (!gqa_expand_full_idx_.valid() || gqa_full_batch_ != batch)
+        {
+            const std::size_t n_rep = num_heads_ / n_head_kv_;
+            std::vector<Scalar> idx(rows);
+            for (std::size_t b = 0; b < batch; ++b)
+                for (std::size_t h = 0; h < num_heads_; ++h)
+                    for (std::size_t r = 0; r < d_k_; ++r)
+                        idx[(b * num_heads_ + h) * d_k_ + r] =
+                            static_cast<Scalar>((b * n_head_kv_ + h / n_rep) * d_k_ + r);
+            EX_TRY(u, nn::upload_span(engine, rows, 1, Precision::F32, idx));
+            gqa_expand_full_idx_ = std::move(*u);
+            gqa_full_batch_ = batch;
+        }
+        return engine.gather_rows(kv, gqa_expand_full_idx_);
+    }
+
+    // (BH·d_k, seq) → (BH·seq, d_k)：vecacc b_input / 行向量布局的逆变换
+    [[nodiscard]] exstl::Result<Tensor> head_transpose_(ComputeEngine& engine, const Tensor& x,
+                                                        std::size_t BH, std::size_t seq)
+    {
+        EX_TRY(t, engine.transpose(x));                         // (seq, BH·d_k)
+        return engine.rearrange_3d(*t, seq, BH, d_k_, false);   // (BH·seq, d_k)
+    }
+
+    // fold 求值（base 输入 + 掩码/位置偏置尾部输入；尾部顺序恒为 slope→doc）
+    [[nodiscard]] exstl::Result<Tensor> eval_attn_fold_(ComputeEngine& engine,
+                                                        const nn::ExprSpec& spec,
+                                                        const std::vector<Tensor>& base,
+                                                        std::size_t rows, std::size_t cols)
+    {
+        std::vector<Tensor> in = base;
+        pos_->append_score_bias_inputs(in);
+        mask_->append_fold_inputs(in);
+        EX_TRY(v, nn::validate_expr_spec(spec, in.size()));
+        return engine.eval_expr(spec, in, rows, cols, p_.compute);
+    }
+
     [[nodiscard]] exstl::Result<void>
     attention_backward_rx_(ComputeEngine& engine, const Tensor& grad_concat_re, std::size_t BH,
                            std::size_t seq, Tensor& grad_Q_re, Tensor& grad_K_re,
-                           Tensor& grad_V_re) const
+                           Tensor& grad_V_re)
     {
-        // P = grad_A = batched_matmul(grad_concat^T, V, BH, true, false)
-        // forward: O = V × A^T → grad_A = grad_O^T × V（后续 R/X 分解的 P 输入）
-        // dsl::matmul(batch)（GPU 首次执行时按结构 key 现编并写 `.nnk` 缓存）；
-        // 输出形状：transA=true → rows=BH*A.cols()；transB=false → cols=B.cols()
-        // GQA：V_cache_ 存的是 n_head_kv 个头 → B 侧按头分组比取行块
-        const std::uint32_t kvr = static_cast<std::uint32_t>(kv_ratio_);
-        auto grad_A =
-            dsl::compute(engine, dsl::matmul_kv(grad_concat_re, V_cache_, true, false, BH, 1, kvr),
-                         BH * grad_concat_re.cols(), V_cache_.cols(), p_.compute);
-        EX_TRY_CHECK(grad_A);
-        nn_dbg_scan("attn.grad_A", engine, *grad_A);
-        // G = grad_concat_re^T 按 batch 转置 → (BH*seq, d_k)，
-        // 供 grad_V[j][k] = Σ_i W·G[i][k]（同 V 的布局转换）
-        EX_TRY(G_T_full, engine.transpose(grad_concat_re));
-        EX_TRY(G, engine.rearrange_3d(*G_T_full, seq, BH, d_k_, false));
-        // ── IR 路径（R/X 表达式 + batched matmul）──
-        //   从 Q/K 重算 W（W 与 m/l 均不缓存——recompute_W_ 内部
-        //   softmax 单表达式归一化）；
-        //   FLOPs ×1.5-2（QK^T 重算），训练可接受。
-        EX_TRY(W_re, recompute_W_(engine, Q_cache_, K_cache_, BH, seq));
-        nn_dbg_scan("attn.W_re", engine, *W_re);
-        //   R  = row_sum(W·P)                     → (BH*seq, 1)
-        //   X  = scale·W·(P − R)                  → (BH*seq, seq)（物化）
-        //   grad_Q = K × X^T；grad_K = Q × X；grad_V = W^T × G
-        auto R = dsl::compute_reduce(
-            engine, dsl::row_reduce_sum(dsl::leaf(*W_re) * dsl::leaf(*grad_A)), BH * seq, seq);
-        EX_TRY_CHECK(R);
-        nn_dbg_scan("attn.R", engine, *R);
-        auto X = dsl::compute(engine,
-                              dsl::leaf(*W_re) * (dsl::leaf(*grad_A) - dsl::row_broadcast(*R)),
-                              BH * seq, seq, p_.compute);
-        EX_TRY_CHECK(X);
-        nn_dbg_scan("attn.X", engine, *X);
-        // grad_Q = K × X^T（K_b (d_k,seq)，X_b (seq,seq) 按 X^T 使用）
-        // dsl::matmul(batch)（transA=F,transB=T → rows=K.rows(), cols=X.rows()/BH）
-        // GQA：A 侧 K 只存 n_head_kv 个头 → 按头分组比取行块；输出仍是
-        //   **全 H 头**（rows = BH·d_k），即"紧输入 → 满输出"的映射。
-        auto gq = dsl::compute(engine, dsl::matmul_kv(K_cache_, *X, false, true, BH, kvr, 1),
-                               BH * d_k_, X->rows() / BH, p_.compute);
-        EX_TRY_CHECK(gq);
-        nn_dbg_scan("attn.gq(pre-scale)", engine, *gq);
-        // grad_Q 补乘 scale（forward 把 scale 折进了 Q）：compute_into 原地
-        // （同 forward 2.6 的写法；rparam 承载 scale 值不进 key）
+        if (!Q_cache_.valid() || !K_cache_.valid() || !V_cache_.valid() || !O_cache_.valid())
+            EX_FAIL("AttentionBase backward: forward 缓存缺失（checkpoint 模式需 forward_recompute）");
+        const std::size_t dk = d_k_;
+        const std::size_t batch = BH / num_heads_;
+
+        // 0. GQA：K/V 展开到满头（转置收缩的 dK/dV 在 kernel 内无法做头分组累加，
+        //    故在满头空间算完，再由 backward() 的 fold_kv 归并回 n_head_kv 个头）
+        Tensor K_exp, V_exp;
+        const Tensor* Kp = &K_cache_;
+        const Tensor* Vp = &V_cache_;
+        if (kv_ratio_ > 1)
         {
-            auto gqs = dsl::compute_into(engine, dsl::leaf(*gq) * dsl::rparam(scale_), *gq);
-            EX_TRY_CHECK(gqs);
+            EX_TRY(ke, expand_kv_rows_(engine, K_cache_, batch));
+            K_exp = std::move(*ke);
+            EX_TRY(ve, expand_kv_rows_(engine, V_cache_, batch));
+            V_exp = std::move(*ve);
+            Kp = &K_exp;
+            Vp = &V_exp;
         }
-        // grad_K = Q × X（dsl::matmul(batch)：false,false → rows=Q.rows(), cols=X.cols()）
-        auto gk = dsl::compute(engine, dsl::matmul(Q_cache_, *X, false, false, BH),
-                               Q_cache_.rows(), X->cols(), p_.compute);
-        EX_TRY_CHECK(gk);
-        nn_dbg_scan("attn.gk", engine, *gk);
-        // grad_V = W^T × G（W_b (seq,seq) 按 W^T 使用，G_b (seq,d_k)）→ (BH*seq, d_k)
-        // dsl::matmul(batch)：transA=T,transB=F → rows=BH*W.cols(), cols=G.cols()
-        auto gv_t = dsl::compute(engine, dsl::matmul(*W_re, *G, true, false, BH),
-                                 BH * W_re->cols(), G->cols(), p_.compute);
-        EX_TRY_CHECK(gv_t);
-        // grad_V 转置回 (BH*d_k, seq)（与 forward 的 V_t→V 逆变换一致）
-        EX_TRY(gv_T, engine.transpose(*gv_t));
-        EX_TRY(gv_re, engine.rearrange_3d(*gv_T, d_k_, BH, seq, false));
-        nn_dbg_scan("attn.gv_re", engine, *gv_re);
+
+        // 1. dO 的 (BH·seq, d_k) 行主序布局（D 与 dV 的 vecacc b 输入）
+        EX_TRY(dOt, head_transpose_(engine, grad_concat_re, BH, seq));
+
+        // 2. D = rowsum(dO ⊙ O)（恒等变形：rowsum(W ⊙ P)，但不需要 W/P）
+        auto D = dsl::compute_reduce(engine,
+                                     dsl::row_reduce_sum(dsl::leaf(*dOt) * dsl::leaf(O_cache_)),
+                                     BH * seq, dk);
+        EX_TRY_CHECK(D);
+
+        // 3. 掩码/位置偏置输入（doc ids、ALiBi 斜率；四个 fold 共用一套）
+        EX_TRY(pb, pos_->prepare_score_bias(engine, batch, seq));
+        EX_TRY(pm, mask_->prepare(engine, batch, seq));
+
+        // 4. LSE = m + log l（dK/dV 的归一化输入；行=查询，与 forward 同朝向）
+        const nn::ExprSpec lse_spec = nn::expr::make_fold_attn_lse(
+            seq, dk, BH, mask_->mask_kind(), pos_->has_score_bias());
+        EX_TRY(lse, eval_attn_fold_(engine, lse_spec, {Q_cache_, *Kp}, BH * seq, 1));
+
+        // 5. dQ（行=查询）：S=Q·Kᵀ（matmul）+ dP=dO·Vᵀ（matmul_b）
+        EX_TRY(Kt, head_transpose_(engine, *Kp, BH, seq));
+        const nn::ExprSpec dq_spec = nn::expr::make_fold_attn_dq(
+            seq, dk, BH, mask_->mask_kind(), pos_->has_score_bias());
+        EX_TRY(dq, eval_attn_fold_(engine, dq_spec,
+                                   {Q_cache_, *Kp, grad_concat_re, *Vp, *Kt, *lse, *D},
+                                   BH * seq, dk));
+
+        // 6. dK（行=键，转置收缩）：Sᵀ=K·Qᵀ + dPᵀ=V·dOᵀ
+        EX_TRY(Qt, head_transpose_(engine, Q_cache_, BH, seq));
+        EX_TRY(lseT, engine.transpose(*lse));   // (1, BH·seq)：BatchCol 视图
+        EX_TRY(DT, engine.transpose(*D));
+        const nn::ExprSpec dk_spec = nn::expr::make_fold_attn_dkv(
+            seq, dk, BH, mask_->mask_kind(), pos_->has_score_bias(), /*is_dv=*/false);
+        EX_TRY(dkf, eval_attn_fold_(engine, dk_spec,
+                                    {*Kp, Q_cache_, *Vp, grad_concat_re, *Qt, *lseT, *DT},
+                                    BH * seq, dk));
+
+        // 7. dV（行=键）：只要 Sᵀ 与 LSE
+        const nn::ExprSpec dv_spec = nn::expr::make_fold_attn_dkv(
+            seq, dk, BH, mask_->mask_kind(), pos_->has_score_bias(), /*is_dv=*/true);
+        EX_TRY(dvf, eval_attn_fold_(engine, dv_spec, {*Kp, Q_cache_, *dOt, *lseT}, BH * seq, dk));
+
+        // 8. (BH·seq, d_k) → (BH·d_k, seq)（与 forward 的 O_t→concat 逆变换一致）
+        const auto to_re = [&](const Tensor& t) -> exstl::Result<Tensor>
+        {
+            EX_TRY(tt, engine.transpose(t));
+            return engine.rearrange_3d(*tt, dk, BH, seq, false);
+        };
+        EX_TRY(gq, to_re(*dq));
+        EX_TRY(gk, to_re(*dkf));
+        EX_TRY(gv, to_re(*dvf));
         grad_Q_re = std::move(*gq);
         grad_K_re = std::move(*gk);
-        grad_V_re = std::move(*gv_re);
+        grad_V_re = std::move(*gv);
 
+        // forward 把 scale(1/√d_k) 折进 Q（Q *= scale）→ dQ 需补乘同一因子
+        //（与旧路径同一处理；rparam 承载 scale 值不进 expr_spec_key）
+        {
+            auto gqs =
+                dsl::compute_into(engine, dsl::leaf(grad_Q_re) * dsl::rparam(scale_), grad_Q_re);
+            EX_TRY_CHECK(gqs);
+        }
         // 位置编码 backward：对 Q/K 梯度施加反角旋转
         // （RoPE 的旋转矩阵正交，逆 = 转置 = 反角：grad*cos − rot(grad)*sin；
         //   非 RoPE 策略 = 恒等，无标志位判断）
         EX_TRY(q_rot, pos_->apply_qk(engine, grad_Q_re, seq, /*backward=*/true));
         EX_TRY(k_rot, pos_->apply_qk(engine, grad_K_re, seq, /*backward=*/true));
         return {};
-    }
-
-    // ── 从 Q/K 重算 S 与 W（backward 用）───────────────────────────────
-    //   W 与 m/l 均不作缓存：softmax 单表达式在 kernel 内部归一化，m/l 不外溢。
-    //   S 由两条**正交**的链依次得到（各一次虚调用，无变体判断链）：
-    //     1) S = mask(Q·Kᵀ)              —— 掩码策略（因果 / 文档）
-    //     2) S += bias(S)（原地）         —— 位置编码策略（ALiBi；其余 no-op）
-    //     3) W = softmax(S)（归约快路径）
-    // 返回 (BH*seq, seq) 的 softmax 归一化权重；attention FLOPs ×1.5–2
-    // （QK^T 在 backward 重算），训练可接受。
-    [[nodiscard]] exstl::Result<Tensor> recompute_W_(ComputeEngine& engine, const Tensor& Q,
-                                              const Tensor& K, std::size_t BH,
-                                              std::size_t seq) const
-    {
-        EX_TRY(sres, mask_->masked_scores(engine, Q, K, BH, seq, p_, kv_ratio_));
-        Tensor S = std::move(*sres);
-        // 位置偏置：原地叠加（零额外分配）；非 ALiBi 策略是 no-op
-        EX_TRY_CHECK(pos_->apply_score_bias(engine, S, BH, seq));
-        // W = softmax(S)：单表达式归约快路径——与 Softmax::forward
-        // 同构：ReduceRef 直接参与算术按行广播；m/l 在 kernel 内部归一化，
-        // 不作为输入/缓存存在。
-        return dsl::compute(
-            engine,
-            dsl::exp(dsl::leaf(S) - dsl::row_reduce_max(S)) /
-                dsl::row_reduce_sum(dsl::exp(dsl::leaf(S) - dsl::row_reduce_max(S))),
-            BH * seq, seq, p_.compute);
     }
 };
 

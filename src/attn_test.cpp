@@ -256,6 +256,101 @@ static int mha_bidirectional_probe()
     return failures;
 }
 
+// ── GQA 反向探针：CPU/GPU 一致性 + 归一化路径覆盖 ─────────────────────
+// fold v3 反向在 GQA 下先把 K/V 展开到满头、算完再 fold_kv 归并；本探针
+// 用 n_head_kv=1（MQA，最激进的共享）同时比对 grad_x 与全部参数梯度，
+// 覆盖展开索引表、转置收缩 fold 与归并三段。RoPE 一并覆盖（旋转在反向
+// 的补乘顺序错误只在 GQA+RoPE 组合下暴露）。
+static int gqa_bwd_parity_probe()
+{
+    auto cpu_res = nn::cli::create_engine(nn::cli::EngineConfig{}, std::cout);
+    EX_EXIT(cpu_res, 1, "GQA probe: CPU 引擎创建失败\n");
+    nn::ComputeEngine& cpu = **cpu_res;
+
+    nn::cli::EngineConfig gcfg;
+    gcfg.use_gpu = true;
+    auto gpu_res = nn::cli::create_engine(gcfg, std::cout);
+    if (!gpu_res)
+    {
+        std::cout << "  GPU 不可用，跳过 GQA 反向探针\n";
+        return 0;
+    }
+    nn::ComputeEngine& gpu = **gpu_res;
+
+    const std::size_t d_model = 16, heads = 2, seq = 4, batch = 2, kv = 1;
+    const std::size_t total = batch * seq;
+    nn::CausalSelfAttention ac(d_model, heads, seq, seq, nn::PosEncodingType::RoPE,
+                               /*subln=*/false, nn::NormType::LayerNorm, kv);
+    nn::CausalSelfAttention ag(d_model, heads, seq, seq, nn::PosEncodingType::RoPE,
+                               /*subln=*/false, nn::NormType::LayerNorm, kv);
+    EX_EXIT(ac.init(cpu), 1, "GQA cpu init: ");
+    EX_EXIT(ag.init(gpu), 1, "GQA gpu init: ");
+
+    { // 权重同步 CPU → GPU
+        auto pc = ac.parameters();
+        auto pg = ag.parameters();
+        if (pc.size() != pg.size()) { std::cout << "  GQA 参数数不一致 ❌\n"; return 1; }
+        for (std::size_t i = 0; i < pc.size(); ++i)
+        {
+            auto cm = cpu.to_matrix(pc[i].get());
+            EX_EXIT(cm, 1, "GQA to_matrix cpu failed\n");
+            EX_EXIT(gpu.write(pg[i].get(), cm->span()), 1, "GQA write gpu failed: ");
+        }
+    }
+
+    std::mt19937_64 rng(2024);
+    std::uniform_real_distribution<nn::Scalar> dist(-1, 1);
+    nn::Matrix x_m(d_model, total);
+    nn::Matrix go_m(d_model, total);
+    for (std::size_t i = 0; i < x_m.size(); ++i) x_m.span()[i] = dist(rng);
+    for (std::size_t i = 0; i < go_m.size(); ++i) go_m.span()[i] = dist(rng);
+    auto xc = cpu.from_matrix(x_m);
+    auto xg = gpu.from_matrix(x_m);
+    auto gc = cpu.from_matrix(go_m);
+    auto gg = gpu.from_matrix(go_m);
+    if (!xc || !xg || !gc || !gg) { std::cout << "  GQA from_matrix failed ❌\n"; return 1; }
+
+    EX_EXIT(ac.forward(*xc), 1, "GQA cpu forward: ");
+    EX_EXIT(ag.forward(*xg), 1, "GQA gpu forward: ");
+    auto bc = ac.backward(*gc);
+    auto bg = ag.backward(*gg);
+    if (!bc || !bg)
+    {
+        std::cout << "  GQA backward FAILED: "
+                  << (!bc ? bc.error().message : bg.error().message) << " ❌\n";
+        return 1;
+    }
+
+    nn::Scalar max_abs = 0;
+    const auto acc = [&](const nn::Matrix& a, const nn::Matrix& b)
+    {
+        for (std::size_t i = 0; i < a.size(); ++i)
+        {
+            const nn::Scalar d = std::fabs(a.span()[i] - b.span()[i]);
+            if (d > max_abs) max_abs = d;
+        }
+    };
+    {
+        auto cm = cpu.to_matrix(*bc);
+        auto gm = gpu.to_matrix(*bg);
+        if (!cm || !gm) { std::cout << "  GQA to_matrix failed ❌\n"; return 1; }
+        acc(*cm, *gm);
+    }
+    auto pgrads_c = ac.param_gradients();
+    auto pgrads_g = ag.param_gradients();
+    for (std::size_t i = 0; i < pgrads_c.size(); ++i)
+    {
+        auto cm = cpu.to_matrix(pgrads_c[i].get());
+        auto gm = gpu.to_matrix(pgrads_g[i].get());
+        if (!cm || !gm) { std::cout << "  GQA param grad to_matrix failed ❌\n"; return 1; }
+        acc(*cm, *gm);
+    }
+    const bool ok = max_abs <= 1e-3f;
+    std::cout << "  GQA(MQA) CPU/GPU backward+param 一致性: max_abs=" << max_abs
+              << (ok ? " ✅" : " ❌") << "\n";
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char* argv[])
 {
     int failures = 0;
@@ -278,7 +373,15 @@ int main(int argc, char* argv[])
         add(test_attn_gradcheck(2, av_doc));
         std::puts("--- gradcheck: alibi+doc variant ---");
         add(test_attn_gradcheck(4, av_adoc));
+        // GQA(MQA) 数值梯度：覆盖反向 fold 的满头展开 + fold_kv 归并
+        std::puts("--- gradcheck: GQA(MQA) variant ---");
+        char n4[] = "attn_gradcheck", n5[] = "--n-head-kv", n6[] = "1";
+        char* av_gqa[] = {n4, n5, n6};
+        add(test_attn_gradcheck(3, av_gqa));
     }
+
+    std::puts("=== gqa_bwd_parity (GQA CPU/GPU backward) ===");
+    failures += gqa_bwd_parity_probe();
 
     std::puts("=== attn_consistency (forward vs forward_step) ===");
     add(test_attn_consistency(argc, argv));
