@@ -28,10 +28,13 @@
 //  只读、不转换、不做窗口化——窗口是训练策略，留在训练入口（裁决 #3）。
 // ══════════════════════════════════════════════════════════════════════════
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <istream>
+#include <memory>
 #include <ostream>
 #include <span>
 #include <string>
@@ -40,10 +43,10 @@
 #include <vector>
 
 #include <exstl/errors.hpp>   // 跨仓
-#include <neuralnet.cpp/core_file.hpp>   // 跨仓
 #include <neuralnet.cpp/core_sha256.hpp>   // 跨仓
 #include "dataset_format.hpp"
 #include <kvrec/kvrecord.hpp>  // kvrec
+#include <kvrec/mapped_file.hpp>  // kvrec（只读映射）
 
 namespace nn
 {
@@ -66,6 +69,15 @@ enum class DatasetSubset : std::uint8_t
 {
     Train = 0,
     Test = 1
+};
+
+// 取数后端（docs/internal/39-dataset-streaming.md）：
+//   Mapped       = 只读内存映射直读（默认；打开 O(1)、随机窗口 ≈ 页缓存）
+//   Materialized = 整段物化进堆（对拍参考实现 / 小数据 / 诊断）
+enum class TextCorpusMode : std::uint8_t
+{
+    Mapped = 0,
+    Materialized = 1
 };
 
 struct DatasetInfo
@@ -315,79 +327,251 @@ inline KeyValueRecord make_root_record(const NndatasetBuild& b,
 
 // ══════════════════════════════════════════════════════════════════════════
 //  nn::Dataset —— 统一只读类（嗅探 label magic 分派）
+//
+//  读侧（docs/internal/39-dataset-streaming.md）：文件以**只读内存映射**打开
+//  （kvrec::MappedFile），子集索引 = doc 字节偏移 + **token 前缀和**；后者由
+//  块长定式从 doc_index 零 IO 反演 ⇒ 打开 O(1)、不再整段物化、随机窗口取数
+//  走页缓存（2 KB 切片 ≈ 0.84 µs，对照 ifstream seek+read ≈ 97 µs）。
+//  取数后端 = TextCorpusView（Mapped 默认 / Materialized 对拍与逃生）。
 // ══════════════════════════════════════════════════════════════════════════
 
 namespace detail
 {
 
-// 按绝对偏移读文件片段（KeyValueRecord v2 的 ReadAt 源）
-[[nodiscard]] inline exstl::Result<KeyValueRecord> parse_kvrec_in_file(std::ifstream& ifs,
-                                                                std::uint64_t offset)
+// doc 块每 token 的字节数（含 token 本体；mask 段仅在 loss_scope=assistant 时存在）
+[[nodiscard]] inline std::uint64_t doc_bytes_per_token(bool has_mask) noexcept
 {
-    ifs.clear();
-    ifs.seekg(0, std::ios::end);
-    const auto fsize = static_cast<std::uint64_t>(ifs.tellg());
-    KeyValueRecord::ReadAt read = [&ifs, fsize](std::uint64_t addr,
-                                                std::uint64_t len) -> exstl::Result<std::string>
-    {
-        if (addr > fsize || len > fsize - addr)
-            EX_FAIL("数据集文件读取越界（addr=" + std::to_string(addr) +
-                    ", len=" + std::to_string(len) + "）");
-        std::string buf(static_cast<std::size_t>(len), '\0');
-        ifs.clear();
-        ifs.seekg(static_cast<std::streamoff>(addr), std::ios::beg);
-        if (!ifs) EX_FAIL("数据集文件 seek 失败");
-        ifs.read(buf.data(), static_cast<std::streamsize>(len));
-        if (!ifs) EX_FAIL("数据集文件读取失败");
-        return buf;
-    };
-    return KeyValueRecord::parse_at(read, offset);
+    return has_mask ? 9u : 8u;
 }
 
-// 读一个 doc 块（含可选 mask 段）
-[[nodiscard]] inline exstl::Result<std::pair<std::vector<std::size_t>, std::vector<unsigned char>>>
-read_doc_block(std::ifstream& ifs, std::uint64_t offset, bool has_mask)
+// ── 子集索引：doc 字节偏移（文件 doc_index）+ token 前缀和（反演）────────
+struct SubsetIndex
 {
-    ifs.clear();
-    ifs.seekg(0, std::ios::end);
-    const auto fsize_raw = ifs.tellg();
-    if (fsize_raw < 0) EX_FAIL("数据集文件大小不可读（seek 失败）");
-    const auto fsize = static_cast<std::uint64_t>(fsize_raw);
-    if (offset > fsize)
-        EX_FAIL("数据集 doc 块偏移越界（offset=" + std::to_string(offset) +
-                ", file_size=" + std::to_string(fsize) + "）");
-    ifs.clear();
-    ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-    if (!ifs) EX_FAIL("数据集文件 seek 失败");
-    std::uint64_t count = 0;
-    if (!read_pod(ifs, count)) EX_FAIL("数据集 doc 块读取失败（token_count）");
-    // ── 未信任长度防御（与 model_serialization.hpp read_matrix_v5 同一威胁模型）──
-    // token_count 直接来自文件：损坏/恶意值（如 2^60）会在分配前把堆打爆 →
-    // -fno-exceptions 下 bad_alloc 直接 terminate，连 Result 都回不去。
-    // 判据：块占用的剩余字节必须能容纳 count 个 token（+ 可选 mask 字节），
-    // 用除法比较，全程不产生 count × 每元素字节 的乘法溢出。
+    std::vector<std::uint64_t> doc_bytes;   // num_docs + 1（文件内绝对偏移）
+    std::vector<std::uint64_t> tok_begin;   // num_docs + 1（各 doc 首个 token 的流内下标）
+    bool has_mask = false;                  // 块内含 mask 段
+
+    [[nodiscard]] std::size_t doc_count() const noexcept
+    { return doc_bytes.empty() ? 0 : doc_bytes.size() - 1; }
+
+    [[nodiscard]] std::uint64_t token_count() const noexcept
+    { return tok_begin.empty() ? 0 : tok_begin.back(); }
+
+    // doc_index → 每 doc token 数：块长定式 (8 + n·(8|9)) 的逆运算，零 IO
+    [[nodiscard]] exstl::Result<void> build(std::vector<std::uint64_t> doc_index, bool mask)
     {
-        const std::uint64_t payload = fsize - offset - sizeof(std::uint64_t);
-        const std::uint64_t bytes_per_token = 8u + (has_mask ? 1u : 0u);
-        if (count > payload / bytes_per_token)
-            EX_FAIL("数据集 doc 块的 token_count 超出文件剩余字节（count=" +
-                    std::to_string(count) + ", 可用 " + std::to_string(payload) +
-                    " 字节）；文件已损坏或被篡改");
+        has_mask = mask;
+        doc_bytes = std::move(doc_index);
+        const std::uint64_t per_tok = doc_bytes_per_token(has_mask);
+        const std::size_t n = doc_count();
+        tok_begin.assign(n + 1, 0);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const std::uint64_t span = doc_bytes[i + 1] - doc_bytes[i];
+            if (span < sizeof(std::uint64_t) || (span - sizeof(std::uint64_t)) % per_tok != 0)
+                EX_FAIL("数据集 doc 块长度与块长定式不符（第 " + std::to_string(i) + " 块，span=" +
+                        std::to_string(span) + "）；文件已损坏或被篡改: 见 docs/development/10");
+            tok_begin[i + 1] = tok_begin[i] + (span - sizeof(std::uint64_t)) / per_tok;
+        }
+        return {};
     }
-    std::vector<std::size_t> tokens(static_cast<std::size_t>(count));
-    for (auto& t : tokens)
+};
+
+// ── 数据集内核：映射 + 两个子集索引 ──────────────────────────────────────
+// Dataset 与 TextSampleSet 共享（shared_ptr）：样本集的生命周期因此**不依赖**
+// Dataset 对象存活，映射也只开一次。
+struct DatasetCore
+{
+    kvrec::MappedFile mapping;
+    std::string path;
+    SubsetIndex train;
+    SubsetIndex test;
+
+    [[nodiscard]] const SubsetIndex& subset(DatasetSubset s) const noexcept
+    { return (s == DatasetSubset::Test) ? test : train; }
+};
+
+// u64 文件字节 → size_t 缓冲（x64 同宽，整块 memcpy；窄平台逐元素）
+inline void copy_tokens(const char* src, std::size_t n, std::size_t* dst)
+{
+    if constexpr (sizeof(std::size_t) == sizeof(std::uint64_t))
     {
-        std::uint64_t v = 0;
-        if (!read_pod(ifs, v)) EX_FAIL("数据集 doc 块读取失败（tokens）");
-        t = static_cast<std::size_t>(v);
+        if (n != 0) std::memcpy(dst, src, n * sizeof(std::uint64_t));
     }
-    std::vector<unsigned char> mask;
-    if (has_mask)
+    else
     {
-        mask.resize(tokens.size());
-        if (!read_pod_span(ifs, std::span(mask))) EX_FAIL("数据集 doc 块读取失败（loss_mask）");
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            std::uint64_t v = 0;
+            std::memcpy(&v, src + i * sizeof(std::uint64_t), sizeof(std::uint64_t));
+            dst[i] = static_cast<std::size_t>(v);
+        }
     }
-    return std::make_pair(std::move(tokens), std::move(mask));
+}
+
+// ── 一个 token 区间的取数结果（每调用方自持，可跨线程各自持有）────────────
+struct TextRangeBuffer
+{
+    std::vector<std::size_t> tokens;        // 长度 = 区间 token 数
+    std::vector<unsigned char> mask;        // 同长度（文件无 mask 段时合成全 1）
+    struct Seg
+    {
+        std::size_t begin = 0;              // 区间内起点（含）
+        std::size_t end = 0;                // 区间内终点（不含）
+        std::size_t doc_id = 0;             // doc 序号 + 1
+    };
+    std::vector<Seg> segs;                  // 覆盖整个区间、按序不重叠
+};
+
+// ── 取数后端契约 ────────────────────────────────────────────────────────
+// 只读 + 无状态 ⇒ **可跨线程并发读**（TextBatchPrefetcher 的预取线程依赖此契约）。
+class TextCorpusView
+{
+public:
+    virtual ~TextCorpusView() = default;
+
+    [[nodiscard]] virtual std::uint64_t token_count() const noexcept = 0;
+    [[nodiscard]] virtual bool has_mask_section() const noexcept = 0;
+
+    // 读 [begin, begin+count) 的 token / mask（合成）/ doc 段；越界 → Result 错误
+    [[nodiscard]] virtual exstl::Result<void> read_range(std::uint64_t begin, std::size_t count,
+                                                         TextRangeBuffer& out) const = 0;
+};
+
+// 默认后端：直接读映射（跨 doc 自动分段，零 seek、零中间缓冲）
+class MappedCorpusView final : public TextCorpusView
+{
+public:
+    MappedCorpusView(std::shared_ptr<const DatasetCore> core, DatasetSubset subset)
+        : core_(std::move(core)), subset_(subset)
+    {
+    }
+
+    [[nodiscard]] std::uint64_t token_count() const noexcept override
+    { return core_->subset(subset_).token_count(); }
+
+    [[nodiscard]] bool has_mask_section() const noexcept override
+    { return core_->subset(subset_).has_mask; }
+
+    [[nodiscard]] exstl::Result<void> read_range(std::uint64_t begin, std::size_t count,
+                                                 TextRangeBuffer& out) const override
+    {
+        const SubsetIndex& ix = core_->subset(subset_);
+        const std::uint64_t total = ix.token_count();
+        if (begin > total || count > total - begin)
+            EX_FAIL("数据集读取越界（begin=" + std::to_string(begin) + ", count=" +
+                    std::to_string(count) + ", tokens=" + std::to_string(total) + "）: " +
+                    core_->path);
+
+        out.tokens.resize(count);
+        out.mask.resize(count);
+        out.segs.clear();
+        if (count == 0) return {};
+
+        const char* base = core_->mapping.bytes().data();
+        const std::uint64_t end = begin + count;
+        std::uint64_t pos = begin;
+        std::size_t d = static_cast<std::size_t>(
+                            std::upper_bound(ix.tok_begin.begin(), ix.tok_begin.end(), begin) -
+                            ix.tok_begin.begin()) -
+                        1;
+        while (pos < end)
+        {
+            if (d >= ix.doc_count())
+                EX_FAIL("数据集 doc 索引越界（pos=" + std::to_string(pos) + "）: " + core_->path);
+            const std::uint64_t doc_toks = ix.tok_begin[d + 1] - ix.tok_begin[d];
+            const std::uint64_t in_doc = pos - ix.tok_begin[d];
+            const std::uint64_t avail = doc_toks - in_doc;
+            const std::size_t n =
+                static_cast<std::size_t>(std::min<std::uint64_t>(end - pos, avail));
+            if (n == 0)
+                EX_FAIL("数据集 doc 索引与 token 前缀和不一致（第 " + std::to_string(d) +
+                        " 个 doc）；文件已损坏或被篡改: " + core_->path);
+
+            const char* block = base + ix.doc_bytes[d];
+            copy_tokens(block + sizeof(std::uint64_t) + in_doc * sizeof(std::uint64_t), n,
+                        out.tokens.data() + (pos - begin));
+            unsigned char* dst_mask = out.mask.data() + (pos - begin);
+            if (ix.has_mask)
+                std::memcpy(dst_mask,
+                            block + sizeof(std::uint64_t) +
+                                doc_toks * sizeof(std::uint64_t) + in_doc,
+                            n);
+            else
+                std::fill_n(dst_mask, n, static_cast<unsigned char>(1));
+
+            out.segs.push_back(TextRangeBuffer::Seg{static_cast<std::size_t>(pos - begin),
+                                                    static_cast<std::size_t>(pos - begin) + n, d + 1});
+            pos += n;
+            ++d;
+        }
+        return {};
+    }
+
+private:
+    std::shared_ptr<const DatasetCore> core_;
+    DatasetSubset subset_;
+};
+
+// 对拍 / 逃生后端：整段物化（与 P1 之前 load_text 的输出逐位同构）
+class MaterializedCorpusView final : public TextCorpusView
+{
+public:
+    explicit MaterializedCorpusView(TextCorpus corpus) : corpus_(std::move(corpus)) {}
+
+    [[nodiscard]] std::uint64_t token_count() const noexcept override
+    { return corpus_.token_flow.size(); }
+
+    [[nodiscard]] bool has_mask_section() const noexcept override
+    { return true; }   // 物化后恒有掩码（无 mask 段时已合成全 1）
+
+    [[nodiscard]] exstl::Result<void> read_range(std::uint64_t begin, std::size_t count,
+                                                 TextRangeBuffer& out) const override
+    {
+        const std::size_t total = corpus_.token_flow.size();
+        if (begin > total || count > total - begin)
+            EX_FAIL("数据集读取越界（begin=" + std::to_string(begin) + ", count=" +
+                    std::to_string(count) + ", tokens=" + std::to_string(total) + "）");
+
+        out.tokens.assign(corpus_.token_flow.begin() + static_cast<std::ptrdiff_t>(begin),
+                          corpus_.token_flow.begin() + static_cast<std::ptrdiff_t>(begin + count));
+        out.mask.assign(corpus_.loss_mask.begin() + static_cast<std::ptrdiff_t>(begin),
+                        corpus_.loss_mask.begin() + static_cast<std::ptrdiff_t>(begin + count));
+        out.segs.clear();
+        if (count == 0) return {};
+
+        std::size_t run_begin = 0;
+        for (std::size_t i = 1; i <= count; ++i)
+        {
+            const std::size_t next = begin + i;
+            if (i == count || corpus_.doc_ids[next] != corpus_.doc_ids[begin + run_begin])
+            {
+                out.segs.push_back(TextRangeBuffer::Seg{
+                    run_begin, i, corpus_.doc_ids[begin + run_begin]});
+                run_begin = i;
+            }
+        }
+        return {};
+    }
+
+private:
+    TextCorpus corpus_;
+};
+
+// 子集记录 → 索引（num_docs / doc_index 取自文件级 kvrec）
+[[nodiscard]] inline exstl::Result<SubsetIndex> subset_index(const KeyValueRecord& sub,
+                                                             std::uint64_t& num_docs,
+                                                             bool has_mask)
+{
+    std::uint64_t n = 0;
+    std::vector<std::uint64_t> index;
+    if (!sub.get("num_docs", n)) EX_FAIL("数据集子集缺少 num_docs");
+    if (!sub.get("doc_index", index)) EX_FAIL("数据集子集缺少 doc_index");
+    if (index.size() != n + 1) EX_FAIL("数据集子集 doc_index 长度与 num_docs 不符");
+    num_docs = n;
+    SubsetIndex out;
+    EX_TRY_CHECK(out.build(std::move(index), has_mask));
+    return out;
 }
 
 }  // namespace detail
@@ -396,31 +580,19 @@ class Dataset
 {
 public:
     // 嗅探 label magic 分派 reader：.nndataset / .nnvocab 都能开；
-    // 其它扩展/坏文件 → 明确错误。
+    // 其它扩展/坏文件 → 明确错误。文件以只读映射打开（不可映射的环境明确报错）。
     [[nodiscard]] static exstl::Result<Dataset> open(const std::string& path)
     {
-        std::ifstream ifs(path, std::ios::binary);
-        if (!ifs) EX_FAIL("无法打开数据集文件: " + path);
-        ifs.seekg(0, std::ios::end);
-        const auto fsize = static_cast<std::uint64_t>(ifs.tellg());
-        ifs.seekg(0, std::ios::beg);
-        std::string label(FILE_LABEL_SIZE, '\0');
-        if (fsize >= FILE_LABEL_SIZE)
-            ifs.read(label.data(), static_cast<std::streamsize>(FILE_LABEL_SIZE));
-        else label.clear();
-        EX_TRY(label_r, read_file_label(label));
+        EX_TRY(mapping_r, kvrec::MappedFile::open(path));
+        const std::string_view file = mapping_r->bytes();
+        EX_TRY(label_r, read_file_label(file.substr(0, std::min(file.size(), FILE_LABEL_SIZE))));
 
         Dataset ds;
         ds.path_ = path;
         if (label_r->magic == std::string_view(NNVOCAB_MAGIC, 4))
         {
             // .nnvocab：独立词表文件（词表独立加载场景），无数据集子集
-            ifs.clear();
-            ifs.seekg(0, std::ios::beg);
-            std::string content(static_cast<std::size_t>(fsize), '\0');
-            ifs.read(content.data(), static_cast<std::streamsize>(fsize));
-            if (!ifs) EX_FAIL("读取词表文件失败: " + path);
-            EX_TRY(rec, parse_nnvocab(content));
+            EX_TRY(rec, parse_nnvocab(file));
             ds.vocab_ = std::move(*rec);
             ds.is_vocab_only_ = true;
             return ds;
@@ -430,7 +602,7 @@ public:
         if (label_r->file_version != NNDATASET_FILE_VERSION)
             EX_FAIL("不支持的 .nndataset 文件版本: " + std::to_string(label_r->file_version));
 
-        EX_TRY(root, detail::parse_kvrec_in_file(ifs, FILE_LABEL_SIZE));
+        EX_TRY(root, KeyValueRecord::parse_at(kvrec_memory_source(file), FILE_LABEL_SIZE));
 
         // companion
         KeyValueRecord companion;
@@ -446,20 +618,28 @@ public:
         if (companion.get("gen", gen)) (void)gen.get("loss_scope", ds.info_.loss_scope);
         if (ds.info_.loss_scope != "all" && ds.info_.loss_scope != "assistant")
             EX_FAIL(".nndataset gen.loss_scope 非法: " + ds.info_.loss_scope);
+        const bool has_mask = (ds.info_.loss_scope == "assistant");
 
         std::uint64_t kind = 0;
         (void)root->get("kind", kind);
         ds.info_.kind = (kind == 1) ? DatasetKind::Tabular : DatasetKind::Text;
 
-        // 子集
+        auto core = std::make_shared<detail::DatasetCore>();
+        core->mapping = std::move(*mapping_r);
+        core->path = path;
+
         KeyValueRecord train;
         if (!root->get("train", train)) EX_FAIL(".nndataset 缺少 train 子集");
-        EX_TRY_CHECK(ds.load_subset_(train, ds.train_index_, ds.info_.num_docs));
+        EX_TRY(train_ix, detail::subset_index(train, ds.info_.num_docs, has_mask));
+        core->train = std::move(*train_ix);
+
         KeyValueRecord test;
         if (root->get("test", test))
         {
-            EX_TRY_CHECK(ds.load_subset_(test, ds.test_index_, ds.info_.test_docs));
+            EX_TRY(test_ix, detail::subset_index(test, ds.info_.test_docs, has_mask));
+            core->test = std::move(*test_ix);
         }
+        ds.core_ = std::move(core);
         return ds;
     }
 
@@ -474,88 +654,112 @@ public:
     // 子集的存储单位（doc）数量：训练样本数见 dataset_samples.hpp。
     [[nodiscard]] std::uint64_t
     doc_count(DatasetSubset subset = DatasetSubset::Train) const noexcept
-    { return subset == DatasetSubset::Test ? info_.test_docs : info_.num_docs; }
+    {
+        if (is_vocab_only_) return 0;
+        return core_->subset(subset).doc_count();
+    }
+
+    // 子集的 token 总数（O(1)：反演得到的前缀和末项）
+    [[nodiscard]] std::uint64_t
+    token_count(DatasetSubset subset = DatasetSubset::Train) const noexcept
+    {
+        if (is_vocab_only_) return 0;
+        return core_->subset(subset).token_count();
+    }
 
     // 读取单个 doc（含生成期 loss 掩码；loss_scope=all 时合成全 1）。
-    // 训练路径批量读取走 load_text（一次 IO 拿整个子集），本接口供检查/调试。
+    // 训练路径不逐 doc 读：窗口样本走 make_text_view + TextSampleSet。
     [[nodiscard]] exstl::Result<TextDoc> text_doc(DatasetSubset subset, std::size_t index) const
+    {
+        EX_TRY_CHECK(check_text_subset_(subset));
+        const detail::SubsetIndex& ix = core_->subset(subset);
+        if (index >= ix.doc_count())
+            EX_FAIL("doc 下标越界（subset=" +
+                    std::string(subset == DatasetSubset::Test ? "test" : "train") +
+                    ", index=" + std::to_string(index) + ", count=" + std::to_string(ix.doc_count()) +
+                    "）");
+
+        TextDoc out;
+        out.doc_id = index + 1;
+        const std::uint64_t count = ix.tok_begin[index + 1] - ix.tok_begin[index];
+        const char* block = core_->mapping.bytes().data() + ix.doc_bytes[index];
+        out.tokens.resize(static_cast<std::size_t>(count));
+        detail::copy_tokens(block + sizeof(std::uint64_t), static_cast<std::size_t>(count),
+                            out.tokens.data());
+        out.loss_mask.resize(static_cast<std::size_t>(count));
+        if (ix.has_mask)
+            std::memcpy(out.loss_mask.data(),
+                        block + sizeof(std::uint64_t) + count * sizeof(std::uint64_t),
+                        static_cast<std::size_t>(count));
+        else
+            std::fill_n(out.loss_mask.data(), static_cast<std::size_t>(count),
+                        static_cast<unsigned char>(1));
+        return out;
+    }
+
+    // 整段物化（(token_flow, doc_ids, loss_mask) 三件套；与流式之前的输出逐位一致）。
+    // 训练路径默认不再物化——这是 Materialized 后端与对拍用的参考实现。
+    [[nodiscard]] exstl::Result<TextCorpus>
+    load_text(DatasetSubset subset = DatasetSubset::Train) const
+    {
+        EX_TRY_CHECK(check_text_subset_(subset));
+        const detail::SubsetIndex& ix = core_->subset(subset);
+
+        TextCorpus out;
+        const std::size_t total = static_cast<std::size_t>(ix.token_count());
+        out.token_flow.resize(total);
+        out.doc_ids.resize(total);
+        out.loss_mask.resize(total);
+
+        const char* base = core_->mapping.bytes().data();
+        for (std::size_t i = 0; i < ix.doc_count(); ++i)
+        {
+            const std::uint64_t begin = ix.tok_begin[i];
+            const std::uint64_t count = ix.tok_begin[i + 1] - begin;
+            if (count == 0) continue;
+            const char* block = base + ix.doc_bytes[i];
+            detail::copy_tokens(block + sizeof(std::uint64_t), static_cast<std::size_t>(count),
+                                out.token_flow.data() + begin);
+            if (ix.has_mask)
+                std::memcpy(out.loss_mask.data() + begin,
+                            block + sizeof(std::uint64_t) + count * sizeof(std::uint64_t),
+                            static_cast<std::size_t>(count));
+            else
+                std::fill_n(out.loss_mask.data() + begin, static_cast<std::size_t>(count),
+                            static_cast<unsigned char>(1));
+            std::fill_n(out.doc_ids.data() + begin, static_cast<std::size_t>(count), i + 1);
+        }
+        return out;
+    }
+
+    // 取数后端（Mapped = 只读映射，默认；Materialized = 整段物化）
+    [[nodiscard]] exstl::Result<std::unique_ptr<detail::TextCorpusView>>
+    make_text_view(DatasetSubset subset, TextCorpusMode mode) const
+    {
+        EX_TRY_CHECK(check_text_subset_(subset));
+        if (mode == TextCorpusMode::Materialized)
+        {
+            EX_TRY(corpus, load_text(subset));
+            return std::make_unique<detail::MaterializedCorpusView>(std::move(*corpus));
+        }
+        return std::make_unique<detail::MappedCorpusView>(core_, subset);
+    }
+
+private:
+    [[nodiscard]] exstl::Result<void> check_text_subset_(DatasetSubset subset) const
     {
         if (is_vocab_only_) EX_FAIL("该文件是 .nnvocab 词表，不含数据集子集: " + path_);
         if (info_.kind != DatasetKind::Text)
             EX_FAIL("tabular 数据集尚未支持（阶段四预留，见 docs/internal/19 §4.4）");
         if (subset == DatasetSubset::Test && info_.test_docs == 0)
             EX_FAIL("该数据集没有 test 子集: " + path_);
-        const std::vector<std::uint64_t>& index_table =
-            (subset == DatasetSubset::Test) ? test_index_ : train_index_;
-        const std::size_t n = index_table.empty() ? 0 : index_table.size() - 1;
-        if (index >= n)
-            EX_FAIL("doc 下标越界（subset=" +
-                    std::string(subset == DatasetSubset::Test ? "test" : "train") +
-                    ", index=" + std::to_string(index) + ", count=" + std::to_string(n) + "）");
-
-        std::ifstream ifs(path_, std::ios::binary);
-        if (!ifs) EX_FAIL("无法打开数据集文件: " + path_);
-        const bool has_mask = (info_.loss_scope == "assistant");
-        EX_TRY(blk, detail::read_doc_block(ifs, index_table[index], has_mask));
-
-        TextDoc out;
-        out.doc_id = index + 1;
-        out.tokens = std::move(blk->first);
-        if (has_mask) out.loss_mask = std::move(blk->second);
-        else out.loss_mask.assign(out.tokens.size(), 1u);
-        return out;
-    }
-
-    // 一次性给出子集训练所需的全部三样（流式留待 P2-4 后半）。
-    // 子集 = Train/Test（Test 无 test 子集则报错）。
-    [[nodiscard]] exstl::Result<TextCorpus> load_text(DatasetSubset subset = DatasetSubset::Train) const
-    {
-        if (is_vocab_only_) EX_FAIL("该文件是 .nnvocab 词表，不含数据集子集: " + path_);
-        if (info_.kind != DatasetKind::Text)
-            EX_FAIL("tabular 数据集尚未支持（阶段四预留，见 docs/internal/19 §4.4）");
-        const bool test = (subset == DatasetSubset::Test);
-        const std::vector<std::uint64_t>& index = test ? test_index_ : train_index_;
-        if (test && info_.test_docs == 0) EX_FAIL("该数据集没有 test 子集");
-        const bool has_mask = (info_.loss_scope == "assistant");
-
-        std::ifstream ifs(path_, std::ios::binary);
-        if (!ifs) EX_FAIL("无法打开数据集文件: " + path_);
-
-        TextCorpus out;
-        const std::size_t n = index.empty() ? 0 : index.size() - 1;
-        for (std::size_t i = 0; i < n; ++i)
-        {
-            EX_TRY(blk, detail::read_doc_block(ifs, index[i], has_mask));
-            auto& [tokens, mask] = *blk;
-            const std::size_t doc_id = i + 1;   // 文档 id（1 起，序号 + 1）
-            for (std::size_t t : tokens)
-            {
-                out.token_flow.push_back(t);
-                out.doc_ids.push_back(doc_id);
-            }
-            if (has_mask) out.loss_mask.insert(out.loss_mask.end(), mask.begin(), mask.end());
-            else out.loss_mask.insert(out.loss_mask.end(), tokens.size(), 1u);
-        }
-        return out;
-    }
-
-private:
-    exstl::Result<void> load_subset_(const KeyValueRecord& sub, std::vector<std::uint64_t>& index,
-                              std::uint64_t& num_docs)
-    {
-        std::uint64_t n = 0;
-        if (!sub.get("num_docs", n)) EX_FAIL("数据集子集缺少 num_docs");
-        if (!sub.get("doc_index", index)) EX_FAIL("数据集子集缺少 doc_index");
-        if (index.size() != n + 1) EX_FAIL("数据集子集 doc_index 长度与 num_docs 不符");
-        num_docs = n;
         return {};
     }
 
     std::string path_;
     DatasetInfo info_;
     KeyValueRecord vocab_;
-    std::vector<std::uint64_t> train_index_;
-    std::vector<std::uint64_t> test_index_;
+    std::shared_ptr<const detail::DatasetCore> core_;
     bool is_vocab_only_ = false;
 };
 

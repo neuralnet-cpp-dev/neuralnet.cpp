@@ -23,6 +23,7 @@ export namespace nn {
     using nn::NNVOCAB_MAGIC;
     using nn::NndatasetBuild;
     using nn::TextCorpus;
+    using nn::TextCorpusMode;
     using nn::TextDoc;
     using nn::check_file_label;
     using nn::decode_vocab_blob;

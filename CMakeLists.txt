@@ -1527,6 +1527,13 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
     # 非法窗口参数报错；[5] 断点状态段旧键 dataset_windows 兼容读。
     nn_add_test_target(dataset_samples_test)
 
+    # ── P1/P1.5：流式取数后端 + 异步预取（docs/internal/39）──────────────────
+    # [1] Mapped vs Materialized 逐位对拍（seq/stride/batch 矩阵 + 跨 doc 窗 +
+    # 末窗 PAD + assistant 掩码）；[2] O(1) 元数据 == 物化结果；
+    # [3] sample(i)/masked_token_count 两后端一致；[4] 预取产出与同步装配逐字节
+    # 相同（lookahead 0/1/4、换 epoch、跳步 acquire）。
+    nn_add_test_target(dataset_stream_test)
+
     # ── P2b：训练工厂 TextTrainer（数据集直接接入 + 训练状态 + 断点）─────────
     # [1] create(dataset) 建样本集/词表/数据身份；[2] fit 端到端（步数/参数移动/
     # 输出锚）；[3] max-steps/start_step；[4] 断点钩子 → TrainState → .nnckpt；

@@ -162,19 +162,17 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
 
     std::cout << "训练子集: " << train_samples.doc_count() << " docs / "
               << train_samples.token_count() << " tokens  loss_scope=" << loss_scope << "\n";
-    // 文档感知：doc_ids 非空（每 doc = 一篇文档）即启用块对角掩码。
-    if (!train_samples.corpus().doc_ids.empty())
-        std::cout << "文档感知掩码已启用（每行 = 一篇文档，"
-                  << train_samples.corpus().doc_ids.back() << " 篇文档）\n";
+    // 文档感知：每个 doc = 一篇文档 ⇒ 块对角掩码始终启用
+    if (train_samples.doc_count() > 0)
+        std::cout << "文档感知掩码已启用（每行 = 一篇文档，" << train_samples.doc_count()
+                  << " 篇文档）\n";
 
     // loss 掩码在生成期已定（loss_scope=all 为全 1）：仅掩码内的预测目标
     // 参与 loss（对话 SFT 时 = <|assistant|>…<|end_of_assistant|> 段）。
     if (loss_scope == "assistant")
     {
-        std::size_t asst_tokens = 0;
-        for (unsigned char m : train_samples.corpus().loss_mask)
-            asst_tokens += m;
-        std::cout << "assistant loss 掩码已启用（" << asst_tokens << " / "
+        EX_TRY_MSG(asst_r, "统计训练集 assistant 掩码失败", train_samples.masked_token_count());
+        std::cout << "assistant loss 掩码已启用（" << *asst_r << " / "
                   << train_samples.token_count() << " tokens 作为预测目标参与 loss）\n";
     }
 

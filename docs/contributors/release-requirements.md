@@ -167,7 +167,7 @@ GPT `d_model=64 / heads=4 / layers=2 / d_ff=128 / seq_len=128 / batch=8`，850M 
 
 1. **Linux + 850M / libc++ / libstdc++ / MSVC 矩阵未在本 rc 重跑**——GPU ctest 与端到端仅在
    本机 NVIDIA CMP 40HX 验证，见 release note v1.10.0-rc0.1 §6/§7；
-2. **P2-4 流式 DataLoader 仍未做**：`TextSampleSet` 仍整段物化 `TextCorpus`；
+2. **P2-4 流式 DataLoader 的 P1/P1.5 已实施**（只读映射 + 异步预取，见 `docs/internal/39-dataset-streaming.md`）；剩数据集身份 sha256 异步化与 CLI/GUI 开关未接线；
 3. `TextTrainer` 只服务文本/GPT（内置 sparse-CE），通用 Step 协议未抽象；
 4. 断点旧键兼容是**单向**的（rc0.1 写 `dataset_samples`，rc0 二进制读不到），v8 版本号不变。
 

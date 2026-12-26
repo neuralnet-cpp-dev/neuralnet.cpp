@@ -117,6 +117,22 @@
   演进细节与当前口径以 `modules-import-nn/README.md` §6 头部的 P5/P6 更新条与
   AGENTS §2/§3(模块行) 为准,本段只记录当时的落点结论。
 
+### 2.7 [`dataset_load/`](dataset_load/REPORT.md) — `.nndataset` 启动成本与取数路径（流式加载立项依据）
+
+* **结论（可引用）**：`.nndataset` 的启动等待是**加载实现**问题而非格式问题——`load_text` 对每 token 做一次
+  8 字节 `istream::read` + 三次 `push_back`，`tinystories_full`（3.64 GB / 450,239,458 tokens）实测
+  **195–321 s、常驻 7514 MB（17.50 B/token）**，而同文件**顺序读满仅 21.75 s**（约 90% 时间在 CPU）；
+  `fineweb_edu_en_10000mb`（19.95 GB / 2,489,338,489 tokens）外推 **约 18–30 min + 约 43.6 GB**。
+  `doc_index` 可**零 IO 反演**每 doc token 数（2.1M docs / **9–10 ms**，与 `load_text` 计数逐值相同；
+  逐 doc seek 读块头要 76.8 s）。随机窗口取数：`ifstream` seek+read **3.107 ms/batch（97.1 µs/window，
+  页缓存热了也一样）** vs 只读内存映射 **0.027 ms/batch（0.84 µs/window）**。
+* **证据**：单机（Windows / 64 GB / 顺序读 167 MB/s / clang++ 23）两个真实数据集 + 探针
+  [`dataset_load/probe_dataset_load.cpp`](dataset_load/probe_dataset_load.cpp)；逐步数字见报告 §2。
+* **重跑**：报告 §3（`open` / `load` / `index` / `scan` / `stream` / `mmap` / `sha` 七个模式，一条 clang++ 命令构建）。
+* **边界**：只量宿主侧装配（不含训练 step）；未覆盖 `loss_scope=assistant`、冷盘随机访问、Linux 映射与非 x64；
+  映射失败环境仅作设计约束记录。**落点**：[`../docs/internal/39-dataset-streaming.md`](../docs/internal/39-dataset-streaming.md)
+  （流式后端 = `kvrec` 提供只读映射 + nn 侧反演索引）。
+
 ## 3. 目录约定
 
 | 入库 | 不入库（可重跑，`.gitignore` 全域忽略） |
