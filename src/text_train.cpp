@@ -85,12 +85,7 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
     std::cout << "  Transformer 层数: " << cfg.num_layers << "\n";
     std::cout << "  FFN 维度: " << cfg.d_ff << "\n";
     std::cout << "  序列长度: " << cfg.seq_len << "\n";
-    std::cout << "  模型架构: " << (cfg.model_type == "rapt" ? "RAPT (ReLU 线性注意力)" : "GPT")
-              << "\n";
-    if (cfg.model_type == "rapt")
-    {
-        std::cout << "  位置编码: RoPE（RLA 强制，施加在 ReLU 之前）\n";
-    }
+    if (!cfg.arch_layout.empty()) std::cout << "  逐层排布: " << cfg.arch_layout << "\n";
     std::cout << "  优化器: " << cfg.optimizer_name << "  学习率: " << cfg.lr << "\n";
     // β1/β2 的消费方 = 表中 beta = true 的优化器（sgd 家族/muon 忽略）
     if (const auto* om = nn::find_optimizer(cfg.optimizer_name); om != nullptr && om->beta)
@@ -303,34 +298,11 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
     mem_probe.mark(*engine, "engine-init");
 
     // ── 构建模型（绑定引擎） ─────────────────────────────────
-    exstl::Result<nn::Model> model_build;
-    if (cfg.model_type == "rapt")
-    {
-        // RLA 强约束：位置编码必须 RoPE（施加在 Q/K 进 ReLU 之前），强制覆盖
-        cfg.pos_encoding = nn::PosEncodingType::RoPE;
-        // ── RAPT 的三值接线尚未落地（P1.5 范围，docs 21 §4.8.3）────────────
-        // RLA 注意力自持 4 个 Linear 且当前**不转发**精度 profile（与 roadmap
-        // P2「RAPT/CNN f16」同源）→ 留成"静默半三值"是最坏的选项，前置拒绝。
-        if (cfg.precision.param == nn::Precision::T1_58)
-            EX_FAIL("RAPT 尚不支持三值权重（--precision-param t1_58）：RLA 注意力的"
-                    " 4 个 Linear 还没接 make_linear_layer，\n"
-                    "见 docs/internal/21-quantized-weights.md §4.8.3。\n"
-                    "  · 三值 GPT：改用 --model gpt\n"
-                    "  · 三值 MLP：mnist_train --arch mlp --precision-param t1_58");
-        model_build = nn::build_rapt_model(
-            *engine, nn::RAPTConfig{tokenizer->vocab_size(), cfg.d_model, cfg.seq_len,
-                                    cfg.num_heads, cfg.d_ff, cfg.num_layers, cfg.pos_encoding,
-                                    cfg.activation, cfg.norm_type,
-                                    /*causal=*/true, cfg.precision});
-    }
-    else
-    {
-        model_build = nn::build_gpt_model(
-            *engine, tokenizer->vocab_size(), cfg.d_model, cfg.seq_len, cfg.num_heads, cfg.d_ff,
-            cfg.num_layers, cfg.pos_encoding, cfg.activation, cfg.norm_type, cfg.precision,
-            /*subln=*/false, /*n_head_kv=*/0, /*tie_embeddings=*/false,
-            /*inference_only=*/false, cfg.cla_group, cfg.arch_layout);
-    }
+    auto model_build = nn::build_gpt_model(
+        *engine, tokenizer->vocab_size(), cfg.d_model, cfg.seq_len, cfg.num_heads, cfg.d_ff,
+        cfg.num_layers, cfg.pos_encoding, cfg.activation, cfg.norm_type, cfg.precision,
+        /*subln=*/false, /*n_head_kv=*/0, /*tie_embeddings=*/false,
+        /*inference_only=*/false, cfg.cla_group, cfg.arch_layout);
     EX_TRY_MSG(model_build_r, "构建模型失败", std::move(model_build));
     auto model = std::move(*model_build_r);
     mem_probe.mark(*engine, "model-built");
@@ -364,10 +336,48 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
         }
     }
 
+    // ── 构建规格（用于保存） ─────────────────────────────────
+    auto spec = nn::make_gpt_spec(tokenizer->vocab_size(), cfg.d_model, cfg.seq_len, cfg.num_heads,
+                                  cfg.d_ff, cfg.num_layers, cfg.pos_encoding, cfg.activation,
+                                  cfg.norm_type, /*subln=*/false, /*n_head_kv=*/0,
+                                  /*tie_embeddings=*/false, cfg.cla_group, cfg.arch_layout);
+
+    // 三值权重（P1.5，docs 21 §4.7/§4.8.3）：param=t1_58 → 线性层用 BitLinear。
+    // 规格是**加载时的权威来源**（缺键 = None → 旧文件零破坏）；--resume 时下面
+    // 会用文件里的规格覆盖本行。
+    if (auto* g = spec.as<nn::GptSpec>())
+        g->weight_quant = (cfg.precision.param == nn::Precision::T1_58) ? nn::WeightQuant::T1_58
+                                                                        : nn::WeightQuant::None;
+
+
+    // ── 断点恢复（--resume / --resume-epoch / --resume-step）──────────────
+    // 角色门禁 / 按文件规格重建模型 / 载入参数都在 recovery 模块里；
+    // 非致命失败（读不到规格、载参失败）打印提示后继续从头训练（旧行为）。
+    if (cfg.load_existing)
+    {
+        // 不加语境前缀：角色门禁的报错文案是用户可见契约（docs/internal/23 §2.1），
+        // 原样透出；返回的 TextTrainResume（spec_restored / weights_loaded）
+        // 只有测试消费，主流程按进度打印即可。
+        EX_TRY_CHECK(nn::cli::resume_text_train(*engine, cfg, model, spec, std::cout, std::cerr));
+    }
+
+    // Recovery may replace the model. Apply runtime policies only to the final instance.
     // ── 设置 batch 录制粒度 ──
     model.set_flush_interval(cfg.flush_interval);
 
     // ── 设置梯度检查点（激活重计算 L1） ──
+    if (cfg.checkpoint_every)
+    {
+        if (const auto* g = spec.as<nn::GptSpec>(); g && g->cla_group > 1)
+            EX_FAIL("CLA shared K/V is incompatible with gradient checkpointing");
+        if (const auto* g = spec.as<nn::GptSpec>(); g && !g->arch_layout.empty())
+        {
+            EX_TRY(layout, nn::parse_gpt_layout(g->arch_layout));
+            for (const auto& layer : *layout)
+                if (layer.share_kv)
+                    EX_FAIL("CLA shared K/V is incompatible with gradient checkpointing");
+        }
+    }
     model.set_checkpoint_every(cfg.checkpoint_every);
     if (cfg.checkpoint_every > 0)
         std::cout << "梯度检查点已启用: 每 " << cfg.checkpoint_every << " 个 block 重算一次\n";
@@ -393,37 +403,6 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
                     << "  （混合模式）与 checkpoint 共存：checkpoint 块重算，其余块 offload\n";
             std::cout << "  offload slab 在首次 forward 时按激活形状分配（RAM ≈ 激活实际体积）\n";
         }
-    }
-
-    // ── 构建规格（用于保存） ─────────────────────────────────
-    nn::ModelSpec spec;
-    if (cfg.model_type == "rapt")
-        spec = nn::make_rapt_spec(tokenizer->vocab_size(), cfg.d_model, cfg.seq_len, cfg.num_heads,
-                                  cfg.d_ff, cfg.num_layers, cfg.pos_encoding, cfg.activation,
-                                  cfg.norm_type);
-    else
-        spec = nn::make_gpt_spec(tokenizer->vocab_size(), cfg.d_model, cfg.seq_len, cfg.num_heads,
-                                 cfg.d_ff, cfg.num_layers, cfg.pos_encoding, cfg.activation,
-                                 cfg.norm_type, /*subln=*/false, /*n_head_kv=*/0,
-                                 /*tie_embeddings=*/false, cfg.cla_group, cfg.arch_layout);
-
-    // 三值权重（P1.5，docs 21 §4.7/§4.8.3）：param=t1_58 → 线性层用 BitLinear。
-    // 规格是**加载时的权威来源**（缺键 = None → 旧文件零破坏）；--resume 时下面
-    // 会用文件里的规格覆盖本行。
-    spec.as<nn::GptSpec>()->weight_quant = (cfg.precision.param == nn::Precision::T1_58)
-                                               ? nn::WeightQuant::T1_58
-                                               : nn::WeightQuant::None;
-
-
-    // ── 断点恢复（--resume / --resume-epoch / --resume-step）──────────────
-    // 角色门禁 / 按文件规格重建模型 / 载入参数都在 recovery 模块里；
-    // 非致命失败（读不到规格、载参失败）打印提示后继续从头训练（旧行为）。
-    if (cfg.load_existing)
-    {
-        // 不加语境前缀：角色门禁的报错文案是用户可见契约（docs/internal/23 §2.1），
-        // 原样透出；返回的 TextTrainResume（spec_restored / weights_loaded）
-        // 只有测试消费，主流程按进度打印即可。
-        EX_TRY_CHECK(nn::cli::resume_text_train(*engine, cfg, model, spec, std::cout, std::cerr));
     }
 
     // ── 训练会话（P2b）：Model + Optimizer 同生共死 ───────────────────────

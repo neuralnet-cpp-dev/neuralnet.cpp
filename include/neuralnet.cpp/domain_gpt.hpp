@@ -75,6 +75,17 @@ struct GptConfig
     {
         EX_TRY(parsed, parse_gpt_layout(cfg.arch_layout));
         layout = std::move(*parsed);
+        if (cfg.cla_group != 1) EX_FAIL("arch_layout conflicts with cla_group");
+        for (const auto& layer : layout)
+        {
+            if (layer.n_head_kv && cfg.num_heads % layer.n_head_kv != 0)
+                EX_FAIL("arch_layout: KV heads must divide num_heads");
+            if (layer.attention != AttentionKind::RLA) continue;
+            if (cfg.pos_enc != PosEncodingType::RoPE || (cfg.d_model / cfg.num_heads) % 2)
+                EX_FAIL("RLA requires --positional-encoding rope and an even head dimension");
+            if (cfg.subln || cfg.precision.param == Precision::T1_58)
+                EX_FAIL("RLA does not support SubLN or ternary projections");
+        }
         if (layout.size() != cfg.num_layers)
             EX_FAIL("GPT model: arch_layout 项数（" + std::to_string(layout.size()) +
                     "）必须等于 num_layers（" + std::to_string(cfg.num_layers) + "）");
@@ -166,7 +177,7 @@ make_gpt_spec(std::size_t vocab_size, std::size_t d_model, std::size_t seq_len,
     if (!arch_layout.empty())
     {
         auto parsed = parse_gpt_layout(arch_layout);
-        if (parsed) g.arch_layout = format_gpt_layout(*parsed);
+        g.arch_layout = parsed ? format_gpt_layout(*parsed) : arch_layout;
     }
     return spec;
 }

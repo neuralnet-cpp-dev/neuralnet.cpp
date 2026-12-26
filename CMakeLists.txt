@@ -644,6 +644,7 @@ set(NN_MOD_LAYER_HEADERS
     engine/abstraction/include/neuralnet.cpp/precision.hpp
     exstl/include/exstl/error_macros.hpp
     include/neuralnet.cpp/compute_layer.hpp
+    include/neuralnet.cpp/context_attention.hpp
     include/neuralnet.cpp/compute_layer_attention.hpp
     include/neuralnet.cpp/compute_layer_base.hpp
     include/neuralnet.cpp/compute_layer_bitlinear.hpp
@@ -653,7 +654,7 @@ set(NN_MOD_LAYER_HEADERS
     include/neuralnet.cpp/compute_layer_feedforward.hpp
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
-    include/neuralnet.cpp/compute_layer_rapt.hpp
+    include/neuralnet.cpp/compute_layer_rla.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_position_encoding.hpp
@@ -695,6 +696,7 @@ set(NN_MOD_MODEL_HEADERS
     engine/abstraction/include/neuralnet.cpp/precision.hpp
     exstl/include/exstl/error_macros.hpp
     include/neuralnet.cpp/compute_layer.hpp
+    include/neuralnet.cpp/context_attention.hpp
     include/neuralnet.cpp/compute_layer_attention.hpp
     include/neuralnet.cpp/compute_layer_base.hpp
     include/neuralnet.cpp/compute_layer_bitlinear.hpp
@@ -704,7 +706,7 @@ set(NN_MOD_MODEL_HEADERS
     include/neuralnet.cpp/compute_layer_feedforward.hpp
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
-    include/neuralnet.cpp/compute_layer_rapt.hpp
+    include/neuralnet.cpp/compute_layer_rla.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_optimizer.hpp
@@ -731,6 +733,7 @@ set(NN_MOD_TRAIN_HEADERS
     exstl/include/exstl/error_macros.hpp
     include/neuralnet.cpp/batch_source.hpp
     include/neuralnet.cpp/compute_layer.hpp
+    include/neuralnet.cpp/context_attention.hpp
     include/neuralnet.cpp/compute_layer_attention.hpp
     include/neuralnet.cpp/compute_layer_base.hpp
     include/neuralnet.cpp/compute_layer_bitlinear.hpp
@@ -740,7 +743,7 @@ set(NN_MOD_TRAIN_HEADERS
     include/neuralnet.cpp/compute_layer_feedforward.hpp
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
-    include/neuralnet.cpp/compute_layer_rapt.hpp
+    include/neuralnet.cpp/compute_layer_rla.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_loss.hpp
@@ -777,6 +780,7 @@ set(NN_MOD_DOMAIN_HEADERS
     engine/abstraction/include/neuralnet.cpp/precision.hpp
     exstl/include/exstl/error_macros.hpp
     include/neuralnet.cpp/compute_layer.hpp
+    include/neuralnet.cpp/context_attention.hpp
     include/neuralnet.cpp/compute_layer_attention.hpp
     include/neuralnet.cpp/compute_layer_base.hpp
     include/neuralnet.cpp/compute_layer_bitlinear.hpp
@@ -786,7 +790,7 @@ set(NN_MOD_DOMAIN_HEADERS
     include/neuralnet.cpp/compute_layer_feedforward.hpp
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
-    include/neuralnet.cpp/compute_layer_rapt.hpp
+    include/neuralnet.cpp/compute_layer_rla.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_position_encoding.hpp
@@ -836,6 +840,7 @@ set(NN_MOD_CLI_HEADERS
     include/neuralnet.cpp/cli/text_train_loop.hpp
     include/neuralnet.cpp/cli/text_train_recovery.hpp
     include/neuralnet.cpp/compute_layer.hpp
+    include/neuralnet.cpp/context_attention.hpp
     include/neuralnet.cpp/compute_layer_attention.hpp
     include/neuralnet.cpp/compute_layer_base.hpp
     include/neuralnet.cpp/compute_layer_bitlinear.hpp
@@ -845,7 +850,7 @@ set(NN_MOD_CLI_HEADERS
     include/neuralnet.cpp/compute_layer_feedforward.hpp
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
-    include/neuralnet.cpp/compute_layer_rapt.hpp
+    include/neuralnet.cpp/compute_layer_rla.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_loss.hpp
@@ -1361,6 +1366,10 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
     # ── CLA（跨层 KV 共享：参数账 / 解码共享 cache / 保存载入）────────────
     nn_add_test_target(cla_test)
 
+    # ── 逐层上下文策略宿主侧工具层（context_attention.hpp：锚点/查询缓冲布局 +
+    #    解码计划；纯 host 侧 std::vector<float>，CPU-only 无 GPU 变体）──────────
+    nn_add_test_target(context_attention_test)
+
     # ── CrossAttention（issue #33：双输入 / 矩形 / 双路梯度）─────────────
     nn_add_test_target(cross_attention_test)
 
@@ -1609,6 +1618,7 @@ if(NN_ENABLE_TESTS)
     nn_add_test_variant(cnn_test_f16 cnn_test --f16)
     nn_add_test_variant(cnn_test_f16_gpu cnn_test --f16 --gpu)
     nn_add_test_variant(rapt_test_f16 rapt_test --f16)
+    nn_add_test_variant(cla_test_gpu cla_test --gpu)
     nn_add_test_variant(rapt_test_f16_gpu rapt_test --f16 --gpu)
     # BatchNorm 的 GPU 变体：推理态/EMA 表达式的 ExprSpec 校验只在 GPU
     # 路径发生（CPU 模板路径不校验），且表达式现编/缓存只在 GPU 运行期暴露。

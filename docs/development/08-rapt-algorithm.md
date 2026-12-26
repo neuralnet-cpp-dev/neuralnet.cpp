@@ -57,7 +57,7 @@ query/key 各自先截断再点积，因此 score 非负。若两者的正特征
    （输出为带 `ε` 修正的非负加权平均，见 §3）；
 3. 当前公开 RAPT 模型只接受 RoPE，且 RoPE 要在进 ReLU 之前。
 
-> 项目内这套实现统称 **RAPT**（`compute_layer_rapt.hpp` 的 `ReLULinearAttention` / `RAPTModel`）。
+> `compute_layer_rla.hpp` 提供 `ReLULinearAttention`。全 RLA 预设 `RAPTModel` 与混合模型共用 `compute_layer_gpt.hpp` 的解码器。
 
 ---
 
@@ -131,7 +131,7 @@ Output_t = q_t' S_t / ( q_t' · z_t + ε )     （ε = 1e-4）
 **LRLA 一句话**：把固定的 ReLU 特征映射换成末层 ReLU 的可学习 MLP，以研究更灵活的非负
 特征映射；代价是参数增多、需防过拟合。它当前只有设计描述，效果未验证。
 
-**工程基线**：**项目实现 = RLA-2 算法 + §4 的扫描原语工程**——`compute_layer_rapt.hpp` 的
+**工程基线**：**项目实现 = RLA-2 算法 + §4 的扫描原语工程**——`compute_layer_rla.hpp` 的
 `ReLULinearAttention` 头注释即 RLA-2（Sum 分母、无 A 状态、RMSNorm→RoPE→ReLU 顺序）。
 §2 的 L2 分母细节是 RLA 原版演进来源，阅读时以 §3/§4 的现行实现为准；LRLA 为设计储备，未实现。
 
@@ -222,7 +222,7 @@ RAPT 与 GPT 同档支持三种开关：
 
 | 能力 | 入口 | 实现要点 |
 |------|------|----------|
-| 梯度检查点（激活重计算） | `RAPTModel::set_checkpoint_every(N)` | 每 N 个 RAPTBlock 存一次块输入；backward 先 `forward_recompute` 再反向，用后 `clear_cache()` |
+| 梯度检查点（激活重计算） | `RAPTModel::set_checkpoint_every(N)` | 每 N 个 GPTBlock 存一次块输入；backward 先 `forward_recompute` 再反向，用后 `clear_cache()` |
 | activation offload | `RAPTModel::set_activation_offload(true)` | 通用 `ActivationOffloader`（`compute_layer_base.hpp`，与 GPTBlock 共用）把 `activation_cache()` 搬 host-visible |
 | batch flush | `RAPTModel::set_flush_interval(N)` | 每 N 个块 `flush_batch()`，拆小录制防 TDR |
 

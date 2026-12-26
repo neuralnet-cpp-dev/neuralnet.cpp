@@ -8,7 +8,7 @@
 //   3. 保存/载入：带 CLA 的模型经 .nnmodel（Model 角色）往返后 forward 一致
 //      （参数表布局随组结构变化，序列化必须按同一规格重建）。
 //
-// 用法：cla_test [--seq N] [--layers N]
+// 用法：cla_test [--gpu] [--seq N] [--layers N]
 // ─────────────────────────────────────────────────────────────────────────
 
 #include <exstl/error_macros.hpp>
@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -51,7 +52,7 @@ void check(bool ok, const std::string& what)
     if (!ok) ++g_failures;
 }
 
-// 整段 forward 的末列 logits（batch=1：cols = seq）
+// 整段 forward 的末列 logits（最后一个样本）
 template <typename M>
 std::vector<Scalar> forward_last_logits(ComputeEngine& eng, M& m, const Tensor& tokens)
 {
@@ -81,6 +82,7 @@ Scalar max_abs_diff(const std::vector<Scalar>& a, const std::vector<Scalar>& b)
     for (std::size_t i = 0; i < a.size(); ++i)
     {
         const Scalar d = std::fabs(a[i] - b[i]);
+        if (!std::isfinite(d)) return std::numeric_limits<Scalar>::infinity();
         if (d > m) m = d;
     }
     return m;
@@ -89,12 +91,14 @@ Scalar max_abs_diff(const std::vector<Scalar>& a, const std::vector<Scalar>& b)
 
 int main(int argc, char* argv[])
 {
+    nn::cli::EngineConfig config;
     std::size_t seq_len = 8;
     std::size_t num_layers = 2;
     for (int i = 1; i < argc; ++i)
     {
         std::string a = argv[i];
-        if (a == "--seq" && i + 1 < argc)
+        if (a == "--gpu") config.use_gpu = true;
+        else if (a == "--seq" && i + 1 < argc)
         {
             auto v = exstl::parse_number<std::size_t>(argv[++i]);
             EX_EXIT(v, 1, "无效 --seq\n");
@@ -108,12 +112,13 @@ int main(int argc, char* argv[])
         }
         else if (a == "--help")
         {
-            std::cout << "用法: cla_test [--seq N] [--layers N]\n";
+            std::cout << "用法: cla_test [--gpu] [--seq N] [--layers N]\n";
             return 0;
         }
     }
 
-    auto eng_r = nn::cli::create_engine(nn::cli::EngineConfig{}, std::cout);
+    auto eng_r = nn::cli::create_engine(config, std::cout);
+    if (!eng_r && config.use_gpu) return 77;
     EX_EXIT(eng_r, 1, "引擎创建失败: ");
     ComputeEngine& eng = **eng_r;
 
@@ -147,44 +152,36 @@ int main(int argc, char* argv[])
                                 " vs " + std::to_string(p1) + "）");
     }
 
-    // ── 2. 解码共享 cache：forward_step 末列 ≡ 整段 forward 末列 ────────
+    // Compare the last row of a two-sample batch with independent incremental decode.
+    for (const bool mixed : {false, true})
     {
-        GPTModel m(vocab, d_model, seq_len, num_heads, d_ff, num_layers,
-                   PosEncodingType::Learned, nn::ActivationType::GeLU, NormType::LayerNorm,
-                   nn::PrecisionProfile{}, false, 0, false, nn::WeightQuant::None, false,
-                   /*cla_group=*/2);
+        auto layout = nn::parse_gpt_layout("rla,own:0,share,rla");
+        EX_EXIT(layout, 1, "mixed layout: ");
+        if (!mixed) layout->clear();
+        GPTModel m(vocab, d_model, seq_len, num_heads, d_ff, mixed ? 4 : num_layers,
+                   mixed ? PosEncodingType::RoPE : PosEncodingType::Learned,
+                   nn::ActivationType::GeLU, NormType::LayerNorm, nn::PrecisionProfile{}, false, 0,
+                   false, nn::WeightQuant::None, false, mixed ? 1 : 2, *layout);
         EX_EXIT(m.init(eng), 1, "CLA model init: ");
 
         std::mt19937_64 rng(4242);
         std::uniform_int_distribution<std::size_t> tok(0, vocab - 1);
-        Matrix ids(seq_len, 1); // batch=1
-        for (std::size_t t = 0; t < seq_len; ++t) ids.set_value_unchecked(t, 0, Scalar(tok(rng)));
+        Matrix ids(seq_len, 2);
+        for (std::size_t t = 0; t < seq_len; ++t)
+            for (std::size_t j = 0; j < 2; ++j)
+                ids.set_value_unchecked(t, j, Scalar(tok(rng)));
         auto tokens = eng.from_matrix(ids);
         EX_EXIT(tokens, 1, "from_matrix: ");
 
         const std::vector<Scalar> full_last = forward_last_logits(eng, m, *tokens);
 
-        // 逐 token 增量：cache 与 generate 同一分配口径（跟随块共享组长的 cache）
-        std::vector<Tensor> k_caches, v_caches;
-        k_caches.reserve(num_layers);
-        v_caches.reserve(num_layers);
-        for (std::size_t i = 0; i < num_layers; ++i)
-        {
-            if (i % 2 != 0)
-            {
-                Tensor kc = k_caches[i - 1];
-                Tensor vc = v_caches[i - 1];
-                k_caches.push_back(std::move(kc));
-                v_caches.push_back(std::move(vc));
-                continue;
-            }
-            k_caches.push_back(eng.create_tensor(seq_len, d_model, nn::Precision::F32));
-            v_caches.push_back(eng.create_tensor(seq_len, d_model, nn::Precision::F32));
-        }
+        auto states = m.create_decode_states(eng);
+        EX_EXIT(states, 1, "decode states: ");
+        auto& [k_caches, v_caches] = *states;
         std::vector<Scalar> step_last;
         for (std::size_t t = 0; t < seq_len; ++t)
         {
-            auto lg = m.forward_step(eng, static_cast<std::size_t>(ids.at_unchecked(t, 0)), t,
+            auto lg = m.forward_step(eng, static_cast<std::size_t>(ids.at_unchecked(t, 1)), t,
                                      k_caches, v_caches, t);
             if (!lg)
             {
@@ -202,12 +199,31 @@ int main(int argc, char* argv[])
                                std::to_string(d) + "）");
     }
 
-    // ── 3. 保存/载入：.nnmodel 往返后 forward 一致 ──────────────────────
     {
-        GPTModel m(vocab, d_model, seq_len, num_heads, d_ff, num_layers,
-                   PosEncodingType::Learned, nn::ActivationType::GeLU, NormType::LayerNorm,
-                   nn::PrecisionProfile{}, false, 0, false, nn::WeightQuant::None, false,
-                   /*cla_group=*/2);
+        nn::GptConfig cfg;
+        cfg.num_layers = 2;
+        cfg.arch_layout = "rla,own:0";
+        check(!nn::build_gpt_model(eng, cfg), "RLA rejects learned positions");
+        cfg.pos_enc = PosEncodingType::RoPE;
+        cfg.precision.param = nn::Precision::T1_58;
+        check(!nn::build_gpt_model(eng, cfg), "RLA rejects ternary projections");
+        cfg.precision.param = nn::Precision::F32;
+        cfg.arch_layout = "rla,own:3";
+        check(!nn::build_gpt_model(eng, cfg), "invalid GQA divisor");
+    }
+
+    // ── 3. 保存/载入：.nnmodel 往返后 forward 一致 ──────────────────────
+    for (const bool mixed : {false, true})
+    {
+        const auto n = mixed ? 3 : num_layers;
+        const auto pos = mixed ? PosEncodingType::RoPE : PosEncodingType::Learned;
+        const std::string text = mixed ? "rla,own:0,share" : "";
+        auto layout = nn::parse_gpt_layout(mixed ? text : "own:0");
+        EX_EXIT(layout, 1, "layout: ");
+        if (!mixed) layout->clear();
+        GPTModel m(vocab, d_model, seq_len, num_heads, d_ff, n, pos, nn::ActivationType::GeLU,
+                   NormType::LayerNorm, nn::PrecisionProfile{}, false, 0, false,
+                   nn::WeightQuant::None, false, mixed ? 1 : 2, *layout);
         EX_EXIT(m.init(eng), 1, "CLA model init: ");
         std::mt19937_64 rng(99);
         std::uniform_int_distribution<std::size_t> tok(0, vocab - 1);
@@ -217,10 +233,9 @@ int main(int argc, char* argv[])
         EX_EXIT(tokens, 1, "from_matrix: ");
         const std::vector<Scalar> before = forward_last_logits(eng, m, *tokens);
 
-        nn::ModelSpec spec = nn::make_gpt_spec(vocab, d_model, seq_len, num_heads, d_ff, num_layers,
-                                               PosEncodingType::Learned, nn::ActivationType::GeLU,
-                                               NormType::LayerNorm, false, 0, false,
-                                               /*cla_group=*/2);
+        nn::ModelSpec spec = nn::make_gpt_spec(vocab, d_model, seq_len, num_heads, d_ff, n, pos,
+                                               nn::ActivationType::GeLU, NormType::LayerNorm, false,
+                                               0, false, mixed ? 1 : 2, text);
         // 用同一结构重建一个 Model 承载该 GPTModel（保存取 Model 的参数表）
         auto bm = nn::build_gpt_model_from_spec(eng, spec);
         EX_EXIT(bm, 1, "build from spec: ");
@@ -236,9 +251,15 @@ int main(int argc, char* argv[])
                 EX_EXIT(eng.write(dst[i].get(), mm->span()), 1, "write: ");
             }
         }
-        const std::string path = (std::filesystem::temp_directory_path() / "cla_test.nnmodel").string();
+        const std::string path = (std::filesystem::temp_directory_path() /
+                                  (config.use_gpu ? "cla_gpu.nnmodel" : "cla_test.nnmodel"))
+                                     .string();
         EX_EXIT(nn::save_model(path, model, spec, {}, nn::ModelRole::Model), 1, "save_model: ");
-        auto lm2 = nn::build_gpt_model_from_spec(eng, spec);
+        auto saved = nn::peek_model_spec(path);
+        EX_EXIT(saved, 1, "read saved spec: ");
+        check(saved->as<nn::GptSpec>() && saved->as<nn::GptSpec>()->arch_layout == text,
+              "saved attention layout");
+        auto lm2 = nn::build_gpt_model_from_spec(eng, *saved);
         EX_EXIT(lm2, 1, "rebuild: ");
         nn::Model loaded = std::move(*lm2);
         EX_EXIT(nn::load_model(path, loaded), 1, "load_model: ");
@@ -252,6 +273,10 @@ int main(int argc, char* argv[])
     // ── 4. 逐层排布（arch-layout）：语法 / 结构 / 与 CLA 等价 / 逐层 GQA ──
     {
         // 语法：own:N 与 share；首层 share 必须被拒
+        check(!nn::parse_gpt_layout("own:0,rla,share"), "CLA cannot read an RLA state");
+        check(!nn::parse_gpt_layout("own:18446744073709551616"), "KV head count overflow");
+        auto hybrid = nn::parse_gpt_layout("rla,own:2,share");
+        check(hybrid && nn::format_gpt_layout(*hybrid) == "rla,own:2,share", "hybrid round trip");
         auto p1 = nn::parse_gpt_layout("own:4,share,share,own:2,share");
         check(p1.has_value() && p1->size() == 5 && (*p1)[1].share_kv && (*p1)[3].n_head_kv == 2,
               "arch-layout 解析 own/share");
@@ -300,6 +325,143 @@ int main(int argc, char* argv[])
         const auto* gspec = spec.as<nn::GptSpec>();
         check(gspec != nullptr && gspec->arch_layout == "own:0,share,share,own:0",
               "make_gpt_spec 记录 arch_layout");
+    }
+
+    // ── 5. 受限上下文（@window / @window:prefix:stride）：语法节 ────────────────
+    //    逐层条目可追加 @window 或 @window:prefix:stride（ContextPolicy）。
+    {
+        auto c1 = nn::parse_gpt_layout("own:0@4");
+        check(c1 && c1->size() == 1 && c1->at(0).context == nn::ContextPolicy{4} &&
+                  nn::format_gpt_layout(*c1) == "own:0@4",
+              "arch-layout 往返 own:0@4");
+        auto c2 = nn::parse_gpt_layout("own:2@8:4:32");
+        check(c2 && c2->size() == 1 && c2->at(0).context == nn::ContextPolicy{8, 4, 32, true} &&
+                  nn::format_gpt_layout(*c2) == "own:2@8:4:32",
+              "arch-layout 往返 own:2@8:4:32");
+        auto c3 = nn::parse_gpt_layout("rla,own:0@4,share");
+        check(c3 && c3->size() == 3 && c3->at(0).attention == nn::AttentionKind::RLA &&
+                  c3->at(1).context.window == 4 && c3->at(2).share_kv &&
+                  nn::format_gpt_layout(*c3) == "rla,own:0@4,share",
+              "arch-layout 往返 rla,own:0@4,share");
+        check(!nn::parse_gpt_layout("own:0@0"), "arch-layout window 必须为正（own:0@0 被拒）");
+    }
+
+    // ── 6. 受限上下文等价节：整段 forward ≡ 逐 token 增量解码 ──────────────────
+    //    batch=2 + 末样本对拍（仿上方 CLA 解码节结构）；layout 含 @ 上下文。
+    for (const std::string layout_text : {"own:0@4", "own:0@2:1:3", "rla@3", "rla@2:1:3",
+                                          "own:0@2,share@5", "own:0@3,share", "own:0,share@2"})
+    {
+        auto parsed = nn::parse_gpt_layout(layout_text);
+        EX_EXIT(parsed, 1, "context layout: ");
+        // GPTModel 构造期断言 layout 项数 == num_layers：同一上下文条目重复到 2 层
+        std::vector<nn::GptLayerEntry> layout;
+        for (std::size_t i = 0; i < 2; ++i)
+            layout.push_back(parsed->at(i % parsed->size()));
+        GPTModel m(vocab, d_model, seq_len, num_heads, d_ff, 2, PosEncodingType::RoPE,
+                   nn::ActivationType::GeLU, NormType::LayerNorm, nn::PrecisionProfile{}, false, 0,
+                   false, nn::WeightQuant::None, false, /*cla_group=*/1, std::move(layout));
+        EX_EXIT(m.init(eng), 1, "context model init: ");
+
+        std::mt19937_64 rng(31337);
+        std::uniform_int_distribution<std::size_t> tok(0, vocab - 1);
+        Matrix ids(seq_len, 2);
+        for (std::size_t t = 0; t < seq_len; ++t)
+            for (std::size_t j = 0; j < 2; ++j)
+                ids.set_value_unchecked(t, j, Scalar(tok(rng)));
+        auto tokens = eng.from_matrix(ids);
+        EX_EXIT(tokens, 1, "from_matrix: ");
+
+        const std::vector<Scalar> full_last = forward_last_logits(eng, m, *tokens);
+
+        auto states = m.create_decode_states(eng);
+        EX_EXIT(states, 1, "decode states: ");
+        auto& [k_caches, v_caches] = *states;
+        std::vector<Scalar> step_last;
+        for (std::size_t t = 0; t < seq_len; ++t)
+        {
+            auto lg = m.forward_step(eng, static_cast<std::size_t>(ids.at_unchecked(t, 1)), t,
+                                     k_caches, v_caches, t);
+            if (!lg)
+            {
+                std::cout << "  forward_step failed: " << lg.error().message << "\n";
+                ++g_failures;
+                break;
+            }
+            auto lm = eng.to_matrix(*lg);
+            if (!lm)
+            {
+                ++g_failures;
+                break;
+            }
+            step_last.assign(lm->rows(), Scalar{0});
+            for (std::size_t r = 0; r < lm->rows(); ++r)
+                step_last[r] = lm->at_unchecked(r, 0);
+        }
+        const Scalar d = max_abs_diff(full_last, step_last);
+        check(d <= 1e-3f, "受限上下文解码：forward_step 末列 ≡ forward 末列（" + layout_text +
+                              "，max_abs=" + std::to_string(d) + "）");
+    }
+
+    // A gradient on the last token cannot flow through masked keys or across samples.
+    for (const std::size_t length : {8u, 65u})
+    {
+        const nn::ContextPolicy policy{3, 1, 5, true};
+        nn::CausalSelfAttention full(d_model, num_heads, length, length, PosEncodingType::RoPE,
+                                     false, NormType::LayerNorm, 0, nn::WeightQuant::None, false,
+                                     false, policy);
+        nn::ReLULinearAttention linear(d_model, num_heads, length, true, PosEncodingType::RoPE,
+                                       policy);
+        for (nn::DecoderAttention* layer : std::vector<nn::DecoderAttention*>{&full, &linear})
+        {
+            EX_EXIT(layer->init(eng), 1, "context grad init");
+            Matrix x(d_model, 2 * length), dy(d_model, 2 * length);
+            std::vector<std::size_t> docs(2 * length, 1);
+            docs[length] = 0; // even a pinned prefix is invisible across documents
+            layer->set_doc_ids(docs);
+            for (std::size_t r = 0; r < d_model; ++r)
+                for (std::size_t c = 0; c < 2 * length; ++c)
+                {
+                    x.set_value_unchecked(r, c, std::sin(Scalar(1 + r * 7 + c)));
+                    dy.set_value_unchecked(r, c, c == 2 * length - 1 ? Scalar{1} : Scalar{0});
+                }
+            auto input = eng.from_matrix(x);
+            auto grad = eng.from_matrix(dy);
+            EX_EXIT(input, 1, "context input");
+            EX_EXIT(grad, 1, "context grad");
+            EX_EXIT(layer->forward(*input), 1, "context forward");
+            auto dx = layer->backward(*grad);
+            EX_EXIT(dx, 1, "context backward");
+            auto host = eng.to_matrix(*dx);
+            EX_EXIT(host, 1, "context dx");
+            bool isolated = true;
+            Scalar magnitude = 0;
+            for (std::size_t r = 0; r < d_model; ++r)
+                for (std::size_t c = 0; c < 2 * length; ++c)
+                {
+                    const auto v = std::fabs(host->at_unchecked(r, c));
+                    isolated &= std::isfinite(v);
+                    if (c <= length || !policy.visible(length - 1, c - length))
+                        isolated &= v < 1e-6f;
+                    else magnitude += v;
+                }
+            check(isolated && magnitude > 0,
+                  std::string(layer->layer_name()) +
+                      " context gradient isolation seq=" + std::to_string(length));
+        }
+    }
+
+    // Context policies work with RLA and ALiBi Full Attention.
+    {
+        nn::GptConfig cfg;
+        cfg.num_layers = 1;
+        cfg.pos_enc = PosEncodingType::RoPE;
+        cfg.arch_layout = "rla@4";
+        check(!!nn::build_gpt_model(eng, cfg), "RLA accepts restricted context");
+        cfg.arch_layout = "own:0@4";
+        cfg.pos_enc = PosEncodingType::ALiBi;
+        check(!!nn::build_gpt_model(eng, cfg), "Full layer accepts restricted context with ALiBi");
+        cfg.pos_enc = PosEncodingType::RoPE;
+        check(!!nn::build_gpt_model(eng, cfg), "own:0@4 with RoPE builds successfully");
     }
 
     std::printf("\ncla_test: %d failure(s)\n", g_failures);

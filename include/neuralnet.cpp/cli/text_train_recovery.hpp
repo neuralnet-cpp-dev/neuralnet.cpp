@@ -87,7 +87,8 @@ adopt_resume_state(TrainConfig& cfg, std::ostream& out, std::ostream& err)
             cfg.pos_encoding = g->pos_encoding;
             cfg.activation = g->activation;
             cfg.norm_type = g->norm_type;
-            cfg.model_type = "gpt";
+            cfg.arch_layout = g->arch_layout;
+            cfg.cla_group = g->cla_group;
             result.shape_adopted = true;
         }
         else if (const auto* r = fs.as<nn::RaptSpec>())
@@ -100,7 +101,9 @@ adopt_resume_state(TrainConfig& cfg, std::ostream& out, std::ostream& err)
             cfg.pos_encoding = r->pos_encoding;
             cfg.activation = r->activation;
             cfg.norm_type = r->norm_type;
-            cfg.model_type = "rapt";
+            cfg.arch_layout = nn::format_gpt_layout(
+                std::vector<nn::GptLayerEntry>(cfg.num_layers, {false, 0, nn::AttentionKind::RLA}));
+            cfg.cla_group = 1;
             result.shape_adopted = true;
         }
     }

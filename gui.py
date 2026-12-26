@@ -50,6 +50,7 @@ from cli_controllers import (
     EXPERIMENTAL_OPTIONS,
     child_env_for,
 )
+from memory_estimate import memory_lines
 from train_pkg import pack, PKG_EXT
 
 # ---------- 主题 ----------
@@ -159,7 +160,6 @@ PRECISION_PARAM_OPTIONS = ["f32", "f16", "t1_58"]
 PRESET_CUSTOM = "自定义（手动四槽）"
 PRECISION_PRESETS = ["f32 (默认)", "f16 (存储)", "t1_58 (BitLinear + f16 存储)", PRESET_CUSTOM]
 # 模型架构：zipt(AttnZip) 已于 2026-10-01 移除（恢复前提见 docs/history/history.md / AGENTS §12）
-GPT_MODEL_OPTIONS = ["gpt", "rapt"]
 # 语料取数后端（docs/internal/39 流式加载）：mapped = 只读映射直读；materialize = 整段常驻
 DATA_MODE_OPTIONS = ["mapped", "materialize"]
 
@@ -283,12 +283,12 @@ CKPT_RESUME_FORBIDDEN_KEYS = frozenset({
     "resume_epoch", "resume_step",
     "epochs", "lr", "batch_size", "accum_steps", "seq_len", "stride",
     "optimizer", "weight_decay", "beta1", "beta2",
-    "d_model", "num_heads", "num_layers", "d_ff", "model_type",
+    "d_model", "num_heads", "num_layers", "d_ff",
     "f16", "t1_58",
     "precision_param", "precision_compute", "precision_stable", "precision_optimizer",
     "lr_schedule", "warmup_epochs", "warmup_steps", "min_lr", "lr_per_epoch",
     "max_norm", "positional_encoding", "activation", "norm_type", "cla_group",
-    "arch_layout",
+    "arch_layout", "model",  # legacy CLI alias remains forbidden on checkpoint resume
 })
 
 
@@ -2400,12 +2400,12 @@ class MnistInferTab(PageBase):
 
 
 # ================================================================
-#  训练：文本（GPT / RAPT）
+#  训练：文本（文本解码器）
 # ================================================================
 class GptTrainTab(PageBase):
     TITLE = "训练 · 文本模型"
     SUBTITLE = ("形状（层数 / d_model / 头数 / d_ff / seq_len）以本页为唯一真源；"
-                "「模型 · 架构编辑器」只负责逐层排布（own/share）并实时预估。")
+                "「模型 · 架构编辑器」只负责逐层排布（Full / RLA / CLA）并实时预估。")
     ARTIFACT_KIND = "text"
 
     def __init__(self, master, on_artifact=None):
@@ -2418,7 +2418,7 @@ class GptTrainTab(PageBase):
 
     @classmethod
     def fields(cls) -> Tuple[Field, ...]:
-        """GPT/RAPT 训练页字段表（参数语义的唯一真源）。
+        """文本训练页字段表（参数语义的唯一真源）。
 
         group 语义（见 `_field_active`）：
           sched       = 非 fixed 调度（min_lr / max_norm）
@@ -2505,10 +2505,6 @@ class GptTrainTab(PageBase):
             _i("num_heads", "注意力头数", "4", skip_zero=True, tier=TIER_ADVANCED),
             _i("num_layers", "层数", "4", skip_zero=True, tier=TIER_ADVANCED),
             _i("d_ff", "FFN 宽度", "512", skip_zero=True, tier=TIER_ADVANCED),
-            _o("model_type", "模型类型", GPT_MODEL_OPTIONS, "gpt", arg="model",
-               tier=TIER_ADVANCED,
-               hint="gpt = 全注意力（KV cache 随 seq 线性增长）；"
-                    "rapt = 线性注意力（长上下文省显存）。"),
             _o("positional_encoding", "位置编码", POSITIONAL_ENCODING_OPTIONS, "learned",
                tier=TIER_ADVANCED),
             _o("activation", "FFN 激活", ACTIVATION_OPTIONS, "gelu", tier=TIER_ADVANCED),
@@ -2516,7 +2512,8 @@ class GptTrainTab(PageBase):
                tier=TIER_ADVANCED),
             _e("arch_layout", "逐层排布（由架构编辑器写回）", tier=TIER_ADVANCED,
                excludes=("cla_group",),
-               hint="形如 own:4,share,own:2。非空时取代下面的 CLA 分组；"
+               hint="形如 rla,own:4,share；每层可加 @window 或 @window:prefix:stride 指定滑窗"
+                    "（RLA 需 rope）。非空时取代下面的 CLA 分组；"
                     "用「模型 · 架构编辑器」拖拽生成。"),
             _i("cla_group", "CLA 分组 (1=关)", "1", emit="always", tier=TIER_ADVANCED,
                hint="每 N 块共用一组 K/V；与逐层排布是同一件事的两种表达 —— "
@@ -2707,16 +2704,20 @@ class GptTrainTab(PageBase):
             preset = str(self._value_of(self._field("precision_preset")))
         except KeyError:
             preset = PRECISION_PRESETS[0]
-        return {
-            "num_layers": num("num_layers", 4),
-            "d_model": num("d_model", 128),
-            "num_heads": num("num_heads", 4),
-            "d_ff": num("d_ff", 512),
-            "seq_len": num("seq_len", 256),
-            "positional_encoding": str(self._value_of(self._field("positional_encoding"))),
-            "activation": str(self._value_of(self._field("activation"))),
-            "weight_bytes": 2 if ("f16" in preset or "t1_58" in preset) else 4,
-        }
+        try:
+            layout_src = str(self._value_of(self._field("arch_layout"))).strip()
+        except (KeyError, TypeError):
+            layout_src = ""
+        keys = ("batch_size", "accum_steps", "optimizer", "activation", "norm_type",
+                "positional_encoding", "precision_manual", "precision_param", "precision_compute",
+                "precision_optimizer", "precision_stable", "checkpoint_every", "text_file", "cla_group")
+        values = {key: self._value_of(self._field(key)) for key in keys}
+        values.update(num_layers=num("num_layers", 4), d_model=num("d_model", 128),
+                      num_heads=num("num_heads", 4), d_ff=num("d_ff", 512),
+                      seq_len=num("seq_len", 256), precision_preset=preset,
+                      activation_offload=self._value_of(self._field("activation_offload_var")),
+                      arch_layout=layout_src)
+        return values
 
     def build_pack_config(self):
         """把当前 GPT 训练 UI 参数打包为训练包配置"""
@@ -2957,7 +2958,7 @@ class StrokeTrack:
 # ================================================================
 #  模型架构编辑器：逐层排布（形状只读继承 GPT 训练页）
 # ================================================================
-ARCH_LAYER_COLORS = {"own": "#1f4e79", "share": "#2d6a4f"}
+ARCH_LAYER_COLORS = {"rla": "#70468d", "own": "#1f4e79", "share": "#2d6a4f"}
 
 
 class ArchEditorTab(ctk.CTkFrame):
@@ -2967,14 +2968,13 @@ class ArchEditorTab(ctk.CTkFrame):
       · 层数 / d_model / 头数 / d_ff / seq_len / 位置编码 / 激活 / 精度
         —— 一律**只读**继承自「训练 · 文本模型」（唯一真源），本页不再维护副本，
         也就不存在"两个页面都有 seq_len，到底听谁的"。
-      · 本页**唯一拥有**的是逐层排布（own:N / share），写回只写 `--arch-layout`。
+      · 本页**唯一拥有**的是逐层排布（own:N / share / rla），写回只写 `--arch-layout`。
       · 预估用继承来的真实形状计算，所以预估随训练配方自动更新。
 
     交互：
       · **左键按住拖动层块 = 重排层顺序**（只做拖动，不触发任何切换）。
-      · **右键层块 = 打开该层的设置弹窗**：KV 复用（own ↔ CLA）/ GQA KV 头数。
-      · 悬停层块 = 角标提示该层语义；右侧实时预估（参数量 / 每 token KV /
-        可容上下文 / 每 token 计算量）。
+      · **右键层块 = 打开该层的设置弹窗**：Full / RLA、KV 复用（own ↔ CLA）/ GQA KV 头数 / 上下文窗口。
+      · 悬停层块显示说明，右侧分别估算训练张量和解码缓存。
     """
 
     BLOCK_H = 34
@@ -2988,7 +2988,8 @@ class ArchEditorTab(ctk.CTkFrame):
         self.on_apply = on_apply
         self.on_goto = on_goto
         self.shape: Dict[str, Any] = {}
-        self.layers = [{"share": False, "kv": 0} for _ in range(4)]
+        self.layers = [self._mk() for _ in range(4)]
+        self._last_sync = None      # 训练页 arch_layout 上次同步值（外部变更检测）
         self._drag_from = None
         self._drag_y = 0
         self._hover_idx = None
@@ -3031,7 +3032,7 @@ class ArchEditorTab(ctk.CTkFrame):
                                      font=ctk.CTkFont(family="Consolas", size=12),
                                      text_color=C_TEXT)
         self.stat_lbl.pack(fill="x", padx=12)
-        ctk.CTkLabel(side, text="左键拖动 = 重排层序\n右键层块 = 层设置（KV 复用 / GQA）\n"
+        ctk.CTkLabel(side, text="左键拖动 = 重排层序\n右键层块 = 层设置（KV 复用 / GQA / 上下文）\n"
                                "悬停 = 说明\n\n形状不在这里改：本页只负责逐层排布。",
                      text_color=C_DIM, justify="left",
                      font=ctk.CTkFont(size=11)).pack(side="bottom", anchor="w",
@@ -3046,6 +3047,8 @@ class ArchEditorTab(ctk.CTkFrame):
         ctk.CTkButton(bar, text="示例：CLA 2:1", command=self._preset_cla21,
                       fg_color="#2d6a4f", hover_color="#24543e",
                       height=32).pack(side="left", padx=6)
+        ctk.CTkButton(bar, text="全部 RLA", command=self._preset_all_rla,
+                      width=98, height=32).pack(side="left", padx=6)
         ctk.CTkButton(bar, text="全部 own", command=self._preset_all_own,
                       fg_color=C_PANEL_2, hover_color=C_LINE,
                       height=32).pack(side="left", padx=6)
@@ -3065,9 +3068,16 @@ class ArchEditorTab(ctk.CTkFrame):
         shape = self.shape_source() if self.shape_source is not None else {}
         self.shape = shape or {}
         n = max(1, min(int(self.shape.get("num_layers", len(self.layers)) or 1), 64))
-        while len(self.layers) < n:
-            self.layers.append({"share": False, "kv": 0})
-        del self.layers[n:]
+        src = str(self.shape.get("arch_layout") or "")
+        if src != self._last_sync:
+            # 训练页排布外部变更（首次进入 / 手填 / 本编辑器写回）⇒ 重新解析，
+            # 手填的 @ 上下文不会被默认排布静默覆盖
+            self._last_sync = src
+            self.layers = self._parse_layout(src, n)
+        else:
+            while len(self.layers) < n:
+                self.layers.append(self._mk())
+            del self.layers[n:]
         self._sanitize()
         self._update_shape_label()
         self._redraw()
@@ -3091,13 +3101,67 @@ class ArchEditorTab(ctk.CTkFrame):
         except (ValueError, TypeError):
             return fallback
 
+    @staticmethod
+    def _mk(base=None, ctx=None):
+        e = {"share": False, "kv": 0, "win": 0, "pre": 0, "str": 0}
+        e.update(base or {})
+        if ctx:
+            e.update(ctx)
+        return e
+
+    @staticmethod
+    def _parse_ctx(text):
+        parts = text.split(":")
+        if len(parts) not in (1, 3):
+            return None
+        nums = []
+        for p in parts:
+            if not p.isdigit():
+                return None
+            nums.append(int(p))
+        if len(parts) == 1:
+            return {"win": nums[0], "pre": 0, "str": 0}
+        if nums[0] == 0:
+            return None                      # C++ 口径：window 必须为正
+        return {"win": nums[0], "pre": nums[1], "str": nums[2], "custom": True}
+
+    def _parse_layout(self, text, n):
+        layers = []
+        for part in str(text or "").split(","):
+            t = part.strip().lower()
+            if not t:
+                continue
+            at = t.find("@")
+            tok = t if at < 0 else t[:at]
+            ctx = None if at < 0 else self._parse_ctx(t[at + 1:])
+            if tok == "rla":
+                layers.append(self._mk({"rla": True}, ctx))
+            elif tok == "share":
+                layers.append(self._mk({"share": True}, ctx))
+            elif tok == "own" or (tok.startswith("own:") and tok[4:].isdigit()):
+                kv = int(tok[4:]) if tok.startswith("own:") and len(tok) > 4 else 0
+                layers.append(self._mk({"kv": kv}, ctx))
+            # 未知条目忽略（与网页端口径一致）
+        while len(layers) < n:
+            layers.append(self._mk())
+        del layers[n:]
+        if layers:
+            layers[0]["share"] = False
+        return layers
+
     def _sanitize(self):
         heads = self._num("num_heads", 4)
         for entry in self.layers:
             if entry["kv"] and (heads % entry["kv"] != 0 or entry["kv"] > heads):
                 entry["kv"] = 0
-        if self.layers:
-            self.layers[0]["share"] = False
+        for i, entry in enumerate(self.layers):
+            if entry.get("rla"):
+                entry["kv"] = 0
+            if not entry.get("win"):
+                entry["pre"] = 0
+                entry["str"] = 0
+            if not i or entry.get("rla") or self.layers[i - 1].get("rla"):
+                entry["share"] = False
 
     # ── 绘制 ─────────────────────────────────────────────────────
     def _leader_of(self, idx):
@@ -3113,16 +3177,23 @@ class ArchEditorTab(ctk.CTkFrame):
         for i, entry in enumerate(self.layers):
             y0 = 8 + i * (self.BLOCK_H + self.BLOCK_GAP)
             y1 = y0 + self.BLOCK_H
-            kind = "share" if entry["share"] else "own"
+            kind = "rla" if entry.get("rla") else "share" if entry["share"] else "own"
             c.create_rectangle(self.LEFT, y0, self.LEFT + self.BLOCK_W, y1,
                                fill=ARCH_LAYER_COLORS[kind], outline="#666")
-            if entry["share"]:
+            if entry.get("rla"):
+                desc = f"L{i}   RLA · 线性注意力"
+            elif entry["share"]:
                 leader = self._leader_of(i)
                 desc = f"L{i}   share → L{leader} 的 K/V（CLA，无独立 KV cache）"
             else:
                 kv = entry["kv"] or heads
                 tag = "MHA" if kv == heads else f"GQA {kv}/{heads}"
                 desc = f"L{i}   own · {tag}（自持 K/V + cache）"
+            win = entry.get("win") or 0
+            if win:
+                desc += f" · 窗 {win}"
+                if entry.get("custom") or entry.get("pre") or entry.get("str"):
+                    desc += f":{entry.get('pre') or 0}:{entry.get('str') or 0}"
             c.create_text(self.LEFT + 12, (y0 + y1) / 2, text=desc, anchor="w",
                           fill="white", font=("Consolas", 12))
         if self._drag_from is not None:
@@ -3193,12 +3264,18 @@ class ArchEditorTab(ctk.CTkFrame):
         menu.add_command(label=f"  L{idx} 层设置  ", state="disabled")
         menu.add_separator()
 
-        # ── 注意力机制（当前只有因果全注意力；更多种类随层类型表扩展）──
-        mech = tk.IntVar(value=1)
-        menu.add_radiobutton(label="注意力机制：全注意力（因果）", variable=mech, value=1,
-                             state="disabled")
-        menu.add_radiobutton(label="注意力机制：线性 RLA（尚未接入）", variable=mech, value=2,
-                             state="disabled")
+        mech = tk.IntVar(value=2 if entry.get("rla") else 1)
+
+        def _set_attention():
+            entry["rla"] = mech.get() == 2
+            self._sanitize()
+            self._redraw()
+            self._update_stats()
+
+        menu.add_radiobutton(label="Full Attention（因果）", variable=mech, value=1,
+                             command=_set_attention)
+        menu.add_radiobutton(label="RLA（线性注意力，需 RoPE）", variable=mech, value=2,
+                             command=_set_attention)
         menu.add_separator()
 
         # ── KV 复用 ──
@@ -3209,12 +3286,14 @@ class ArchEditorTab(ctk.CTkFrame):
             self._redraw()
             self._update_stats()
 
-        share_state = "disabled" if idx == 0 else "normal"
+        share_state = "disabled" if (idx == 0 or entry.get("rla")
+                                      or self.layers[idx - 1].get("rla")) else "normal"
         menu.add_command(label="KV 复用", state="disabled")
         menu.add_radiobutton(label=f"  复用最近 own 层（CLA）"
                              + (f" → L{leader}" if entry["share"] and leader is not None else ""),
                              variable=kv, value=1, command=_set_kv, state=share_state)
-        menu.add_radiobutton(label="  自持 K/V（own）", variable=kv, value=0, command=_set_kv)
+        menu.add_radiobutton(label="  自持 K/V（own）", variable=kv, value=0, command=_set_kv,
+                             state="disabled" if entry.get("rla") else "normal")
         menu.add_separator()
 
         # ── 多头优化（GQA KV 头数；share 层继承组长，禁用）──
@@ -3226,7 +3305,7 @@ class ArchEditorTab(ctk.CTkFrame):
             self._redraw()
             self._update_stats()
 
-        gqa_state = "disabled" if entry["share"] else "normal"
+        gqa_state = "disabled" if entry["share"] or entry.get("rla") else "normal"
         menu.add_radiobutton(label=f"  全部 {heads} 头（MHA）", variable=gqa, value=0,
                              command=_set_gqa, state=gqa_state)
         cand = sorted({v for k in range(1, 16)
@@ -3234,12 +3313,60 @@ class ArchEditorTab(ctk.CTkFrame):
         for v in cand:
             menu.add_radiobutton(label=f"  {v} 个 KV 头（GQA {v}:{heads}）", variable=gqa,
                                  value=v, command=_set_gqa, state=gqa_state)
+        menu.add_separator()
+        menu.add_command(label="  上下文范围…",
+                         command=lambda e=entry: self._open_ctx(e))
         if entry["share"]:
             menu.add_command(label="  （share 层头数继承组长）", state="disabled")
 
         self._layer_menu = menu  # 保持引用：menu 在关闭前必须存活
         menu.tk_popup(event.x_root, event.y_root)
         menu.bind("<Unmap>", lambda e: setattr(self, "_layer_menu", None))
+
+    def _open_ctx(self, entry):
+        """上下文策略弹窗：窗口 / 前缀 / 步长 → 写入该层的 @ 后缀"""
+        dlg = tk.Toplevel(self)
+        dlg.title("逐层上下文")
+        dlg.configure(bg="#1e1e1e")
+        modes = ["全上下文", "滑动窗口", "自定义"]
+        active = 0 if not entry.get("win") else 2 if entry.get("custom") or entry.get("pre") or entry.get("str") else 1
+        mode = tk.StringVar(dlg, modes[active])
+        fields = []
+        default = max(1, self._num("seq_len", 256) // 2)
+        for row, (name, key) in enumerate((("窗口长度（含当前）", "win"), ("保留开头", "pre"),
+                                           ("锚点间隔（0 关闭）", "str")), 1):
+            ctk.CTkLabel(dlg, text=name).grid(row=row, column=0, padx=10, pady=5)
+            inp = ctk.CTkEntry(dlg, width=110)
+            inp.insert(0, str(entry.get(key) or (default if key == "win" else 0)))
+            inp.grid(row=row, column=1, padx=10, pady=5)
+            fields.append(inp)
+
+        def update_mode(value):
+            count = (0, 1, 3)[modes.index(value)]
+            for i, inp in enumerate(fields):
+                inp.configure(state="normal" if i < count else "disabled")
+
+        ctk.CTkSegmentedButton(dlg, values=modes, variable=mode, command=update_mode).grid(
+            row=0, column=0, columnspan=2, padx=12, pady=10)
+        update_mode(mode.get())
+        error = ctk.CTkLabel(dlg, text="", text_color="#fa8888")
+        error.grid(row=4, column=0, columnspan=2)
+
+        def ok():
+            count = (0, 1, 3)[modes.index(mode.get())]
+            values = [inp.get().strip() if i < count else "0" for i, inp in enumerate(fields)]
+            if any(not v.isdecimal() or len(v) > 15 for v in values) or (count and int(values[0]) < 1):
+                error.configure(text="请输入非负整数，窗口长度至少为 1")
+                return
+            entry.update(zip(("win", "pre", "str"), map(int, values)))
+            entry["custom"] = count == 3
+            self._redraw()
+            self._update_stats()
+            dlg.destroy()
+
+        ctk.CTkButton(dlg, text="应用", command=ok).grid(row=5, column=0, columnspan=2, pady=8)
+        dlg.bind("<Return>", lambda e: ok())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
 
     def _on_motion(self, event):
         idx = self._idx_at(event.y)
@@ -3251,7 +3378,10 @@ class ArchEditorTab(ctk.CTkFrame):
             return
         entry = self.layers[idx]
         heads = self._num("num_heads", 4)
-        if entry["share"]:
+        if entry.get("rla"):
+            state = "按上下文设置缓存 K/V" if entry.get("win") else "使用独立递归状态"
+            text = f"L{idx}：RLA 线性注意力，{state}。位置编码需选择 rope。"
+        elif entry["share"]:
             text = (f"L{idx}：CLA 共享层\nK/V 复用最近 own 层（L{self._leader_of(idx)}）——\n"
                     "省一组 K/V 投影 + 整层 KV cache。\n右键 → 层设置（可切回 own）。")
         else:
@@ -3272,64 +3402,47 @@ class ArchEditorTab(ctk.CTkFrame):
 
     # ── 预估（用继承来的真实形状）────────────────────────────────
     def _update_stats(self):
-        d = self._num("d_model", 128)
-        h = self._num("num_heads", 4)
-        d_ff = self._num("d_ff", 512)
-        seq = self._num("seq_len", 256)
-        dk = max(1, d // h)
-        bpe = int(self.shape.get("weight_bytes", 4) or 4)   # 权重/KV 每元素字节
-
-        kv_per_tok = 0
-        own_layers = 0
-        params = 0
-        for entry in self.layers:
-            if entry["share"]:
-                kv_heads = 0
-            else:
-                own_layers += 1
-                kv_heads = entry["kv"] or h
-                kv_per_tok += 2 * kv_heads * dk * bpe       # K + V
-                params += 2 * d * d + 2 * d                     # Q、O（w+b）
-                params += 2 * (d * kv_heads * dk + kv_heads * dk)  # K、V
-            params += 2 * d * d_ff + d_ff + 2 * d_ff * d + d    # FFN
-        params += 2 * 32768 * d  # 词表 32k 的嵌入（in+out，未 tie）
-        flops = 0
-        for _entry in self.layers:
-            flops += 4 * seq * d          # 注意力（QK + AV）
-            flops += 8 * d * d            # 投影
-            flops += 6 * d * d_ff         # FFN
-        ctx8g = int((8 * 1024 ** 3) / kv_per_tok) if kv_per_tok else 0
-        lines = [
-            f"层数      {len(self.layers)}（own {own_layers} / share "
-            f"{len(self.layers) - own_layers}）",
-            f"参数量    ≈ {params / 1e6:.2f} M",
-            f"KV/token  {kv_per_tok / 1024:.1f} KB（全层合计）",
-            f"8 GiB 可容 ≈ {ctx8g:,} tokens",
-            f"前向/token ≈ {flops / 1e9:.2f} GFLOPs @ seq {seq}",
-            "",
-            "提示：share 层越多，KV 越小、长上下文越省；",
-            "     但每层表达能力下降，常见配比 2:1 ~ 4:1。",
-        ]
+        values = dict(self.shape, arch_layout=self._layout_text(), num_layers=len(self.layers))
+        lines = memory_lines(values)
+        if any(e.get("rla") for e in self.layers) and values.get("positional_encoding") != "rope":
+            lines.append("RLA 需要在训练页选择 rope")
         self.stat_lbl.configure(text="\n".join(lines))
 
     # ── 预设与写回 ───────────────────────────────────────────────
     def _preset_cla21(self):
-        n = self._num("num_layers", 4)
-        self.layers = [{"share": (i % 2 == 1), "kv": 0} for i in range(n)]
+        self.layers = [dict(e, share=i % 2 == 1, rla=False, kv=0) for i, e in enumerate(self.layers)]
         self._sanitize()
+        self._redraw()
+        self._update_stats()
+
+    def _preset_all_rla(self):
+        for layer in self.layers:
+            layer.update(rla=True, kv=0, share=False)
         self._redraw()
         self._update_stats()
 
     def _preset_all_own(self):
         for entry in self.layers:
             entry["share"] = False
+            entry["rla"] = False
         self._redraw()
         self._update_stats()
 
     def _layout_text(self):
         parts = []
         for entry in self.layers:
-            parts.append("share" if entry["share"] else f"own:{entry['kv']}")
+            if entry.get("rla"):
+                s = "rla"
+            elif entry["share"]:
+                s = "share"
+            else:
+                s = f"own:{entry['kv']}"
+            win = entry.get("win") or 0
+            if win:
+                s += f"@{win}"
+                if entry.get("custom") or entry.get("pre") or entry.get("str"):
+                    s += f":{entry.get('pre') or 0}:{entry.get('str') or 0}"
+            parts.append(s)
         return ",".join(parts)
 
     def _apply(self):
@@ -3429,7 +3542,7 @@ class NeuralNetApp(ctk.CTk):
         return [
             ("训练", [
                 ("mnist_train", "图像模型", "MNIST · mlp/cnn/transformer", mk("mnist_train")),
-                ("gpt_train", "文本模型", "GPT / RAPT", mk("gpt_train")),
+                ("gpt_train", "文本模型", "文本解码器", mk("gpt_train")),
             ]),
             ("推理", [
                 ("mnist_infer", "图像识别", "手写画板 / CSV / 目录", mk("mnist_infer")),

@@ -294,9 +294,7 @@ exstl::Result<std::vector<std::size_t>> generate_text(nn::Model& model, nn::Comp
     const std::size_t min_new = max_new_tokens / 2;
     if (auto* gpt_ptr = dynamic_cast<nn::GPTModel*>(&layer_ref))
         return gpt_ptr->generate(engine, prompt_tokens, max_new_tokens, sc, eos_token_id, min_new);
-    if (auto* rapt_ptr = dynamic_cast<nn::RAPTModel*>(&layer_ref))
-        return rapt_ptr->generate(engine, prompt_tokens, max_new_tokens, sc, eos_token_id, min_new);
-    EX_FAIL("Model does not contain a GPTModel or RAPTModel layer");
+    EX_FAIL("Model does not contain a GPT decoder");
 }
 
 // ==================== 交互模式 ====================

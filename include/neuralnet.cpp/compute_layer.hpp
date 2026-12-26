@@ -24,7 +24,7 @@
 //   compute_layer_feedforward.hpp   FeedForward
 //   compute_layer_transformer.hpp   PositionalEncoding / TransformerEncoderLayer / TransformerEncoder / PatchEmbedding
 //   compute_layer_gpt.hpp           GPTBlock / GPTModel
-//   compute_layer_rapt.hpp          ReLULinearAttention / RAPTBlock / RAPTModel
+//   compute_layer_rla.hpp          ReLULinearAttention
 //   compute_layer_bundle.hpp        RowBandPacking / OutputBundleLayer（具名多输出）
 //
 // 注：AttnZip（ZiPT）已整体移除，代码保留在 `legacy/zipt` 分支；
@@ -43,5 +43,5 @@
 #include "compute_layer_feedforward.hpp"
 #include "compute_layer_transformer.hpp"
 #include "compute_layer_gpt.hpp"
-#include "compute_layer_rapt.hpp"
+#include "compute_layer_rla.hpp"
 #include "compute_layer_bundle.hpp"

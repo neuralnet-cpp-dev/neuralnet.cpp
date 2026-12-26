@@ -109,6 +109,13 @@ GPT 训练需要一份文本语料（如 `datasets/llm_corpus.txt`，用 `script
     --d-model 256 --num-heads 8 --num-layers 6 --d-ff 1024 \
     --seq-len 512 --batch-size 16 --epochs 20
 
+# 混合注意力，前两层 RLA，第三层 Full，第四层复用第三层的 K/V
+./build/text_train datasets/llm.nndataset --num-layers 4 --positional-encoding rope --arch-layout rla,rla,own:0,share
+
+# 受限上下文：第一层 Full 用 128 滑窗，其余三层全上下文
+./build/text_train datasets/llm.nndataset --num-layers 4 --positional-encoding rope \
+    --arch-layout "own:0@128,own:0,own:0,own:0"
+
 # 使用 Muon 优化器
 ./build/text_train datasets/llm.nndataset --optimizer muon --lr 0.002
 
@@ -149,6 +156,36 @@ GPT 训练需要一份文本语料（如 `datasets/llm_corpus.txt`，用 `script
 > 数据集身份（整文件 `sha256`）只在**续训门禁**与**写断点状态段**时要：前者在
 > 续训启动时算，后者交给后台线程（首次写 `.nnckpt` 前取结果）；既续训也不写断点
 > 的运行完全不哈希，20 GB 语料也不会上来先等几分钟。
+
+逐层排布按从输入到输出的顺序填写，每层一项。`own:0` 表示全头 Full Attention，
+`own:N` 让 Full 使用 N 个 KV 头（N 必须整除注意力头数），`share` 沿用上一层的 Full KV 组。
+`rla` 使用独立的线性注意力状态，要求 RoPE、偶数每头维度和非三值权重。
+首层和 RLA 后一层不能是 `share`。含 `share` 时关闭梯度检查点。自定义排布和
+`--cla-group` 分组互斥。模型和断点会保存排布字符串（含 `@` 上下文后缀），推理及断点续训无需重填。
+新训练统一用逐层排布。为兼容旧脚本，`--model rapt` 会展开成全 RLA 排布并启用 RoPE。
+
+每层条目还可以追加 `@` 后缀指定**上下文策略**：`own:N@window`（纯滑窗）或
+`own:N@window:prefix:stride`（自定义组合）。`@window` / `@window:prefix:stride` 与注意力机制
+（Full / RLA）可以独立设置，例如 `rla@128,own:0@256:4:64,share@32,own:0`。
+
+三种上下文字段的语义：
+
+| 写法 | 字段 | 语义 |
+|------|------|------|
+| `@N` | window=N | 只访问最近 N 个 token（含当前 token），更早的不可见 |
+| `@N:P:S` | prefix=P | 开头 P 个 token 永久保留（Attention Sink），不受滑窗淘汰 |
+| `@N:P:S` | stride=S | 每隔 S 个 token 保留一个全局锚点（S>=2 才有意义；S=1 等价于全上下文） |
+
+边界与口径：
+
+- **window 的生效条件**：window 没有整除约束，但须 < `--seq-len` 才生效；window >= 序列长度
+  等同全上下文（此时不施加任何限制）。
+- Full 可与 ALiBi 一起使用。RLA 依然要求 RoPE。窗口、前缀和锚点取并集，因果约束和文档边界始终优先。
+  位置从当前序列的 0 开始，超出模型序列长度后随生成窗口重建，前缀不会跨重建永久保留。
+- 训练时，Full 在长度至少 64 且缓存容量不超过序列一半时按块取可见键，其余情况由融合计算施加掩码。
+  RLA 全上下文沿用前缀扫描，受限上下文按块对可见键做线性归一化。
+- 增量解码使用环形 KV 缓存，前缀和周期锚点单独保留。CLA 组成员策略不同时共享完整缓存，
+  各自按可见位置读取。全上下文 RLA 只需固定大小的递归状态，改为滑窗可能增加缓存。
 
 ### 推理
 

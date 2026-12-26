@@ -3,6 +3,7 @@
 #include "compute_layer_base.hpp"
 #include "compute_layer_mlp.hpp"
 #include "compute_layer_softmax.hpp"
+#include "context_attention.hpp"
 #include "compute_position_encoding.hpp"
 #include "expr_spec.hpp"
 
@@ -68,7 +69,8 @@ enum class AttnMaskKind
 //   掩码（causal → doc）→ ALiBi 斜率项，与拆分前的 5 个融合变体逐指令一致。
 [[nodiscard]] inline ExprSpec make_fold_attn_o(std::uint32_t seq, std::uint32_t dk,
                                                std::uint32_t bh, AttnMaskKind mask, bool score_bias,
-                                               std::uint32_t kv_ratio = 1)
+                                               std::uint32_t kv_ratio = 1,
+                                               const ContextPolicy& ctx = ContextPolicy{})
 {
     ExprSpec s;
     FoldSpec f;
@@ -109,6 +111,22 @@ enum class AttnMaskKind
         s.views.push_back(row_broadcast());          // doc_col (rows,1)：b[row]
         slot_ids = static_cast<std::uint8_t>(s.views.size());
         s.views.push_back(batch_col(seq));           // doc_ids：b[batch*seq + col]
+    }
+    std::uint8_t slot_anchor_bc = 0, slot_anchor_rb = 0;
+    if (ctx.restricted(seq))
+    {
+        // 上下文策略：window/prefix 进常量池（值不进 key）；stride 锚点由宿主侧
+        // 逐列预计算、不进 kernel。两种上传布局：bc (1,BH*seq) → BatchCol(seq)
+        // （每列，Col=键）；rb (BH*seq,1) → RowBroadcast（每键行，转置网格用）。
+        s.consts.push_back(static_cast<Scalar>(ctx.window));
+        s.consts.push_back(static_cast<Scalar>(ctx.prefix));
+        s.consts.push_back(Scalar{1});   // 1.0：np/na 的 Select 真值支
+        slot_anchor_bc = static_cast<std::uint8_t>(s.views.size());
+        s.views.push_back(batch_col(seq));
+        slot_anchor_rb = static_cast<std::uint8_t>(s.views.size());
+        s.views.push_back(row_broadcast());
+        // 正向链只读 bc 视图；rb 槽位仅为与 append_fold_inputs 的输入序对齐而存在
+        static_cast<void>(slot_anchor_rb);
     }
 
     const auto ins = [](ExprOp op, std::uint8_t dst, ExprOperand a, ExprOperand b = {})
@@ -163,6 +181,55 @@ enum class AttnMaskKind
         }
         const uint8_t sm = nreg++;
         body.push_back(ins(ExprOp::Add, sm, reg(S), reg(ds)));
+        S = sm;
+    }
+    if (ctx.restricted(seq))
+    {
+        // 上下文可见性：窗口外 且 非前缀 且 非锚点 → -inf（Row=i 查询，Col=j 键）
+        const uint8_t dd = nreg++;
+        body.push_back(ins(ExprOp::Sub, dd, row(), col()));
+        const uint8_t ow = nreg++;
+        body.push_back(ins(ExprOp::Ge, ow, reg(dd), cst(2)));
+        const uint8_t ip = nreg++;
+        body.push_back(ins(ExprOp::Lt, ip, col(), cst(3)));
+        const uint8_t np = nreg++;
+        { // np = 1 - ip（Select：ip 为条件）
+            ExprInstr isel;
+            isel.op = static_cast<uint8_t>(ExprOp::Select);
+            isel.dst = np;
+            isel.a = reg(ip);
+            isel.b = cst(0);
+            isel.c = cst(4);
+            body.push_back(isel);
+        }
+        const uint8_t an = nreg++;
+        body.push_back(ins(ExprOp::Ne, an, input(slot_anchor_bc), cst(0)));
+        const uint8_t na = nreg++;
+        { // na = 1 - an
+            ExprInstr isel;
+            isel.op = static_cast<uint8_t>(ExprOp::Select);
+            isel.dst = na;
+            isel.a = reg(an);
+            isel.b = cst(0);
+            isel.c = cst(4);
+            body.push_back(isel);
+        }
+        const uint8_t b1 = nreg++;
+        body.push_back(ins(ExprOp::Mul, b1, reg(ow), reg(np)));
+        const uint8_t blk = nreg++;
+        body.push_back(ins(ExprOp::Mul, blk, reg(b1), reg(na)));
+        const uint8_t sel = nreg++;
+        {
+            ExprInstr isel;
+            isel.op = static_cast<uint8_t>(ExprOp::Select);
+            isel.dst = sel;
+            isel.a = reg(blk);
+            isel.b = cst(1);
+            isel.c = cst(0);
+            body.push_back(isel);
+        }
+        const uint8_t sm = nreg++;
+        body.push_back(ins(ExprOp::Add, sm, reg(S), reg(sel)));
         S = sm;
     }
     if (has_slope)
@@ -234,6 +301,9 @@ struct BwdMaskParams
     std::uint8_t slot_slope = 0;
     std::uint8_t slot_dc = 0;
     std::uint8_t slot_ids = 0;
+    bool ctx = false;
+    std::uint8_t slot_anchor_bc = 0;
+    std::uint8_t slot_anchor_rb = 0;
 };
 
 // 掩码 + 位置偏置链（与 make_fold_attn_o 的指令序同构：因果 → 文档 → ALiBi）
@@ -280,6 +350,35 @@ struct BwdMaskParams
         body.push_back(ins2(ExprOp::Add, sm, reg(S), reg(ds)));
         S = sm;
     }
+    if (mp.ctx)
+    {
+        // 与正向 ctx 链同构：距离始终为查询位置减键位置（转置网格 Row=键、Col=查询）
+        const std::uint8_t dd = nreg++;
+        body.push_back(mp.transposed ? ins2(ExprOp::Sub, dd, col(), row())
+                                     : ins2(ExprOp::Sub, dd, row(), col()));
+        const std::uint8_t ow = nreg++;
+        body.push_back(ins2(ExprOp::Ge, ow, reg(dd), cst(2)));
+        const std::uint8_t ip = nreg++;
+        body.push_back(mp.transposed ? ins2(ExprOp::Lt, ip, row(), cst(3))
+                                     : ins2(ExprOp::Lt, ip, col(), cst(3)));
+        const std::uint8_t np = nreg++;
+        body.push_back(ins3(ExprOp::Select, np, reg(ip), cst(0), cst(4)));
+        const std::uint8_t an = nreg++;
+        body.push_back(ins2(ExprOp::Ne, an,
+                            mp.transposed ? input(mp.slot_anchor_rb) : input(mp.slot_anchor_bc),
+                            cst(0)));
+        const std::uint8_t na = nreg++;
+        body.push_back(ins3(ExprOp::Select, na, reg(an), cst(0), cst(4)));
+        const std::uint8_t b1 = nreg++;
+        body.push_back(ins2(ExprOp::Mul, b1, reg(ow), reg(np)));
+        const std::uint8_t blk = nreg++;
+        body.push_back(ins2(ExprOp::Mul, blk, reg(b1), reg(na)));
+        const std::uint8_t sel = nreg++;
+        body.push_back(ins3(ExprOp::Select, sel, reg(blk), cst(1), cst(0)));
+        const std::uint8_t sm = nreg++;
+        body.push_back(ins2(ExprOp::Add, sm, reg(S), reg(sel)));
+        S = sm;
+    }
     if (mp.slope)
     {
         const std::uint8_t off = nreg++;
@@ -311,12 +410,20 @@ inline void append_bwd_mask_views(std::vector<ExprView>& views, std::uint32_t bh
         mp.slot_ids = slot++;
         views.push_back(batch_col(seq));
     }
+    if (mp.ctx)
+    {
+        mp.slot_anchor_bc = slot++;
+        views.push_back(batch_col(seq));
+        mp.slot_anchor_rb = slot++;
+        views.push_back(row_broadcast());
+    }
 }
 
 // LSE fold：行=查询，输出 (rows,1) = m + log l
 [[nodiscard]] inline ExprSpec make_fold_attn_lse(std::uint32_t seq, std::uint32_t dk,
                                                  std::uint32_t bh, AttnMaskKind mask,
-                                                 bool score_bias)
+                                                 bool score_bias,
+                                                 const ContextPolicy& ctx = ContextPolicy{})
 {
     ExprSpec s;
     FoldSpec f;
@@ -330,6 +437,13 @@ inline void append_bwd_mask_views(std::vector<ExprView>& views, std::uint32_t bh
     f.tri_skip = has_causal;
     s.views = {linear(), linear()};
     BwdMaskParams mp{has_causal, has_doc, score_bias, false, 0, 0, 0};
+    mp.ctx = ctx.restricted(seq);
+    if (mp.ctx)
+    {
+        s.consts.push_back(static_cast<Scalar>(ctx.window));
+        s.consts.push_back(static_cast<Scalar>(ctx.prefix));
+        s.consts.push_back(Scalar{1}); // 1.0：np/na 的 Select 真值支
+    }
     append_bwd_mask_views(s.views, bh, seq, mp);
 
     std::uint8_t nreg = 2;
@@ -379,7 +493,8 @@ inline void append_bwd_mask_views(std::vector<ExprView>& views, std::uint32_t bh
 // dQ fold：行=查询、列=键；两段收缩 S=Q·Kᵀ（matmul）、dP=dO·Vᵀ（matmul_b）
 [[nodiscard]] inline ExprSpec make_fold_attn_dq(std::uint32_t seq, std::uint32_t dk,
                                                 std::uint32_t bh, AttnMaskKind mask,
-                                                bool score_bias)
+                                                bool score_bias,
+                                                const ContextPolicy& ctx = ContextPolicy{})
 {
     ExprSpec s;
     FoldSpec f;
@@ -397,6 +512,13 @@ inline void append_bwd_mask_views(std::vector<ExprView>& views, std::uint32_t bh
     s.views = {linear(), linear(), linear(), linear(), linear(), row_broadcast(),
                row_broadcast()};
     BwdMaskParams mp{has_causal, has_doc, score_bias, false, 0, 0, 0};
+    mp.ctx = ctx.restricted(seq);
+    if (mp.ctx)
+    {
+        s.consts.push_back(static_cast<Scalar>(ctx.window));
+        s.consts.push_back(static_cast<Scalar>(ctx.prefix));
+        s.consts.push_back(Scalar{1}); // 1.0：np/na 的 Select 真值支
+    }
     append_bwd_mask_views(s.views, bh, seq, mp);
 
     std::uint8_t nreg = 1;
@@ -438,7 +560,8 @@ inline void append_bwd_mask_views(std::vector<ExprView>& views, std::uint32_t bh
 //   is_dv=true ：一段收缩（Sᵀ=K·Qᵀ），weight=e，b=dO_t
 [[nodiscard]] inline ExprSpec make_fold_attn_dkv(std::uint32_t seq, std::uint32_t dk,
                                                  std::uint32_t bh, AttnMaskKind mask,
-                                                 bool score_bias, bool is_dv)
+                                                 bool score_bias, bool is_dv,
+                                                 const ContextPolicy& ctx = ContextPolicy{})
 {
     ExprSpec s;
     FoldSpec f;
@@ -464,6 +587,13 @@ inline void append_bwd_mask_views(std::vector<ExprView>& views, std::uint32_t bh
                    batch_col(seq)};
     }
     BwdMaskParams mp{has_causal, has_doc, score_bias, true, 0, 0, 0};
+    mp.ctx = ctx.restricted(seq);
+    if (mp.ctx)
+    {
+        s.consts.push_back(static_cast<Scalar>(ctx.window));
+        s.consts.push_back(static_cast<Scalar>(ctx.prefix));
+        s.consts.push_back(Scalar{1}); // 1.0：np/na 的 Select 真值支
+    }
     append_bwd_mask_views(s.views, bh, seq, mp);
     const std::uint8_t slot_lse = is_dv ? 3 : 5;
     const std::uint8_t slot_d = 6; // 仅 is_dv=false 使用
@@ -607,7 +737,7 @@ public:
 };
 
 // ── 因果 + 文档块对角（跨文档禁止注意）──────────────────────────────────
-class CausalDocScoreMask final : public CausalScoreMask
+class CausalDocScoreMask : public CausalScoreMask
 {
 protected:
     std::size_t num_heads_;
@@ -692,6 +822,122 @@ public:
     }
 };
 
+// 上传锚点标志的两种布局（ContextScoreMask / ContextDocScoreMask 共用）：
+//   bc (1, BH*seq) → BatchCol(seq) 每列读；rb (BH*seq, 1) → RowBroadcast 每键行读。
+[[nodiscard]] inline exstl::Result<std::pair<Tensor, Tensor>>
+upload_context_anchors_(ComputeEngine& engine, std::size_t BH, std::size_t seq,
+                        const ContextPolicy& policy)
+{
+    const auto bc = context_anchor_batch(BH, seq, policy);
+    const auto rb = context_anchor_rows(BH, seq, policy);
+    EX_TRY(t, nn::upload_span(engine, 1, BH * seq, Precision::F32, std::span(bc)));
+    EX_TRY(u, nn::upload_span(engine, BH * seq, 1, Precision::F32, std::span(rb)));
+    return std::pair<Tensor, Tensor>{std::move(*t), std::move(*u)};
+}
+
+// ── 因果 + 上下文策略（window/prefix/stride 可见性掩码）───────────────────
+// 掩码链与 fold 同构（causal → ctx）：窗口外 且 非前缀 且 非锚点 → -inf。
+class ContextScoreMask : public CausalScoreMask
+{
+protected:
+    std::size_t num_heads_;
+    ContextPolicy policy_;
+    Tensor anchor_bc_; // (1, BH*seq)：BatchCol(seq) 每列读
+    Tensor anchor_rb_; // (BH*seq, 1)：RowBroadcast 每键行读
+
+public:
+    ContextScoreMask(std::size_t num_heads, ContextPolicy policy)
+        : num_heads_(num_heads), policy_(std::move(policy))
+    {
+    }
+
+    [[nodiscard]] exstl::Result<void> prepare(ComputeEngine& engine, std::size_t batch,
+                                              std::size_t seq) override
+    {
+        EX_TRY(pair, upload_context_anchors_(engine, batch * num_heads_, seq, policy_));
+        anchor_bc_ = std::move(pair->first);
+        anchor_rb_ = std::move(pair->second);
+        return {};
+    }
+
+    void append_fold_inputs(std::vector<Tensor>& io) const override
+    {
+        io.push_back(anchor_bc_);
+        io.push_back(anchor_rb_);
+    }
+
+    [[nodiscard]] exstl::Result<Tensor> masked_scores(ComputeEngine& engine, const Tensor& Q,
+                                                      const Tensor& K, std::size_t BH,
+                                                      std::size_t seq, const PrecisionProfile& p,
+                                                      std::uint32_t kv_ratio) const override
+    {
+        const auto scores = dsl::matmul_kv(Q, K, true, false, BH, 1, kv_ratio);
+        const auto causal = dsl::select(dsl::col() > dsl::row(), Scalar{1}, Scalar{0});
+        const auto ow = dsl::select(
+            (dsl::row() - dsl::col()) >= static_cast<Scalar>(policy_.window), Scalar{1}, Scalar{0});
+        const auto ip =
+            dsl::select(dsl::col() < static_cast<Scalar>(policy_.prefix), Scalar{1}, Scalar{0});
+        const auto an =
+            dsl::select(dsl::batch_col(anchor_bc_, seq) != Scalar{0}, Scalar{1}, Scalar{0});
+        const auto blocked = causal + ow * (Scalar{1} - ip) * (Scalar{1} - an);
+        return dsl::compute(engine, scores + dsl::select(blocked != Scalar{0}, kNegInf, Scalar{0}),
+                            BH * seq, seq, p.compute);
+    }
+};
+
+// ── 因果 + 文档块对角 + 上下文策略（文档感知数据集 × 滑窗）────────────────
+class ContextDocScoreMask final : public CausalDocScoreMask
+{
+protected:
+    ContextPolicy policy_;
+    Tensor anchor_bc_;
+    Tensor anchor_rb_;
+
+public:
+    ContextDocScoreMask(std::size_t num_heads, ContextPolicy policy)
+        : CausalDocScoreMask(num_heads), policy_(std::move(policy))
+    {
+    }
+
+    [[nodiscard]] exstl::Result<void> prepare(ComputeEngine& engine, std::size_t batch,
+                                              std::size_t seq) override
+    {
+        EX_TRY(base, CausalDocScoreMask::prepare(engine, batch, seq));
+        EX_TRY(pair, upload_context_anchors_(engine, batch * num_heads_, seq, policy_));
+        anchor_bc_ = std::move(pair->first);
+        anchor_rb_ = std::move(pair->second);
+        return {};
+    }
+
+    void append_fold_inputs(std::vector<Tensor>& io) const override
+    {
+        CausalDocScoreMask::append_fold_inputs(io);
+        io.push_back(anchor_bc_);
+        io.push_back(anchor_rb_);
+    }
+
+    [[nodiscard]] exstl::Result<Tensor> masked_scores(ComputeEngine& engine, const Tensor& Q,
+                                                      const Tensor& K, std::size_t BH,
+                                                      std::size_t seq, const PrecisionProfile& p,
+                                                      std::uint32_t kv_ratio) const override
+    {
+        const auto scores = dsl::matmul_kv(Q, K, true, false, BH, 1, kv_ratio);
+        const auto causal = dsl::select(dsl::col() > dsl::row(), Scalar{1}, Scalar{0});
+        const auto docb =
+            dsl::select(dsl::row_broadcast(doc_col_) != dsl::batch_col(doc_ids_cache_, seq),
+                        Scalar{1}, Scalar{0});
+        const auto ow = dsl::select(
+            (dsl::row() - dsl::col()) >= static_cast<Scalar>(policy_.window), Scalar{1}, Scalar{0});
+        const auto ip =
+            dsl::select(dsl::col() < static_cast<Scalar>(policy_.prefix), Scalar{1}, Scalar{0});
+        const auto an =
+            dsl::select(dsl::batch_col(anchor_bc_, seq) != Scalar{0}, Scalar{1}, Scalar{0});
+        const auto blocked = causal + docb + ow * (Scalar{1} - ip) * (Scalar{1} - an);
+        return dsl::compute(engine, scores + dsl::select(blocked != Scalar{0}, kNegInf, Scalar{0}),
+                            BH * seq, seq, p.compute);
+    }
+};
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  AttentionBase — 多头注意力**核心**（批量化：消除 per-head / per-sample 循环）
 //
@@ -723,7 +969,18 @@ public:
 //  输入形状: (d_model, batch * seq_len)，输出形状: (d_model, batch * seq_len)
 //    seq_len 由构造函数指定，batch = input.cols() / seq_len 在 forward 时推断
 // ═══════════════════════════════════════════════════════════════════════════
-class AttentionBase : public Layer
+// 每层独立拥有解码状态。Full 保存 K/V，RLA 保存前缀和 B/z。
+class DecoderAttention : public Layer
+{
+public:
+    using State = std::pair<Tensor, Tensor>;
+    [[nodiscard]] virtual exstl::Result<State> create_decode_state(ComputeEngine& engine) const = 0;
+    [[nodiscard]] virtual exstl::Result<Tensor> forward_step(ComputeEngine& engine,
+                                                             const Tensor& input, Tensor& first,
+                                                             Tensor& second, std::size_t pos) = 0;
+};
+
+class AttentionBase : public DecoderAttention
 {
 public:
     [[nodiscard]] const char* layer_name() const noexcept override { return "Attention"; }
@@ -768,6 +1025,30 @@ protected:
 
     // ── 分数掩码策略（构造期/配置期定型；热路径只调用，不判断变体）──
     std::unique_ptr<AttnScoreMask> mask_;
+
+    // ── 逐层上下文策略（ContextPolicy，构造期定型）──────────────────────────
+    // 不受限（window=0 或 window>=seq）= 全路径零开销。受限时：
+    //   训练 forward/backward 的 fold 追加可见性掩码链；增量解码用槽位映射
+    //   cache（行数=capacity，真正省显存与解码算力）。
+    ContextPolicy context_;
+    std::vector<std::size_t> local_docs_;
+    [[nodiscard]] bool use_tiles_(std::size_t seq) const noexcept
+    {
+        // For short/wide windows a single fused fold avoids tile dispatch overhead.
+        return seq_len_ && seq >= 64 && context_.capacity(seq) <= seq / 2;
+    }
+    bool dense_slots_ = false;
+    mutable ContextDecodePlan decode_plan_cache_;
+    mutable bool decode_plan_ready_ = false;
+    [[nodiscard]] const ContextDecodePlan& decode_plan(std::size_t seq) const
+    {
+        if (!decode_plan_ready_ || decode_plan_cache_.slot.size() != seq)
+        {
+            decode_plan_cache_ = make_context_decode_plan(context_, seq, dense_slots_);
+            decode_plan_ready_ = true;
+        }
+        return decode_plan_cache_;
+    }
 
     // ── SubLN（BitNet b1.58 的"子层归一化"，docs/internal/22 §3.1）──────
     // **子层内部**的额外归一化：挂在 attention 输出（宽 d_model）与输出投影
@@ -1166,30 +1447,44 @@ public:
         // ── 注意力主体：单 fold 路径 ────────────────────────────────────
         const std::size_t BH = batch * num_heads_;
         const std::size_t BH_kv = batch * n_head_kv_;
-        //   分数输入准备：位置偏置表（ALiBi 斜率；非 ALiBi = no-op）
-        EX_TRY(pb, pos_->prepare_score_bias(engine, batch, seq));
-        //   掩码输入张量准备（掩码策略自己构建 doc_col/doc_ids）
-        EX_TRY(pm, mask_->prepare(engine, batch, seq));
-        Tensor concat_out;  // (batch*H*d_k, seq)——fold 输出 O_t 经转置/重排得到
-        // V 需 (BH*seq, d_k) 布局：V_t 构建须在 fold 求值之前完成（fold 直接消费 V_t）
-        EX_TRY(V_T_full, engine.transpose(V));
-        EX_TRY(V_t, engine.rearrange_3d(*V_T_full, seq, BH_kv, d_k_, false));
-        // ── 单 fold 表达式：S 不物化、online 单遍 ──────────────────────
-        //   无 (BH·seq, seq) 中间张量流量；掩码在 fold body 内逐块生效，
-        //   tri_skip 把被屏蔽块钳成空转（被跳过的恰是 -inf/0 恒等项 →
-        //   与全量计算逐位一致，见 FoldSpec::tri_skip 注释）。
-        //   inputs 顺序 = make_fold_attn_o 的 views 顺序：Q,K,V_t,[slope],[dc],[ids]
-        //   即**先位置偏置输入、后掩码输入**（两条链正交，各自只追加自己的）。
-        std::vector<Tensor> fold_in{Q, K, *V_t};
-        pos_->append_score_bias_inputs(fold_in);
-        mask_->append_fold_inputs(fold_in);
-        const nn::ExprSpec fold_spec =
-            nn::expr::make_fold_attn_o(seq, d_k_, BH, mask_->mask_kind(), pos_->has_score_bias(),
-                                       static_cast<std::uint32_t>(kv_ratio_));
-        EX_TRY(fv, nn::validate_expr_spec(fold_spec, fold_in.size()));
-        // scale 已折进 Q（见上 2.6；运行时值不进 expr_spec_key）——fold 的 mm 段直接消费
-        EX_TRY(O_t_r, engine.eval_expr(fold_spec, fold_in, BH * seq, d_k_, p_.compute));
-        Tensor O_t = std::move(*O_t_r);
+        Tensor concat_out;
+        auto attend = [&]() -> exstl::Result<Tensor>
+        {
+            if (use_tiles_(seq))
+            {
+                detail::ContextAttention local(engine, context_, num_heads_, seq, d_k_, pos_.get(),
+                                               local_docs_);
+                if (kv_ratio_ == 1) return local.forward(Q, K, V);
+                EX_TRY(ke, expand_kv_rows_(engine, K, batch));
+                EX_TRY(ve, expand_kv_rows_(engine, V, batch));
+                return local.forward(Q, *ke, *ve);
+            }
+            //   分数输入准备：位置偏置表（ALiBi 斜率；非 ALiBi = no-op）
+            EX_TRY(pb, pos_->prepare_score_bias(engine, batch, seq));
+            //   掩码输入张量准备（掩码策略自己构建 doc_col/doc_ids）
+            EX_TRY(pm, mask_->prepare(engine, batch, seq));
+            // V 需 (BH*seq, d_k) 布局：V_t 构建须在 fold 求值之前完成（fold 直接消费 V_t）
+            EX_TRY(V_T_full, engine.transpose(V));
+            EX_TRY(V_t, engine.rearrange_3d(*V_T_full, seq, BH_kv, d_k_, false));
+            // ── 单 fold 表达式：S 不物化、online 单遍 ──────────────────────
+            //   无 (BH·seq, seq) 中间张量流量；掩码在 fold body 内逐块生效，
+            //   tri_skip 把被屏蔽块钳成空转（被跳过的恰是 -inf/0 恒等项 →
+            //   与全量计算逐位一致，见 FoldSpec::tri_skip 注释）。
+            //   inputs 顺序 = make_fold_attn_o 的 views 顺序：Q,K,V_t,[slope],[dc],[ids]
+            //   即**先位置偏置输入、后掩码输入**（两条链正交，各自只追加自己的）。
+            std::vector<Tensor> fold_in{Q, K, *V_t};
+            pos_->append_score_bias_inputs(fold_in);
+            mask_->append_fold_inputs(fold_in);
+            const nn::ExprSpec fold_spec = nn::expr::make_fold_attn_o(
+                seq, d_k_, BH, mask_->mask_kind(), pos_->has_score_bias(),
+                static_cast<std::uint32_t>(kv_ratio_), context_);
+            EX_TRY(fv, nn::validate_expr_spec(fold_spec, fold_in.size()));
+            // scale 已折进 Q（见上 2.6；运行时值不进 expr_spec_key）——fold 的 mm 段直接消费
+            EX_TRY(O_t_r, engine.eval_expr(fold_spec, fold_in, BH * seq, d_k_, p_.compute));
+            return std::move(*O_t_r);
+        };
+        EX_TRY(attended, attend());
+        Tensor O_t = std::move(*attended);
         // O_t: (BH*seq, d_k) → 按 batch 转置回 (BH*d_k, seq) 供后续 rearrange：
         //   transpose → (d_k, BH*seq) → rearrange_3d(d_k, BH, seq) → (BH*d_k, seq)
         EX_TRY(O_T_full, engine.transpose(O_t));
@@ -1367,10 +1662,20 @@ public:
     // 因果掩码无需施加：新 token 天然只能看到自身及之前的位置（cache 中只有前文）。
     // ALiBi 等分数偏置由掩码策略转发给位置编码器（apply_bias_step）。
     //
+    [[nodiscard]] exstl::Result<State> create_decode_state(ComputeEngine& engine) const override
+    {
+        const std::size_t rows =
+            context_.restricted(seq_len_) ? decode_plan(seq_len_).capacity : seq_len_;
+        EX_TRY(k, engine.try_create_tensor(rows, d_model_, p_.compute));
+        EX_TRY(v, engine.try_create_tensor(rows, d_model_, p_.compute));
+        return State{std::move(*k), std::move(*v)};
+    }
+
     // 输入: x_new (d_model, 1) 单个新 token 的嵌入
     // 输出: (d_model, 1) attention 输出
     [[nodiscard]] exstl::Result<Tensor> forward_step(ComputeEngine& engine, const Tensor& x_new,
-                                              Tensor& k_cache, Tensor& v_cache, std::size_t cur_len)
+                                                     Tensor& k_cache, Tensor& v_cache,
+                                                     std::size_t cur_len) override
     {
         if (kv_external_)
             EX_FAIL("AttentionBase: CLA 跟随层禁用 forward_step（用 forward_step_with_kv）");
@@ -1429,8 +1734,11 @@ public:
             EX_TRY(v_new_T, engine.transpose(v_new));
 
             // 3. 追加到 KV cache（就地写入第 cur_len 行）
-            EX_TRY(r1, engine.insert_rows(k_cache, cur_len, *k_new_T));
-            EX_TRY(r2, engine.insert_rows(v_cache, cur_len, *v_new_T));
+            // 上下文策略：槽位映射写入（环形窗口覆写最旧行；可见键不被污染）
+            const std::size_t wrow =
+                context_.restricted(seq_len_) ? decode_plan(seq_len_).slot[cur_len] : cur_len;
+            EX_TRY(r1, engine.insert_rows(k_cache, wrow, *k_new_T));
+            EX_TRY(r2, engine.insert_rows(v_cache, wrow, *v_new_T));
         }
         else
         {
@@ -1443,12 +1751,33 @@ public:
         //    (new_len, H*d_k) 的 rows=new_len 不保证整除 num_heads
         //    transpose 后 (H*d_k, new_len) 的 rows=H*d_k=d_model 必然整除
         const std::size_t new_len = cur_len + 1;
-        EX_TRY(k_valid, engine.slice_rows(k_cache, 0, new_len));
-        EX_TRY(v_valid, engine.slice_rows(v_cache, 0, new_len));
-        auto K_T = engine.transpose(*k_valid);   // (H*d_k, new_len)
-        EX_TRY_CHECK(K_T);
-        auto V_T = engine.transpose(*v_valid);   // (H*d_k, new_len)
-        EX_TRY_CHECK(V_T);
+        Tensor K_T, V_T;
+        if (context_.restricted(seq_len_))
+        {
+            // 上下文策略：只 gather 可见行（窗口 ∪ 前缀 ∪ 锚点）——解码算力与
+            // 显存随 capacity 而非 seq 缩放
+            const auto& plan = decode_plan(seq_len_);
+            const auto rows = plan.visible_rows(cur_len);
+            std::vector<Scalar> idx(rows.size());
+            for (std::size_t i = 0; i < rows.size(); ++i)
+                idx[i] = static_cast<Scalar>(rows[i]);
+            EX_TRY(u, nn::upload_span(engine, rows.size(), 1, Precision::F32, idx));
+            EX_TRY(kg, engine.gather_rows(k_cache, *u));
+            EX_TRY(vg, engine.gather_rows(v_cache, *u));
+            EX_TRY(kgt, engine.transpose(*kg)); // (H*d_k, n_visible)
+            EX_TRY(vgt, engine.transpose(*vg)); // (H*d_k, n_visible)
+            K_T = std::move(*kgt);
+            V_T = std::move(*vgt);
+        }
+        else
+        {
+            EX_TRY(k_valid, engine.slice_rows(k_cache, 0, new_len));
+            EX_TRY(v_valid, engine.slice_rows(v_cache, 0, new_len));
+            EX_TRY(kvt, engine.transpose(*k_valid)); // (H*d_k, new_len)
+            EX_TRY(vvt, engine.transpose(*v_valid)); // (H*d_k, new_len)
+            K_T = std::move(*kvt);
+            V_T = std::move(*vvt);
+        }
 
         // 5. scores = batched_matmul(Q, K_T, H, transA=T, transB=F)
         //    Q: (H*d_k, 1) — 每头 (d_k, 1)，转置后 (1, d_k)，M=1
@@ -1457,13 +1786,25 @@ public:
         //    堆叠: (H, new_len)
         //    scale (1/sqrt(d_k)) 经 rparam 尾链乘在 matmul 结果上（不进 expr_spec_key）
         auto scores = dsl::compute(
-            engine, dsl::matmul(*q_res, *K_T, true, false, num_heads_) * dsl::rparam(scale_),
-            num_heads_ * q_res->cols(), K_T->cols(), p_.compute);
+            engine, dsl::matmul(*q_res, K_T, true, false, num_heads_) * dsl::rparam(scale_),
+            num_heads_ * q_res->cols(), K_T.cols(), p_.compute);
         EX_TRY_CHECK(scores);
 
         // 6. 施加增量推理的位置偏置（ALiBi；非 ALiBi = 恒等）。
         //    因果无需施加：KV cache 里只有前文，新 token 天然看不到未来。
-        EX_TRY(masked, pos_->apply_bias_step(engine, std::move(*scores), cur_len, p_));
+        auto bias_step = [&]() -> exstl::Result<Tensor>
+        {
+            if (!context_.restricted(seq_len_) || !pos_->has_score_bias())
+                return pos_->apply_bias_step(engine, std::move(*scores), cur_len, p_);
+            const auto keys = context_.keys(cur_len, cur_len + 1);
+            std::vector<Scalar> bias;
+            for (std::size_t h = 0; h < num_heads_; ++h)
+                for (auto key : keys)
+                    bias.push_back(-pos_->score_slope(h) * static_cast<Scalar>(cur_len - key));
+            EX_TRY(b, nn::upload_span(engine, num_heads_, keys.size(), Precision::F32, bias));
+            return dsl::compute(engine, dsl::leaf(*scores) + dsl::leaf(*b), p_.compute);
+        };
+        EX_TRY(masked, bias_step());
 
         // 7. softmax（行级归一化，每头独立）
         EX_TRY(attn, softmax_.forward(*masked));
@@ -1475,8 +1816,8 @@ public:
         //    堆叠: (H*d_k, 1)
         // dsl::matmul(batch)：纯 {0,1} 结构（与 attention backward 同一结构 key，
         // 首次执行时现编一次后走 `.nnk` 缓存命中）
-        auto attn_out = dsl::compute(engine, dsl::matmul(*V_T, *attn, false, true, num_heads_),
-                                     V_T->rows(), attn->rows() / num_heads_, p_.compute);
+        auto attn_out = dsl::compute(engine, dsl::matmul(V_T, *attn, false, true, num_heads_),
+                                     V_T.rows(), attn->rows() / num_heads_, p_.compute);
         EX_TRY_CHECK(attn_out);
 
         // 9. SubLN（子层内部归一化；关 = 直通）→ 输出投影 → (d_model, 1)
@@ -1569,60 +1910,69 @@ protected:
             Vp = &V_exp;
         }
 
-        // 1. dO 的 (BH·seq, d_k) 行主序布局（D 与 dV 的 vecacc b 输入）
-        EX_TRY(dOt, head_transpose_(engine, grad_concat_re, BH, seq));
-
-        // 2. D = rowsum(dO ⊙ O)（恒等变形：rowsum(W ⊙ P)，但不需要 W/P）
-        auto D = dsl::compute_reduce(engine,
-                                     dsl::row_reduce_sum(dsl::leaf(*dOt) * dsl::leaf(O_cache_)),
-                                     BH * seq, dk);
-        EX_TRY_CHECK(D);
-
-        // 3. 掩码/位置偏置输入（doc ids、ALiBi 斜率；四个 fold 共用一套）
-        EX_TRY(pb, pos_->prepare_score_bias(engine, batch, seq));
-        EX_TRY(pm, mask_->prepare(engine, batch, seq));
-
-        // 4. LSE = m + log l（dK/dV 的归一化输入；行=查询，与 forward 同朝向）
-        const nn::ExprSpec lse_spec = nn::expr::make_fold_attn_lse(
-            seq, dk, BH, mask_->mask_kind(), pos_->has_score_bias());
-        EX_TRY(lse, eval_attn_fold_(engine, lse_spec, {Q_cache_, *Kp}, BH * seq, 1));
-
-        // 5. dQ（行=查询）：S=Q·Kᵀ（matmul）+ dP=dO·Vᵀ（matmul_b）
-        EX_TRY(Kt, head_transpose_(engine, *Kp, BH, seq));
-        const nn::ExprSpec dq_spec = nn::expr::make_fold_attn_dq(
-            seq, dk, BH, mask_->mask_kind(), pos_->has_score_bias());
-        EX_TRY(dq, eval_attn_fold_(engine, dq_spec,
-                                   {Q_cache_, *Kp, grad_concat_re, *Vp, *Kt, *lse, *D},
-                                   BH * seq, dk));
-
-        // 6. dK（行=键，转置收缩）：Sᵀ=K·Qᵀ + dPᵀ=V·dOᵀ
-        EX_TRY(Qt, head_transpose_(engine, Q_cache_, BH, seq));
-        EX_TRY(lseT, engine.transpose(*lse));   // (1, BH·seq)：BatchCol 视图
-        EX_TRY(DT, engine.transpose(*D));
-        const nn::ExprSpec dk_spec = nn::expr::make_fold_attn_dkv(
-            seq, dk, BH, mask_->mask_kind(), pos_->has_score_bias(), /*is_dv=*/false);
-        EX_TRY(dkf, eval_attn_fold_(engine, dk_spec,
-                                    {*Kp, Q_cache_, *Vp, grad_concat_re, *Qt, *lseT, *DT},
-                                    BH * seq, dk));
-
-        // 7. dV（行=键）：只要 Sᵀ 与 LSE
-        const nn::ExprSpec dv_spec = nn::expr::make_fold_attn_dkv(
-            seq, dk, BH, mask_->mask_kind(), pos_->has_score_bias(), /*is_dv=*/true);
-        EX_TRY(dvf, eval_attn_fold_(engine, dv_spec, {*Kp, Q_cache_, *dOt, *lseT}, BH * seq, dk));
-
-        // 8. (BH·seq, d_k) → (BH·d_k, seq)（与 forward 的 O_t→concat 逆变换一致）
-        const auto to_re = [&](const Tensor& t) -> exstl::Result<Tensor>
+        if (use_tiles_(seq))
         {
-            EX_TRY(tt, engine.transpose(t));
-            return engine.rearrange_3d(*tt, dk, BH, seq, false);
-        };
-        EX_TRY(gq, to_re(*dq));
-        EX_TRY(gk, to_re(*dkf));
-        EX_TRY(gv, to_re(*dvf));
-        grad_Q_re = std::move(*gq);
-        grad_K_re = std::move(*gk);
-        grad_V_re = std::move(*gv);
+            detail::ContextAttention local(engine, context_, num_heads_, seq, dk, pos_.get(),
+                                           local_docs_);
+            EX_TRY_CHECK(local.backward(Q_cache_, *Kp, *Vp, grad_concat_re, grad_Q_re, grad_K_re,
+                                        grad_V_re));
+        }
+        else
+        {
+            // 1. dO 的 (BH·seq, d_k) 行主序布局（D 与 dV 的 vecacc b 输入）
+            EX_TRY(dOt, head_transpose_(engine, grad_concat_re, BH, seq));
 
+            // 2. D = rowsum(dO ⊙ O)（恒等变形：rowsum(W ⊙ P)，但不需要 W/P）
+            auto D = dsl::compute_reduce(
+                engine, dsl::row_reduce_sum(dsl::leaf(*dOt) * dsl::leaf(O_cache_)), BH * seq, dk);
+            EX_TRY_CHECK(D);
+
+            // 3. 掩码/位置偏置输入（doc ids、ALiBi 斜率；四个 fold 共用一套）
+            EX_TRY(pb, pos_->prepare_score_bias(engine, batch, seq));
+            EX_TRY(pm, mask_->prepare(engine, batch, seq));
+
+            // 4. LSE = m + log l（dK/dV 的归一化输入；行=查询，与 forward 同朝向）
+            const nn::ExprSpec lse_spec = nn::expr::make_fold_attn_lse(
+                seq, dk, BH, mask_->mask_kind(), pos_->has_score_bias(), context_);
+            EX_TRY(lse, eval_attn_fold_(engine, lse_spec, {Q_cache_, *Kp}, BH * seq, 1));
+
+            // 5. dQ（行=查询）：S=Q·Kᵀ（matmul）+ dP=dO·Vᵀ（matmul_b）
+            EX_TRY(Kt, head_transpose_(engine, *Kp, BH, seq));
+            const nn::ExprSpec dq_spec = nn::expr::make_fold_attn_dq(
+                seq, dk, BH, mask_->mask_kind(), pos_->has_score_bias(), context_);
+            EX_TRY(dq, eval_attn_fold_(engine, dq_spec,
+                                       {Q_cache_, *Kp, grad_concat_re, *Vp, *Kt, *lse, *D},
+                                       BH * seq, dk));
+
+            // 6. dK（行=键，转置收缩）：Sᵀ=K·Qᵀ + dPᵀ=V·dOᵀ
+            EX_TRY(Qt, head_transpose_(engine, Q_cache_, BH, seq));
+            EX_TRY(lseT, engine.transpose(*lse)); // (1, BH·seq)：BatchCol 视图
+            EX_TRY(DT, engine.transpose(*D));
+            const nn::ExprSpec dk_spec = nn::expr::make_fold_attn_dkv(
+                seq, dk, BH, mask_->mask_kind(), pos_->has_score_bias(), /*is_dv=*/false, context_);
+            EX_TRY(dkf, eval_attn_fold_(engine, dk_spec,
+                                        {*Kp, Q_cache_, *Vp, grad_concat_re, *Qt, *lseT, *DT},
+                                        BH * seq, dk));
+
+            // 7. dV（行=键）：只要 Sᵀ 与 LSE
+            const nn::ExprSpec dv_spec = nn::expr::make_fold_attn_dkv(
+                seq, dk, BH, mask_->mask_kind(), pos_->has_score_bias(), /*is_dv=*/true, context_);
+            EX_TRY(dvf,
+                   eval_attn_fold_(engine, dv_spec, {*Kp, Q_cache_, *dOt, *lseT}, BH * seq, dk));
+
+            // 8. (BH·seq, d_k) → (BH·d_k, seq)（与 forward 的 O_t→concat 逆变换一致）
+            const auto to_re = [&](const Tensor& t) -> exstl::Result<Tensor>
+            {
+                EX_TRY(tt, engine.transpose(t));
+                return engine.rearrange_3d(*tt, dk, BH, seq, false);
+            };
+            EX_TRY(gq, to_re(*dq));
+            EX_TRY(gk, to_re(*dkf));
+            EX_TRY(gv, to_re(*dvf));
+            grad_Q_re = std::move(*gq);
+            grad_K_re = std::move(*gk);
+            grad_V_re = std::move(*gv);
+        }
         // forward 把 scale(1/√d_k) 折进 Q（Q *= scale）→ dQ 需补乘同一因子
         //（与旧路径同一处理；rparam 承载 scale 值不进 expr_spec_key）
         {
@@ -1692,18 +2042,29 @@ private:
 
     [[nodiscard]] std::unique_ptr<AttnScoreMask> make_score_mask_() const override
     {
-        // 配置期工厂：这是**唯一**决定掩码种类的地方（只依赖文档掩码的开关，
-        // 与位置编码无关）。forward/backward 里没有任何变体判断。
+        // 配置期工厂：这是**唯一**决定掩码种类的地方（只依赖文档掩码与上下文
+        // 策略的开关，与位置编码无关）。forward/backward 里没有任何变体判断。
+        if (context_.restricted(seq_len_))
+        {
+            if (doc_enabled_) return std::make_unique<ContextDocScoreMask>(num_heads_, context_);
+            return std::make_unique<ContextScoreMask>(num_heads_, context_);
+        }
         if (doc_enabled_) return std::make_unique<CausalDocScoreMask>(num_heads_);
         return std::make_unique<CausalScoreMask>();
     }
 
 public:
+    void use_dense_slots()
+    {
+        dense_slots_ = true;
+        decode_plan_ready_ = false;
+    }
     CausalSelfAttention(std::size_t d_model, std::size_t num_heads, std::size_t /*max_len*/ = 1024,
                         std::size_t seq_len = 0, PosEncodingType pos_enc = PosEncodingType::Learned,
                         bool subln = false, NormType subln_norm_type = NormType::LayerNorm,
                         std::size_t n_head_kv = 0, WeightQuant weight_quant = WeightQuant::None,
-                        bool inference_only = false, bool external_kv = false)
+                        bool inference_only = false, bool external_kv = false,
+                        ContextPolicy context = {})
         : AttentionBase(d_model, num_heads, seq_len, subln, subln_norm_type, n_head_kv,
                         weight_quant, inference_only, external_kv)
     {
@@ -1711,6 +2072,7 @@ public:
         //    Learned/Sinusoidal 在注意力侧是恒等 → 交回模型侧施加）。
         install_position_encoder(make_attention_position_encoder(pos_enc, d_k_, num_heads_));
         // ② 掩码：本类的因果语义（与位置编码正交，故独立安装）
+        context_ = context;
         install_score_mask_();
     }
 
@@ -1718,6 +2080,7 @@ public:
     // 配置期调用（每 step 至多一次）：模式变化时才换装掩码策略。
     void set_doc_ids(std::span<const std::size_t> ids) override
     {
+        if (use_tiles_(seq_len_)) local_docs_.assign(ids.begin(), ids.end());
         const bool want = !ids.empty();
         if (want != doc_enabled_)
         {

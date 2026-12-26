@@ -53,7 +53,6 @@ PRECISION_OPTIONS = ("f32", "f16")
 PRECISION_PARAM_OPTIONS = ("f32", "f16", "t1_58")
 PRESET_CUSTOM = "自定义（手动四槽）"
 PRECISION_PRESETS = ("f32 (默认)", "f16 (存储)", "t1_58 (BitLinear + f16 存储)", PRESET_CUSTOM)
-GPT_MODEL_OPTIONS = ("gpt", "rapt")
 # 语料取数后端（docs/internal/39 流式加载）：mapped = 只读映射直读；materialize = 整段常驻
 DATA_MODE_OPTIONS = ("mapped", "materialize")
 
@@ -167,12 +166,12 @@ CKPT_RESUME_FORBIDDEN_KEYS = frozenset({
     "resume_epoch", "resume_step",
     "epochs", "lr", "batch_size", "accum_steps", "seq_len", "stride",
     "optimizer", "weight_decay", "beta1", "beta2",
-    "d_model", "num_heads", "num_layers", "d_ff", "model_type",
+    "d_model", "num_heads", "num_layers", "d_ff",
     "f16", "t1_58",
     "precision_param", "precision_compute", "precision_stable", "precision_optimizer",
     "lr_schedule", "warmup_epochs", "warmup_steps", "min_lr", "lr_per_epoch",
     "max_norm", "positional_encoding", "activation", "norm_type", "cla_group",
-    "arch_layout",
+    "arch_layout", "model",  # legacy CLI alias remains forbidden on checkpoint resume
 })
 
 
@@ -351,6 +350,10 @@ class PageSpec:
             return sched == "step_cosine"
         if g == "prec_slots":
             return manual
+        if g == "input_single":
+            return str(values.get("input_method", "单个文件")) == "单个文件"
+        if g == "input_dir":
+            return str(values.get("input_method", "单个文件")) == "目录"
         return True
 
     def collect(self, values: Dict[str, Any]) -> Dict[str, Any]:
@@ -392,6 +395,8 @@ def _post_precision(args: Dict[str, Any], values: Dict[str, Any]) -> Dict[str, A
 def _post_train_ckpt(args: Dict[str, Any], values: Dict[str, Any]) -> Dict[str, Any]:
     """text_train：精度预设/四槽 + 设备 + 断点续训禁列"""
     args = _post_precision(args, values)
+    if args.get("arch_layout"):
+        args.pop("cla_group", None)
     path = _as_text(values.get("resume_path"))
     if path and model_file_role(path) == "checkpoint":
         for key in CKPT_RESUME_FORBIDDEN_KEYS:
@@ -457,9 +462,6 @@ TEXT_TRAIN_FIELDS: Tuple[Field, ...] = (
       hint="调试用：跑固定步数就停。一步 = 一次 optimizer update。"),
 
     # ── ② 模型架构（由架构卡片渲染）──
-    O("model_type", "模型类型", GPT_MODEL_OPTIONS, "gpt", arg="model",
-      owner="arch", domain="arch",
-      hint="gpt = 全注意力（KV cache 随 seq 线性增长）；rapt = 线性注意力（长上下文省显存）。"),
     I("num_layers", "层数", "4", skip_zero=True, owner="arch", domain="arch",
       hint="块数；越多表达能力越强、越慢。逐层设置见下方的层列表。"),
     I("d_model", "d_model", "128", skip_zero=True, owner="arch", domain="arch",
@@ -477,7 +479,8 @@ TEXT_TRAIN_FIELDS: Tuple[Field, ...] = (
       owner="arch", domain="arch"),
     E("arch_layout", "逐层排布（由层列表生成）", owner="arch", domain="arch",
       excludes=("cla_group",),
-      hint="形如 own:4,share,own:2。非空时取代 CLA 分组；用下方层列表拖拽生成。"),
+      hint="形如 rla,own:4,share；每层可加 @window 或 @window:prefix:stride 指定滑窗"
+           "（RLA 需要 rope）。非空时取代 CLA 分组；用下方层列表生成。"),
     I("cla_group", "CLA 分组 (1=关)", "1", emit="always", owner="arch", domain="arch",
       hint="每 N 块共用一组 K/V。与逐层排布是同一件事的两种表达 —— "
            "层列表一旦有自定义排布，本项失效。"),

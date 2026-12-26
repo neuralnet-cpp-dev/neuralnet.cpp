@@ -55,6 +55,7 @@ struct RAPTConfig
         EX_FAIL("RAPT v1 requires pos_enc == RoPE (RLA constraint)");
     if ((cfg.d_model / cfg.num_heads) % 2 != 0)
         EX_FAIL("RAPT requires even d_k (RoPE) — d_model/num_heads must be even");
+    if (cfg.precision.param == Precision::T1_58) EX_FAIL("RLA requires dense weights");
     Model model(engine);
     {
         auto r = model.add<RAPTModel>(cfg.vocab_size, cfg.d_model, cfg.seq_len, cfg.num_heads,

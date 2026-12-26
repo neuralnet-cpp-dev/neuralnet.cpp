@@ -18,7 +18,7 @@ $files = @(
     'compute_layer_feedforward.hpp',
     'compute_layer_transformer.hpp',
     'compute_layer_gpt.hpp',
-    'compute_layer_rapt.hpp'
+    'compute_layer_rla.hpp'
 )
 # 默认按本脚本位置推导仓库根（tools/ 的上级），-Root 可覆盖
 if (-not $Root) { $Root = Join-Path (Split-Path -Parent $PSScriptRoot) 'include\neuralnet.cpp' }

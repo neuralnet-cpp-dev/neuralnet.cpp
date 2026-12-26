@@ -4,6 +4,7 @@
 #include "compute_layer_mlp.hpp"
 #include "compute_layer_feedforward.hpp"
 #include "compute_layer_attention.hpp"
+#include "compute_layer_rla.hpp"
 #include "compute_position_encoding.hpp"
 
 #include <algorithm>
@@ -23,7 +24,9 @@ namespace nn
 class GPTBlock final : public Layer
 {
 private:
-    CausalSelfAttention self_attn_;
+    std::unique_ptr<DecoderAttention> self_attn_;
+    // Only Full Attention participates in CLA. Non-owning view established at construction.
+    CausalSelfAttention* full_ = nullptr;
     std::unique_ptr<Layer> norm1_;
     FeedForward ff_;
     std::unique_ptr<Layer> norm2_;
@@ -41,7 +44,7 @@ private:
     GPTBlock* kv_leader_ = nullptr;
 
     // ── activation offload（L1-offload）状态 ──
-    // 实现见 compute_layer_base.hpp 的 ActivationOffloader（与 RAPTBlock 共用）
+    // 实现见 compute_layer_base.hpp 的 ActivationOffloader（通用激活卸载）
     ActivationOffloader offloader_;
 
 public:
@@ -52,13 +55,29 @@ public:
              NormType norm_type = NormType::LayerNorm,
              PrecisionProfile precision = PrecisionProfile{}, bool subln = false,
              std::size_t n_head_kv = 0, WeightQuant weight_quant = WeightQuant::None,
-             bool inference_only = false, bool kv_external = false)
-        : self_attn_(d_model, num_heads, max_len, seq_len, pos_enc, subln, norm_type, n_head_kv,
-                     weight_quant, inference_only, kv_external),
-          norm1_(make_norm_layer(d_model, norm_type)),
+             bool inference_only = false, bool kv_external = false,
+             AttentionKind kind = AttentionKind::Full, bool causal = true,
+             ContextPolicy context = {})
+        : norm1_(make_norm_layer(d_model, norm_type)),
           ff_(d_model, d_ff, activation, subln, norm_type, weight_quant, inference_only),
           norm2_(make_norm_layer(d_model, norm_type)), weight_quant_(weight_quant)
     {
+        if (kind == AttentionKind::RLA)
+        {
+            EX_ASSERT_ALWAYS(!kv_external && !subln && weight_quant == WeightQuant::None &&
+                                 pos_enc == PosEncodingType::RoPE && n_head_kv == 0,
+                             "RLA requires RoPE, dense projections and independent heads");
+            self_attn_ = std::make_unique<ReLULinearAttention>(d_model, num_heads, seq_len, causal,
+                                                               pos_enc, context);
+        }
+        else
+        {
+            auto full = std::make_unique<CausalSelfAttention>(
+                d_model, num_heads, max_len, seq_len, pos_enc, subln, norm_type, n_head_kv,
+                weight_quant, inference_only, kv_external, context);
+            full_ = full.get();
+            self_attn_ = std::move(full);
+        }
         // D7：将精度配置注入所有子层（§9.2）—— override 内已逐子层下传
         set_precision_profile(precision);
     }
@@ -75,7 +94,7 @@ public:
         const TernaryProfileSplit sp =
             split_ternary_profile(layer_name(), profile, weight_quant_ == WeightQuant::T1_58);
         Layer::set_precision_profile(sp.self);
-        self_attn_.set_precision_profile(sp.linear);
+        self_attn_->set_precision_profile(sp.linear);
         if (norm1_) norm1_->set_precision_profile(sp.self);
         ff_.set_precision_profile(sp.linear);
         if (norm2_) norm2_->set_precision_profile(sp.self);
@@ -83,37 +102,43 @@ public:
 
     [[nodiscard]] exstl::Result<void> init_impl(ComputeEngine& engine) override
     {
-        EX_TRY(r1, self_attn_.init(engine));
-        if (norm1_) { EX_TRY(r, norm1_->init(engine)); }
-        EX_TRY(r2, ff_.init(engine));
-        if (norm2_) { EX_TRY(r, norm2_->init(engine)); }
+        for (auto* child : param_children())
+        {
+            EX_TRY(r, child->init(engine));
+        }
         return {};
     }
 
-    std::vector<TensorRef> parameters() override
-    {
-        return collect_refs(self_attn_.parameters(), norm1_->parameters(), ff_.parameters(),
-                            norm2_->parameters());
-    }
-
-    // 子层结构（部署格式的完整遍历；顺序 = 上面 `parameters()` 的拼接顺序）
+    // Preserve the historical parameter and optimizer slot order of each architecture.
     [[nodiscard]] std::vector<Layer*> param_children() noexcept override
-    { return {&self_attn_, norm1_.get(), &ff_, norm2_.get()}; }
-
-    // 文档感知：把每样本文档 id 转发给内部自注意力（用于块对角掩码）
-    void set_doc_ids(std::span<const std::size_t> ids) override { self_attn_.set_doc_ids(ids); }
-
-    std::vector<TensorRef> param_gradients() override
     {
-        return collect_refs(self_attn_.param_gradients(), norm1_->param_gradients(),
-                            ff_.param_gradients(), norm2_->param_gradients());
+        if (!full_) return {norm1_.get(), self_attn_.get(), norm2_.get(), &ff_};
+        return {self_attn_.get(), norm1_.get(), &ff_, norm2_.get()};
     }
 
+    std::vector<TensorRef> parameters() override { return ordered_refs_(&Layer::parameters); }
+    std::vector<TensorRef> param_gradients() override
+    { return ordered_refs_(&Layer::param_gradients); }
+    void set_doc_ids(std::span<const std::size_t> ids) override { self_attn_->set_doc_ids(ids); }
+
+private:
+    std::vector<TensorRef> ordered_refs_(std::vector<TensorRef> (Layer::*get)())
+    {
+        std::vector<TensorRef> refs;
+        for (auto* child : param_children())
+        {
+            auto part = (child->*get)();
+            refs.insert(refs.end(), part.begin(), part.end());
+        }
+        return refs;
+    }
+
+public:
     // 梯度检查点：把模式传播给内部注意力/归一化/FFN
     void set_checkpoint_mode(bool enabled) override
     {
         Layer::set_checkpoint_mode(enabled);
-        self_attn_.set_checkpoint_mode(enabled);
+        self_attn_->set_checkpoint_mode(enabled);
         norm1_->set_checkpoint_mode(enabled);
         ff_.set_checkpoint_mode(enabled);
         norm2_->set_checkpoint_mode(enabled);
@@ -135,7 +160,7 @@ public:
 
     void clear_cache() override
     {
-        self_attn_.clear_cache();
+        self_attn_->clear_cache();
         norm1_->clear_cache();
         ff_.clear_cache();
         norm2_->clear_cache();
@@ -145,7 +170,7 @@ public:
     std::vector<TensorRef> activation_cache() override
     {
         std::vector<TensorRef> r;
-        auto a = self_attn_.activation_cache();
+        auto a = self_attn_->activation_cache();
         r.insert(r.end(), a.begin(), a.end());
         auto n1 = norm1_->activation_cache();
         r.insert(r.end(), n1.begin(), n1.end());
@@ -177,25 +202,27 @@ public:
     void discard_offloaded_activations() noexcept { offloader_.discard(); }
 
     // ── CLA 接线（GPTModel 构造后调用；仅跟随层需要）──────────────────
+    void full_cache_layout() { full_->use_dense_slots(); }
     void set_kv_leader(GPTBlock* leader)
     {
-        EX_ASSERT_ALWAYS(leader != nullptr, "GPTBlock: CLA leader required");
+        EX_ASSERT_ALWAYS(leader != nullptr && full_ && leader->full_,
+                         "GPTBlock: CLA leader required");
         kv_leader_ = leader;
     }
     [[nodiscard]] bool is_kv_follower() const noexcept { return kv_leader_ != nullptr; }
-    [[nodiscard]] const CausalSelfAttention& attention() const noexcept { return self_attn_; }
-    [[nodiscard]] CausalSelfAttention& attention() noexcept { return self_attn_; }
+    [[nodiscard]] const DecoderAttention& attention() const noexcept { return *self_attn_; }
+    [[nodiscard]] DecoderAttention& attention() noexcept { return *self_attn_; }
 
     [[nodiscard]] exstl::Result<Tensor> forward(const Tensor& input) override
     {
         ComputeEngine& engine = engine_ref();
-        // 残差分支 1（Pre-Norm + 自注意力），与 TransformerEncoderLayer/RAPTBlock 同骨架
+        // 残差分支 1（Pre-Norm + 自注意力），与 TransformerEncoderLayer 同骨架
         // CLA 跟随层：注意力改用组长的（RoPE 后）K/V 缓存
         if (kv_leader_ != nullptr)
         {
-            const CausalSelfAttention& la = kv_leader_->attention();
+            const CausalSelfAttention& la = *kv_leader_->full_;
             EX_TRY(n1, norm1_->forward(input));
-            EX_TRY(a, self_attn_.forward_with_kv(*n1, la.cached_k(), la.cached_v()));
+            EX_TRY(a, full_->forward_with_kv(*n1, la.cached_k(), la.cached_v()));
             auto r2 = dsl::compute(engine, dsl::leaf(input) + dsl::leaf(*a), input.rows(),
                                    input.cols(), p_.compute);
             EX_TRY_CHECK(r2);
@@ -203,7 +230,7 @@ public:
             if (!checkpoint_mode_) residual2_cache_ = res2;
             return prenorm_residual_forward_(engine, res2, *norm2_, ff_, p_.compute);
         }
-        EX_TRY(r2, prenorm_residual_forward_(engine, input, *norm1_, self_attn_, p_.compute));
+        EX_TRY(r2, prenorm_residual_forward_(engine, input, *norm1_, *self_attn_, p_.compute));
         Tensor res2 = std::move(*r2);
         if (!checkpoint_mode_) residual2_cache_ = res2;
         // 残差分支 2（Pre-Norm + FFN）
@@ -216,7 +243,7 @@ public:
         // activation offload：从 host 恢复激活再反向（替代重计算）
         if (offloader_.offloaded()) { EX_TRY(im, import_activations(engine)); }
 
-        // 两处残差分流 + 子层正反向（与 TransformerEncoderLayer / RAPTBlock 同一骨架）
+        // 两处残差分流 + 子层正反向（与 TransformerEncoderLayer 同一骨架）
         if (kv_leader_ != nullptr)
         {
             // 跟随层：dK/dV 交回组长累加（组长 backward 时整组只反向一次投影）
@@ -226,14 +253,14 @@ public:
                                     grad_output.rows(), grad_output.cols(), p_.compute);
             EX_TRY_CHECK(gx2);
             Tensor grad_s1, grad_K, grad_V;
-            EX_TRY(ab, self_attn_.backward_with_kv(*gx2, grad_s1, grad_K, grad_V));
+            EX_TRY(ab, full_->backward_with_kv(*gx2, grad_s1, grad_K, grad_V));
             // 交回**组长**的累加器（组长 backward 时整组只反向一次投影）
-            EX_TRY(acc, kv_leader_->attention().add_shared_kv_grad(engine, grad_K, grad_V));
+            EX_TRY(acc, kv_leader_->full_->add_shared_kv_grad(engine, grad_K, grad_V));
             EX_TRY(b_n1, norm1_->backward(grad_s1));
             return dsl::compute(engine, dsl::leaf(*gx2) + dsl::leaf(*b_n1), gx2->rows(),
                                 gx2->cols(), p_.compute);
         }
-        return prenorm_residual_backward_(engine, grad_output, *norm1_, self_attn_, *norm2_, ff_,
+        return prenorm_residual_backward_(engine, grad_output, *norm1_, *self_attn_, *norm2_, ff_,
                                           p_.compute);
     }
 
@@ -250,8 +277,8 @@ public:
 
         // CLA 跟随层：只算 Q，K/V 读组长的共享 cache（组长在同一步先写入）
         auto a = (kv_leader_ != nullptr)
-                     ? self_attn_.forward_step_with_kv(engine, *n1, k_cache, v_cache, cur_len)
-                     : self_attn_.forward_step(engine, *n1, k_cache, v_cache, cur_len);
+                     ? full_->forward_step_with_kv(engine, *n1, k_cache, v_cache, cur_len)
+                     : self_attn_->forward_step(engine, *n1, k_cache, v_cache, cur_len);
         EX_TRY_CHECK(a);
 
         auto r2 = dsl::compute(engine, dsl::leaf(x_new) + dsl::leaf(*a), x_new.rows(), x_new.cols(),
@@ -283,7 +310,7 @@ public:
 //       引擎原语在设备端完成；反向用 scatter_add_rows 稀疏累加回嵌入表，
 //       无 CPU 中间拷贝。
 // ══════════════════════════════════════════════════════════════════════════
-class GPTModel final : public Layer
+class GPTModel : public Layer
 {
 private:
     std::size_t vocab_size_;
@@ -328,6 +355,8 @@ private:
     // 块输入，backward 时重算以省去驻留整层激活。0 = 不启用。
     std::size_t checkpoint_every_ = 0;
     // CLA 分组大小（1 = 关闭）：每 N 块共用一组 K/V（见构造器注释）
+    // Legacy RAPT saved its head at compute precision, GPT uses stable logits.
+    bool legacy_rapt_head_ = false;
     std::size_t cla_group_ = 1;
     // 逐层排布（解析后）：share 层复用最近 own 层的 K/V；kv_leader_index_[i]
     // 指向该组长（kNoLeader = 本层自持 K/V）
@@ -362,7 +391,8 @@ public:
              PrecisionProfile precision = PrecisionProfile{}, bool subln = false,
              std::size_t n_head_kv = 0, bool tie_embeddings = false,
              WeightQuant weight_quant = WeightQuant::None, bool inference_only = false,
-             std::size_t cla_group = 1, std::vector<GptLayerEntry> layer_layout = {})
+             std::size_t cla_group = 1, std::vector<GptLayerEntry> layer_layout = {},
+             bool rla_causal = true, bool legacy_rapt_head = false)
         : vocab_size_(vocab_size), d_model_(d_model), seq_len_(seq_len),
           ln_f_(make_norm_layer(d_model, norm_type)),
           // 三值模式：`precision.param == T1_58` 与显式 weight_quant 等价（唯一判据）
@@ -370,7 +400,7 @@ public:
                                      effective_weight_quant(precision, weight_quant),
                                      inference_only)),
           weight_quant_(effective_weight_quant(precision, weight_quant)),
-          tie_embeddings_(tie_embeddings)
+          tie_embeddings_(tie_embeddings), legacy_rapt_head_(legacy_rapt_head)
     {
         // D7：将精度配置注入自身和所有子层（§9.2）
         // P1.5：三值 profile 的分流口径由 `split_ternary_profile` 统一给出
@@ -380,21 +410,6 @@ public:
         const TernaryProfileSplit sp =
             split_ternary_profile(layer_name(), precision, weight_quant_ == WeightQuant::T1_58);
         set_precision_profile(precision);
-        // ── LM head（词表投影）：计算精度强制 = stable ────────────────────
-        // logits 是 (vocab, batch·seq) —— 全模型最大的张量，且被 loss 链**多次**
-        // 读取（col_max / denom / loss_vec / grad …）。若 head 留在 compute 精度
-        // （f16），边界 cast 适配层会为 loss 的每个算子各物化一份 f32 副本：
-        // 实测 vocab=8208 / batch=64 / seq=256 下 = 6×512MB → vkAllocateMemory
-        // OOM（探针 transient 桶 6 项/3.1GB）。head 用 stable 后 logits 与 f32
-        // 基线同构（零 cast），f16 的收益集中在隐藏层激活（体积小、生命周期短）。
-        // 真正的 f16 logits 需要 in-kernel f16（typed IR，docs 05 §12.3 Phase 2）。
-        if (!tie_embeddings_)
-        {
-            PrecisionProfile head_prof = sp.linear;
-            head_prof.compute = sp.self.stable;
-            lm_head_->set_precision_profile(head_prof);
-        }
-
         // ── 位置编码器（**嵌入侧**）：模型只负责"加到 token 嵌入上"那一半 ────
         // Learned / Sinusoidal 在此实做；RoPE / ALiBi 映射为恒等策略——它们的
         // 注入点在注意力层（Q/K 旋转 / 分数偏置），由 CausalSelfAttention
@@ -436,16 +451,26 @@ public:
             }
             else
             {
-                last_own = i;
+                last_own = e.attention == AttentionKind::RLA ? kNoLeader : i;
             }
+        }
+        // Heterogeneous CLA groups require a common physical slot mapping.
+        std::vector<bool> dense(num_layers);
+        for (std::size_t i = 0; i < num_layers; ++i)
+        {
+            const auto leader = kv_leader_index_[i];
+            if (leader != kNoLeader && layout_[leader].context != layout_[i].context)
+                dense[leader] = true;
         }
         blocks_.reserve(num_layers);
         for (std::size_t i = 0; i < num_layers; ++i)
         {
             const bool follower = layout_[i].share_kv;
             blocks_.emplace_back(d_model, num_heads, d_ff, seq_len, seq_len, pos_enc_type,
-                                 activation, norm_type, precision, subln,
-                                 layout_[i].n_head_kv, weight_quant_, inference_only, follower);
+                                 activation, norm_type, precision, subln, layout_[i].n_head_kv,
+                                 weight_quant_, inference_only, follower, layout_[i].attention,
+                                 rla_causal, layout_[i].context);
+            if (dense[follower ? kv_leader_index_[i] : i]) blocks_.back().full_cache_layout();
         }
         for (std::size_t i = 0; i < num_layers; ++i)
         {
@@ -463,10 +488,7 @@ public:
     [[nodiscard]] const char* layer_name() const noexcept override { return "GPTModel"; }
 
     // ── D3(a)：精度配置注入 —— 递归下传到全部子层（§4.3.1/§4.3.2）────────
-    // 现状：GPTModel **没有** set_precision_profile override，只在构造器里向下传，
-    // 因此"构造之后"经 Model::set_precision_profile 注入的 profile 只打到复合层
-    // 自己（子层拿不到）→ init 期校验会被旁路。补齐后树内两条复合路径语义一致。
-    // head_prof 的 compute=stable 特例必须与构造器保持一致（见构造器注释）。
+    // GPT 词表投影直接生成 stable logits，避免 loss 链反复物化全词表转换。
     void set_precision_profile(const PrecisionProfile& profile) override
     {
         // P1.5 三值分流（§4.8.3）：本模型自身（token 嵌入按 param 建张量）与
@@ -479,7 +501,7 @@ public:
         if (!tie_embeddings_)
         {
             PrecisionProfile head_prof = sp.linear;
-            head_prof.compute = sp.self.stable;
+            if (!legacy_rapt_head_) head_prof.compute = sp.self.stable;
             lm_head_->set_precision_profile(head_prof);
         }
         for (auto& b : blocks_)
@@ -799,6 +821,34 @@ public:
         checkpoint_inputs_.clear();
     }
 
+    using DecodeStates = std::pair<std::vector<Tensor>, std::vector<Tensor>>;
+    [[nodiscard]] exstl::Result<DecodeStates> create_decode_states(ComputeEngine& engine) const
+    {
+        DecodeStates states;
+        auto& [k_caches, v_caches] = states;
+        k_caches.reserve(blocks_.size());
+        v_caches.reserve(blocks_.size());
+        for (std::size_t i = 0; i < blocks_.size(); ++i)
+        {
+            // CLA：跟随块与组长共用同一对 cache（Tensor 浅拷贝 = 同一缓存；
+            // 组长先写、跟随层后读，1 份 cache 服务整组）
+            if (kv_leader_index_[i] != kNoLeader)
+            {
+                const std::size_t li = kv_leader_index_[i];
+                Tensor kc = k_caches[li];
+                Tensor vc = v_caches[li];
+                k_caches.push_back(std::move(kc));
+                v_caches.push_back(std::move(vc));
+                continue;
+            }
+            EX_TRY(state, blocks_[i].attention().create_decode_state(engine));
+            k_caches.push_back(std::move(state->first));
+            v_caches.push_back(std::move(state->second));
+        }
+
+        return states;
+    }
+
     // ── 增量推理：单 token 前向（KV cache）──────────────────────────
     // 流程: token_emb[token] [+ pos_emb[pos]] → N × GPTBlock.forward_step
     //       → ln_f → lm_head → (vocab_size, 1)
@@ -807,6 +857,9 @@ public:
                                               std::size_t pos, std::vector<Tensor>& k_caches,
                                               std::vector<Tensor>& v_caches, std::size_t cur_len)
     {
+        if (k_caches.size() != blocks_.size() || v_caches.size() != blocks_.size())
+            EX_FAIL("GPTModel: decode state count does not match layer layout");
+        if (cur_len >= seq_len_ || pos >= seq_len_) EX_FAIL("GPTModel: decode window exceeded");
         // 1. token embedding 查表 → (1, d_model) → transpose → (d_model, 1)
         std::vector<Scalar> id_v(1);                  // 宿主桥（17 §3 D11）
         id_v[0] = static_cast<Scalar>(token_id);
@@ -867,27 +920,8 @@ public:
         std::mt19937_64 rng{seed};
         std::uniform_real_distribution<Scalar> dist(0.0, 1.0);
 
-        // ── 预分配 KV cache: 每层一对 (k, v)，形状 (seq_len_, d_model) ──
-        // H*d_k = d_model（因为 d_k = d_model / num_heads）
-        std::vector<Tensor> k_caches, v_caches;
-        k_caches.reserve(blocks_.size());
-        v_caches.reserve(blocks_.size());
-        for (std::size_t i = 0; i < blocks_.size(); ++i)
-        {
-            // CLA：跟随块与组长共用同一对 cache（Tensor 浅拷贝 = 同一缓存；
-            // 组长先写、跟随层后读，1 份 cache 服务整组）
-            if (kv_leader_index_[i] != kNoLeader)
-            {
-                const std::size_t li = kv_leader_index_[i];
-                Tensor kc = k_caches[li];
-                Tensor vc = v_caches[li];
-                k_caches.push_back(std::move(kc));
-                v_caches.push_back(std::move(vc));
-                continue;
-            }
-            k_caches.push_back(engine.create_tensor(seq_len_, d_model_, p_.compute));
-            v_caches.push_back(engine.create_tensor(seq_len_, d_model_, p_.compute));
-        }
+        EX_TRY(states, create_decode_states(engine));
+        auto& [k_caches, v_caches] = *states;
 
         // ── prefill: 截断到 seq_len_ 长度（滑动窗口初始） ──────────────
         std::size_t start_init = 0;
@@ -986,5 +1020,20 @@ public:
         cfg.temperature = temperature;
         return generate(engine, prompt, max_new_tokens, cfg, eos_token_id, min_new_tokens);
     }
+};
+// Source-compatible all-RLA preset. No separate training or generation path.
+class RAPTModel final : public GPTModel
+{
+public:
+    RAPTModel(std::size_t vocab, std::size_t dim, std::size_t seq, std::size_t heads,
+              std::size_t ff, std::size_t layers, PosEncodingType pos = PosEncodingType::RoPE,
+              ActivationType activation = ActivationType::GeLU, NormType norm = NormType::LayerNorm,
+              bool causal = true, PrecisionProfile precision = {})
+        : GPTModel(vocab, dim, seq, heads, ff, layers, pos, activation, norm, precision, false, 0,
+                   false, WeightQuant::None, false, 1,
+                   std::vector<GptLayerEntry>(layers, {false, 0, AttentionKind::RLA}), causal, true)
+    {
+    }
+    [[nodiscard]] const char* layer_name() const noexcept override { return "RAPTModel"; }
 };
 } // namespace nn

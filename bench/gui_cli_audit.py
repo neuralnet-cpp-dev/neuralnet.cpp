@@ -490,7 +490,7 @@ def audit_ckpt_resume_filter() -> int:
 
     # 例外（其余 = 键名去 `--` 再把 `_` 换成 `-`）：两个字段有 arg= 覆盖；
     # `--t1_58` 的flag 本身带下划线（保留下划线是 CLI 的既有拼写）。
-    arg_overrides = {"model_type": "--model", "norm_type": "--norm", "t1_58": "--t1_58"}
+    arg_overrides = {"norm_type": "--norm", "t1_58": "--t1_58"}
     gui_flags = {arg_overrides.get(k, "--" + k.replace("_", "-"))
                  for k in gui.CKPT_RESUME_FORBIDDEN_KEYS}
     bad = 0

@@ -1258,7 +1258,7 @@ auto back = engine.rearrange_3d(*ctx, heads * d_k, batch, seq, true);   // inver
 
 **原生 f16 扫描（GPU）**：f16 输入直接下传，**不物化全尺寸 f32 输入副本**（scan 输出是 RLA 训练的大头临时量）。CPU 能力为 false → 边界 cast。输出按 `prec` 落回。
 
-> **接口约定泄漏提示**：状态块偏移（`0 / BHdk / 2*BHdk / 4*BHdk`）是引擎契约的一部分，Layer 必须按上表手工切块——`compute_layer_rapt.hpp:535-785` 的复杂度很大一部分来自这里。
+> **接口约定泄漏提示**：状态块偏移（`0 / BHdk / 2*BHdk / 4*BHdk`）是引擎契约的一部分，Layer 必须按上表手工切块——`compute_layer_rla.hpp` 的复杂度很大一部分来自这里。
 
 算法细节见 `docs/development/08-rapt-algorithm.md`。
 

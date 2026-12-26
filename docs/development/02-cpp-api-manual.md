@@ -447,13 +447,25 @@ EX_UNWRAP(model.zero_grad());                           // 每步开头
 | `nn::TransformerEncoder` | `TransformerEncoder(d_model, num_heads, d_ff, num_layers, num_patches, norm_type = LayerNorm, final_norm = false)` | ViT 编码器 |
 | `nn::PatchEmbedding` | `PatchEmbedding(img_size, patch_size, d_model)` | 图像 patch 嵌入 |
 | `nn::CausalSelfAttention` | `CausalSelfAttention(d_model, num_heads, max_len = 1024, seq_len = 0, pos_enc = Learned, subln = false, subln_norm_type = LayerNorm, n_head_kv = 0, weight_quant = None)` | 因果自注意力 |
-| `nn::GPTBlock` | `GPTBlock(d_model, num_heads, d_ff, max_len = 1024, seq_len = 0, pos_enc = Learned, activation = GeLU, norm_type = LayerNorm, precision = {}, subln = false, n_head_kv = 0, weight_quant = None)` | Pre-Norm 解码块 |
+| `nn::GPTBlock` | `GPTBlock(d_model, num_heads, d_ff, max_len = 1024, seq_len = 0, pos_enc = Learned, activation = GeLU, norm_type = LayerNorm, precision = {}, subln = false, n_head_kv = 0, weight_quant = None, inference_only = false, kv_external = false, kind = AttentionKind::Full, causal = true, context = {})` | Pre-Norm 解码块 |
 | `nn::GPTModel` | `GPTModel(vocab_size, d_model, seq_len, num_heads, d_ff, num_layers, pos_enc_type = Learned, activation = GeLU, norm_type = LayerNorm, precision = {}, subln = false, n_head_kv = 0, tie_embeddings = false, weight_quant = None)` | 完整 GPT（单层封装） |
 | `nn::Conv2D` | `Conv2D(in_channels, out_channels, kernel, stride = 1, padding = 0, in_h = 0, in_w = 0)` | 卷积 |
 | `nn::MaxPool2D` | `MaxPool2D(channels, in_h, in_w, pool = 2, stride = 0)` | 最大池化 |
 | `nn::ReLULinearAttention` | `ReLULinearAttention(d_model, num_heads, seq_len = 0, causal = true, pos_enc = RoPE)` | RLA 注意力 |
-| `nn::RAPTBlock` | `RAPTBlock(d_model, num_heads, d_ff, seq_len, pos_enc, activation = GeLU, norm_type = LayerNorm, causal = true, precision = {})` | RAPT 块 |
-| `nn::RAPTModel` | `RAPTModel(vocab_size, d_model, seq_len, num_heads, d_ff, num_layers, pos_enc = RoPE, activation = GeLU, norm_type = LayerNorm, causal = true, precision = {})` | 完整 RAPT |
+| `nn::DecoderAttention` | `create_decode_state(engine)`、`forward_step(engine, input, first, second, pos)` | Full 和 RLA 的公共解码接口 |
+| `nn::RAPTModel` | `RAPTModel(vocab_size, d_model, seq_len, num_heads, d_ff, num_layers, pos_enc = RoPE, activation = GeLU, norm_type = LayerNorm, causal = true, precision = {})` | 兼容旧参数顺序的全 RLA 预设 |
+
+> 混排使用 `GptConfig::arch_layout`，例如四层 `rla,rla,own:0,share`，设置
+> `pos_enc = PosEncodingType::RoPE` 后调用 `build_gpt_model`。逐层条目可追加 `@`
+> 上下文后缀：`own:0@128`（滑窗）或 `own:0@64:8:16`（窗口 + prefix 锚 + stride 锚），
+> 例如 `own:0@128,own:0,share,own:0`；受限上下文与 ALiBi / RLA 不兼容（构建期报错）。
+> `GptLayerEntry` 是逐层条目的 C++ 结构（`share_kv` / `n_head_kv` / `attention` /
+> `context`）；`ContextPolicy`（`model_spec.hpp`）描述该层的上下文范围（window / prefix /
+> stride，`window == 0` = 不限制）。原先直接构造
+> `RAPTBlock` 的代码请改用 `GPTBlock` 并指定 `AttentionKind::RLA`。
+> `GPTBlock::attention()` 返回 `DecoderAttention&`（只读重载返回 const 引用）。
+> 增量解码前用 `GPTModel::create_decode_states(engine)` 创建两组张量，按原顺序传给
+> `forward_step`。Full 层使用 K/V，CLA 层与组长共享，RLA 层使用独立的 B/z 前缀和。
 
 > `nn::MultiHeadAttention` 的构造函数是 **protected**（设计为基类），不通过 `add` 直接添加——
 > 用 `CausalSelfAttention` / `TransformerEncoderLayer` 组合。

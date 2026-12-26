@@ -36,6 +36,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 import cli_controllers as cc          # noqa: E402
+from memory_estimate import memory_lines
 from gui_web import schema as S       # noqa: E402
 
 STATIC_DIR = HERE / "static"
@@ -160,20 +161,30 @@ class Runner:
             session = RunSession(secrets.token_hex(6), spec.key)
             self.current = session
 
-        ctrl = spec.controller_obj()
-        session.controller = ctrl
-        if self.experimental:
-            ctrl.set_experimental(self.experimental)
-        ctrl.set_output_callback(lambda line: session.push({"type": "out", "line": line}))
-        ctrl.set_error_callback(lambda line: session.push({"type": "err", "line": line}))
-        ctrl.set_metric_callback(
-            lambda m: session.push({"type": "metric", "name": m.name, "value": m.value}))
-        ctrl.set_completion_callback(session.finish)
+        try:
+            ctrl = spec.controller_obj()
+            session.controller = ctrl
+            if self.experimental:
+                ctrl.set_experimental(self.experimental)
+            ctrl.set_output_callback(lambda line: session.push({"type": "out", "line": line}))
+            ctrl.set_error_callback(lambda line: session.push({"type": "err", "line": line}))
+            ctrl.set_metric_callback(
+                lambda m: session.push({"type": "metric", "name": m.name, "value": m.value}))
+            ctrl.set_completion_callback(session.finish)
 
-        args = spec.collect(values)
-        cmd = ctrl._build_command(**args)
-        session.command = quote(cmd)
-        session.push({"type": "start", "command": session.command, "args": args})
+            args = spec.collect(values)
+            cmd = ctrl._build_command(**args)
+            session.command = quote(cmd)
+            session.push({"type": "start", "command": session.command, "args": args})
+        except Exception as exc:
+            # 收尾失败（如 exe 缺失）也必须让 session 落地：否则 current 永远
+            # "运行中"，前端被 409 卡死且无法停止
+            session.push({"type": "err", "line": f"[启动失败] {exc}"})
+            session.finish(-1)
+            with self.lock:
+                if self.current is session:
+                    self.current = None
+            raise
 
         def worker():
             code = -1
@@ -310,8 +321,10 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── 静态文件 ──
     def _serve_static(self, name: str):
+        root = STATIC_DIR.resolve()
         target = (STATIC_DIR / name).resolve()
-        if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+        # is_relative_to 而非 startswith：前缀字符串比较会放行同前缀的兄弟目录
+        if not target.is_relative_to(root) or not target.is_file():
             return self._fail(404, "not found")
         ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype in ("application/javascript",):
@@ -323,7 +336,10 @@ class Handler(BaseHTTPRequestHandler):
         spec = S.page(str(body.get("page")))
         values = body.get("values") or {}
         argv = spec.command(values)
-        return self._json({"command": quote(argv), "args": spec.collect(values)})
+        response = {"command": quote(argv), "args": spec.collect(values)}
+        if body.get("page") == "text_train":
+            response["memory"] = memory_lines(values)
+        return self._json(response)
 
     def _run(self, body: Dict[str, Any]):
         spec = S.page(str(body.get("page")))
@@ -431,7 +447,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._fail(400, "缺少 path")
         target = Path(path).resolve()
         allowed = (Path(tempfile.gettempdir()).resolve(), S.ROOT.resolve())
-        if not any(str(target).startswith(str(base)) for base in allowed):
+        if not any(target.is_relative_to(base) for base in allowed):
             return self._fail(403, "只允许读临时目录或工程目录内的文件")
         try:
             data = target.read_text(encoding="utf-8", errors="replace")[:200_000]

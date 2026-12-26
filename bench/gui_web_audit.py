@@ -42,7 +42,7 @@ LEGACY_TABS = {
 
 # owner=arch 必须正好是这些（模型尺寸/结构，训练页与架构卡片之间的分工）
 TEXT_ARCH_KEYS = {
-    "model_type", "num_layers", "d_model", "num_heads", "d_ff", "seq_len",
+    "num_layers", "d_model", "num_heads", "d_ff", "seq_len",
     "positional_encoding", "activation", "norm_type", "arch_layout", "cla_group",
 }
 MNIST_ARCH_KEYS = {
@@ -99,6 +99,13 @@ def main() -> int:
 
     # ── [1][2] 默认值可执行 + 旗标真实存在 ──
     print("=== [1][2] 默认取值 → 命令行 → CLI --help ===")
+    layout = "rla@32,own:0@64:4:16,share@8"
+    hybrid = S.PAGES["text_train"].command({
+        "num_layers": "3", "arch_layout": layout, "positional_encoding": "rope", "cla_group": "2",
+    })
+    check("--arch-layout" in hybrid and hybrid[hybrid.index("--arch-layout") + 1] == layout
+          and "--cla-group" not in hybrid and "--model" not in hybrid and "rope" in hybrid,
+          "混合注意力排布原样送入 CLI，覆盖旧 CLA 分组", bad)
     help_cache: dict[str, set[str]] = {}
     for key, spec in S.PAGES.items():
         try:
@@ -138,7 +145,7 @@ def main() -> int:
         check(False, "头文件里找不到 kForbiddenResumeFlags", bad)
     else:
         cli_set = set(re.findall(r'"(--[a-z0-9_\-]+)"', m.group(1)))
-        override = {"model_type": "--model", "norm_type": "--norm", "t1_58": "--t1_58"}
+        override = {"norm_type": "--norm", "t1_58": "--t1_58"}
         ours = {override.get(k, "--" + k.replace("_", "-"))
                 for k in S.CKPT_RESUME_FORBIDDEN_KEYS}
         check(ours == cli_set, f"禁列 {len(ours)} 项 ↔ CLI {len(cli_set)} 项"

@@ -1,4 +1,5 @@
 #pragma once
+#include <limits>
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  model_spec.hpp — 模型架构描述（纯数据结构，无 L2 依赖）
@@ -213,13 +214,77 @@ public:
 // 空 layout = 经典同构模型（全部层 own KV + 统一 n_head_kv）；非空时每层一项：
 //   share_kv=false：本层自持 K/V 投影（"own" 层；n_head_kv 可逐层不同 = GQA）
 //   share_kv=true ：复用**上一个 own 层**的 K/V（CLA 跨层共享；n_head_kv 继承）
-// 文本格式（CLI/GUI 共用）：逗号分隔的 `own:<n_head_kv>` / `share`，
+// 文本格式（CLI/GUI 共用）：逗号分隔的 `own:<n_head_kv>` / `share` / `rla`，
 //   如 `own:4,share,share,own:2,share`（5 层，两个共享组）。
-// 约束：首层必须 own；share 层数量不限（都指向同一个最近 own 层）。
+// 约束：share 只能跟在 own 或 share 后面，RLA 使用独立递归状态。
+enum class AttentionKind
+{
+    Full,
+    RLA
+};
+
+// window == 0 means unrestricted causal attention. Custom positions are zero-based.
+struct ContextPolicy
+{
+    std::size_t window = 0;
+    std::size_t prefix = 0;
+    std::size_t stride = 0;
+    bool custom = false;
+
+    bool operator==(const ContextPolicy&) const = default;
+    [[nodiscard]] bool restricted(std::size_t seq) const noexcept
+    { return window && window < seq && prefix < seq && stride != 1; }
+
+    [[nodiscard]] bool visible(std::size_t q, std::size_t k) const noexcept
+    { return k <= q && (!window || q - k < window || k < prefix || (stride && k % stride == 0)); }
+
+    // Union of keys for [begin, end). Skip the entire invisible middle interval.
+    [[nodiscard]] std::vector<std::size_t> keys(std::size_t begin, std::size_t end) const
+    {
+        const auto start = window && begin >= window ? begin - window + 1 : 0;
+        std::vector<std::size_t> out;
+        for (std::size_t k = 0; k < std::min(prefix, start); ++k)
+            out.push_back(k);
+        if (stride && prefix < start)
+        {
+            auto k = prefix + (stride - prefix % stride) % stride;
+            while (k < start)
+            {
+                out.push_back(k);
+                if (stride >= start - k) break;
+                k += stride;
+            }
+        }
+        for (auto k = start; k < end; ++k)
+            out.push_back(k);
+        return out;
+    }
+
+    [[nodiscard]] std::size_t pinned(std::size_t seq) const noexcept
+    {
+        const auto n = std::min(prefix, seq);
+        const auto count = [this](std::size_t x) { return x && stride ? (x - 1) / stride + 1 : 0; };
+        return n + count(seq) - count(n);
+    }
+    [[nodiscard]] std::size_t capacity(std::size_t seq) const noexcept
+    {
+        if (!restricted(seq)) return seq;
+        return std::min(seq, pinned(seq) + window);
+    }
+    [[nodiscard]] std::size_t slot(std::size_t k, std::size_t seq, std::size_t rows) const noexcept
+    {
+        if (rows == seq || !window) return k;
+        if (k < prefix || (stride && k % stride == 0)) return pinned(k);
+        return pinned(seq) + k % window;
+    }
+};
+
 struct GptLayerEntry
 {
     bool share_kv = false;
     std::size_t n_head_kv = 0; // 0 = num_heads（MHA）；share 层忽略（继承组长）
+    AttentionKind attention = AttentionKind::Full;
+    ContextPolicy context{};
 };
 
 [[nodiscard]] inline std::string format_gpt_layout(std::span<const GptLayerEntry> layers)
@@ -228,13 +293,48 @@ struct GptLayerEntry
     for (std::size_t i = 0; i < layers.size(); ++i)
     {
         if (i != 0) s += ',';
-        if (layers[i].share_kv) s += "share";
+        if (layers[i].attention == AttentionKind::RLA) s += "rla";
+        else if (layers[i].share_kv) s += "share";
         else s += "own:" + std::to_string(layers[i].n_head_kv);
+        const auto& c = layers[i].context;
+        if (c.window) s += "@" + std::to_string(c.window);
+        if (c.custom) s += ":" + std::to_string(c.prefix) + ":" + std::to_string(c.stride);
     }
     return s;
 }
 
-// 解析并校验：格式错误 / 首层 share / own 头数为 0 以外都可接受（0 = MHA）
+namespace detail
+{
+[[nodiscard]] inline exstl::Result<std::size_t> layout_number(std::string_view text)
+{
+    if (text.empty()) EX_FAIL("arch-layout: missing number");
+    std::size_t v = 0;
+    for (char ch : text)
+    {
+        if (ch < '0' || ch > '9') EX_FAIL("arch-layout: expected unsigned integer");
+        const auto digit = static_cast<std::size_t>(ch - '0');
+        if (v > (std::numeric_limits<std::size_t>::max() - digit) / 10)
+            EX_FAIL("arch-layout: integer overflow");
+        v = v * 10 + digit;
+    }
+    return v;
+}
+
+[[nodiscard]] inline exstl::Result<ContextPolicy> parse_context(std::string_view text)
+{
+    const auto sep = text.find(':');
+    EX_TRY(w, layout_number(text.substr(0, sep)));
+    if (!*w) EX_FAIL("arch-layout: window must be positive");
+    if (sep == text.npos) return ContextPolicy{*w};
+    text.remove_prefix(sep + 1);
+    const auto next = text.find(':');
+    if (next == text.npos) EX_FAIL("arch-layout: expected @window:prefix:stride");
+    EX_TRY(p, layout_number(text.substr(0, next)));
+    EX_TRY(s, layout_number(text.substr(next + 1)));
+    return ContextPolicy{*w, *p, *s, true};
+}
+} // namespace detail
+
 [[nodiscard]] inline exstl::Result<std::vector<GptLayerEntry>>
 parse_gpt_layout(std::string_view text)
 {
@@ -243,29 +343,33 @@ parse_gpt_layout(std::string_view text)
     while (pos <= text.size())
     {
         const std::size_t comma = text.find(',', pos);
-        const std::string_view tok =
-            text.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
+        const std::string_view entry = text.substr(
+            pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
+        const auto at = entry.find('@');
+        const auto tok = entry.substr(0, at);
         if (tok.empty()) EX_FAIL("arch-layout: 空层条目（逗号间为空）");
-        if (tok == "share")
+        if (tok == "rla") out.push_back({false, 0, AttentionKind::RLA});
+        else if (tok == "share")
         {
             if (out.empty()) EX_FAIL("arch-layout: 首层不能是 share（没有可共享的 K/V）");
+            if (out.back().attention == AttentionKind::RLA)
+                EX_FAIL("arch-layout: RLA 无法提供共享 K/V");
             out.push_back(GptLayerEntry{true, 0});
         }
         else if (tok.substr(0, 4) == "own:")
         {
-            std::size_t v = 0;
-            const std::string_view num = tok.substr(4);
-            if (num.empty()) EX_FAIL("arch-layout: own: 后缺头数");
-            for (char ch : num)
-            {
-                if (ch < '0' || ch > '9') EX_FAIL("arch-layout: own: 后必须是整数");
-                v = v * 10 + static_cast<std::size_t>(ch - '0');
-            }
-            out.push_back(GptLayerEntry{false, v});
+            EX_TRY(v, detail::layout_number(tok.substr(4)));
+            out.push_back(GptLayerEntry{false, *v});
         }
         else
         {
-            EX_FAIL("arch-layout: 未知层条目 '" + std::string(tok) + "'（应为 own:N 或 share）");
+            EX_FAIL("arch-layout: 未知层条目 '" + std::string(tok) +
+                    "'（应为 own:N、share 或 rla）");
+        }
+        if (at != entry.npos)
+        {
+            EX_TRY(context, detail::parse_context(entry.substr(at + 1)));
+            out.back().context = *context;
         }
         if (comma == std::string_view::npos) break;
         pos = comma + 1;

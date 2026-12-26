@@ -110,8 +110,7 @@ inline void print_text_train_usage(const char* prog)  // inline：同 parse_text
 
     help.section("模型结构");
     help.opt("--model <type>",
-             "模型架构: gpt/rapt (默认: gpt)\ngpt: 标准 Transformer 语言模型\nrapt: ReLU "
-             "线性注意力 (RLA) 语言模型，动态稀疏检索，\nO(L·d²) 复杂度；强制 RoPE (ReLU 前施加)");
+             "旧脚本兼容参数，rapt 展开为全 rla 排布并使用 RoPE；新配置请用 --arch-layout");
     help.opt("--positional-encoding <type>",
              "位置编码类型: learned/sinusoidal/alibi/rope (默认: learned)\nlearned: 可学习位置嵌入 "
              "(GPT 原版)\nsinusoidal: 正弦波固定位置编码 (不参与训练)\nalibi: 线性偏置注意力 "
@@ -126,11 +125,13 @@ inline void print_text_train_usage(const char* prog)  // inline：同 parse_text
     help.opt("--num-heads <n>", "注意力头数 (默认: 4)");
     help.opt("--num-layers <n>", "Transformer 层数 (默认: 4)");
     help.opt("--d-ff <n>", "FFN 中间维度 (默认: 512)");
-    help.opt("--arch-layout <text|file>",
-             "自定义逐层排布：逗号分隔的 own:<n_head_kv> / share\n如 "
-             "own:4,share,share,own:2,share（5 层：两个共享组；share 复用最近 own 层的 "
-             "K/V）\nown 的 <n_head_kv> 可逐层不同（逐层 GQA），0 = 全部头（MHA）；"
-             "参数是文件路径时读文件内容。\n与 --cla-group 互斥、与 --checkpoint-every 互斥");
+    help.opt(
+        "--arch-layout <text|file>",
+        "自定义逐层排布：逗号分隔的 own:<n_head_kv> / share / rla（需 rope），可追加 @窗口 或 "
+        "@窗口:前缀:锚点间隔\n如 "
+        "own:4,share,share,own:2,share（5 层：两个共享组；share 复用最近 own 层的 "
+        "K/V）\nown 的 <n_head_kv> 可逐层不同（逐层 GQA），0 = 全部头（MHA）；"
+        "参数是文件路径时读文件内容。\n与 --cla-group 互斥；含 share 时与 --checkpoint-every 互斥");
     help.opt("--cla-group <n>",
              "CLA 跨层 KV 共享的分组大小 (默认: 1=关闭)\n每 N 个相邻 block 共用一组 K/V"
              "（Cross-Layer Attention）：\n组内首块持 K/V 投影，其余块不建 K/V 投影、反向只反向一次；\n"
@@ -196,7 +197,7 @@ struct TrainConfig : nn::TextTrainConfig
     std::size_t num_heads = nn::GPT_NUM_HEADS;
     std::size_t num_layers = nn::GPT_NUM_LAYERS;
     std::size_t d_ff = nn::GPT_D_FF;
-    std::string model_type = "gpt";   // gpt / rapt（zipt 已移除）
+    bool legacy_all_rla = false;
     bool load_existing = false;
     bool gpu_enabled = false;
     std::string gpu_device;         // --gpu 的可选设备选择子（空 = 自动选卡）
@@ -509,15 +510,13 @@ inline bool parse_text_train_model_flags(int argc, char* argv[], int& i, TrainCo
     const std::string_view arg = argv[i];
     if (arg == "--model")
     {
-        cfg.model_type = std::string(text_train_take_value(argc, argv, i, arg));
-        if (cfg.model_type != "gpt" && cfg.model_type != "rapt")
+        const auto preset = std::string_view(text_train_take_value(argc, argv, i, arg));
+        if (preset != "gpt" && preset != "rapt")
         {
-            std::cerr << "未知模型架构: " << cfg.model_type << ", 可选: gpt, rapt\n";
-            if (cfg.model_type == "zipt")
-                std::cerr << "（ZiPT 已移除，代码保留在 legacy/zipt 分支；"
-                             "恢复前提见 docs/history/history.md）\n";
+            std::cerr << "未知旧版预设，请使用 --arch-layout\n";
             std::exit(1);
         }
+        cfg.legacy_all_rla = preset == "rapt";
         return true;
     }
     if (arg == "--d-model")
@@ -845,6 +844,17 @@ inline TrainConfig parse_text_train_args(int argc, char* argv[])  // inline：�
     }
 
     // ── 逐层排布组合校验（fail-fast 前移到命令行层，报错好读）──────────
+    if (cfg.legacy_all_rla)
+    {
+        if (!cfg.arch_layout.empty() || cfg.cla_group > 1)
+        {
+            std::cerr << "--model rapt cannot override a layer layout\n";
+            std::exit(1);
+        }
+        cfg.pos_encoding = nn::PosEncodingType::RoPE;
+        cfg.arch_layout = nn::format_gpt_layout(
+            std::vector<nn::GptLayerEntry>(cfg.num_layers, {false, 0, nn::AttentionKind::RLA}));
+    }
     if (!cfg.arch_layout.empty())
     {
         auto parsed = nn::parse_gpt_layout(cfg.arch_layout);

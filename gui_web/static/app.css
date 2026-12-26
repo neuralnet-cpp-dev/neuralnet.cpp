@@ -1,4 +1,4 @@
-﻿/* neuralnet.cpp Web UI —— 深色工作台
+/* neuralnet.cpp Web UI —— 深色工作台
    布局要点：
      · 三栏：导航 | 决策域卡片（可 1~2 列自适应）| 运行面板
      · 窄屏（<1180px）自动把导航收成顶部条、运行面板收成底部抽屉
@@ -181,7 +181,7 @@ main { overflow: auto; padding: 14px 16px 24px; }
 
 .layers { display: flex; flex-direction: column; gap: 4px; }
 .layer {
-  display: grid; grid-template-columns: 30px 10px minmax(0, 1fr) minmax(0, 250px) 22px;
+  display: grid; grid-template-columns: 28px 12px minmax(0, 1fr) minmax(0, 440px) 22px;
   gap: 8px; align-items: center; background: #131722; border: 1px solid var(--line);
   border-radius: 7px; padding: 5px 8px;
 }
@@ -193,6 +193,16 @@ main { overflow: auto; padding: 14px 16px 24px; }
 .layer select { background: var(--panel2); border: 1px solid var(--line2); border-radius: 5px; padding: 3px 6px; }
 .layer .del { background: transparent; border: 0; color: var(--faint); cursor: pointer; }
 .layer .del:hover { color: var(--bad); }
+.layer .ctlrow { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; min-width: 0; }
+.layer .ctxbox { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.layer .ctxbox input {
+  width: 56px; background: var(--panel2); border: 1px solid var(--line2); border-radius: 5px;
+  padding: 3px 5px; font-family: var(--mono); font-size: 12px; color: var(--text);
+}
+.layer .ctxbox input.pre, .layer .ctxbox input.str { width: 42px; }
+.layer .ctxbox input:focus { outline: none; border-color: var(--accent); }
+.layer .ctxbox input:disabled { opacity: .45; }
+.layer .ctxbox input::placeholder { color: var(--dim); }
 .layerbar { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
 
 /* ── 运行面板 ── */

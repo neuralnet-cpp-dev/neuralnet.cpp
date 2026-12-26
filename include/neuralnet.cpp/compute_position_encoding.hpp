@@ -249,6 +249,7 @@ public:
     virtual void append_score_bias_inputs(std::vector<Tensor>& /*io*/) const {}
 
     // 分数偏置斜率表 (1, batch*H)（batch_mod(BH) 视图直读）
+    [[nodiscard]] virtual Scalar score_slope(std::size_t) const noexcept { return 0; }
     [[nodiscard]] virtual const Tensor* bias_slopes() const noexcept { return nullptr; }
 
     // 反向：把位置偏置**原地**叠加到已掩码的 S 上（S += bias(S)；
@@ -529,6 +530,7 @@ public:
     void append_score_bias_inputs(std::vector<Tensor>& io) const override
     { io.push_back(slopes_cache_); }
 
+    [[nodiscard]] Scalar score_slope(std::size_t h) const noexcept override { return slopes_[h]; }
     [[nodiscard]] const Tensor* bias_slopes() const noexcept override { return &slopes_cache_; }
 
     // ALiBi 项：m_h · (Col − Row)（BatchMod 按下标 b*H+h 直读斜率表）

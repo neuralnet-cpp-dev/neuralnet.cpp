@@ -265,7 +265,7 @@ int main(int argc, char* argv[])
 
     // ── 5. decode 分母（#P7）直接对拍：宿主参考重建 den 全链 ────────────────
     // den = q'·z + ε 现在**设备侧**算（q'⊙z → grouped_reduce_sum → gather_rows，
-    // 见 compute_layer_rapt.hpp forward_step）。上面的 KV 一致性只证明两条设备
+    // 见 compute_layer_rla.hpp forward_step）。上面的 KV 一致性只证明两条设备
     // 路径互相对得上（同错则双双通过）。这里读回本层全部 8 个参数张量，按文档
     // 口径（docs/development/08 §forward_step）在宿主侧重建单步 pos=0 参考
     // （pos=0 ⇒ RoPE 旋转角 0 ⇒ cos=1/sin=0 恒等），直接断言：
