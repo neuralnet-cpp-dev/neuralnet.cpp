@@ -62,6 +62,7 @@ export namespace nn {
     using nn::TextCheckpointRequest;
     using nn::PreparedStep;
     using nn::TextBatchPrefetcher;
+    using nn::TextCorpusMode;
     using nn::TextSampleBatch;
     using nn::TextSampleSet;
     using nn::TextTrainConfig;

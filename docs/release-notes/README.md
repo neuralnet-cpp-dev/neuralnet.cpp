@@ -31,6 +31,7 @@
 
 | 版本 | 主题 |
 |---|---|
+| [v1.19.0-pre2](v1.19.0-pre2.md) | **预览版**：流式加载 P2 收尾——`--data-mode` / `--prefetch-lookahead` 接线（取数后端进配方）+ 数据集身份 `sha256` 移出启动路径（后台线程 + 首写断点时取结果）+ 取数后端×预取开关的逐位门禁；纯新增、无破坏性变更 |
 | [v1.19.0-pre1](v1.19.0-pre1.md) | **预览版**：流式数据集加载（映射 + 索引反演 + 异步预取）+ 本地 Web UI（`gui_web/`）+ 注意力反向 fold v3（去物化）+ CLA 跨层 KV 共享与自定义逐层排布 + GUI 架构编辑器；无格式变更，一处模块导出改名（`TextSample` → `TextWindow`） |
 | [v1.18.0](v1.18.0.md) | **端到端训练性能**：e2e 109→≈65–67 ms/step（对 torch 2.03×→≈1.22×）+ 池保留/龄期、去重复 zero_grad、LN 双 kernel、f16 typed JIT、offload f16；**含破坏性变更**：`parse_precision` 改名、`param_*_to_blob` 下沉 detail、offload 字节偏移+Precision、`nn_core` include 收敛 |
 | [v1.17.0](v1.17.0.md) | C++ 模块迁移收尾（P0–P6：无条件模块 / 13 域模块 / BMI 真依赖 / PCH 删除）+ CPU fold 性能（按行并行 / mm 分块 / tri_skip）+ full-f16 图 NaN 根因等修复；**含破坏性变更**：模块与 PCH 开关下线、`NN_STRICT_CLOSED_WORLD` 移除、本仓构建仅 GNU 驱动 Clang |

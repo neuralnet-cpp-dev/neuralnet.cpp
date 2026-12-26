@@ -883,6 +883,9 @@ class GptTrainController(CLIController):
         ArgSpec("accum_steps", "--accum-steps"),
         ArgSpec("seq_len", "--seq-len"),
         ArgSpec("stride", "--stride"),
+        # 数据加载（docs/internal/39 流式加载）：取数后端与预取步数
+        ArgSpec("data_mode", "--data-mode"),
+        ArgSpec("prefetch_lookahead", "--prefetch-lookahead"),
         ArgSpec("optimizer", "--optimizer"),
         ArgSpec("weight_decay", "--weight-decay"),
         # Adam/AdamW 动量衰减（sgd/muon 忽略；LLM 预训练常取 beta2=0.95）

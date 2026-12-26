@@ -6,7 +6,7 @@
 > （2.1M docs / 9 ms），配合 **`kvrec::MappedFile` 只读映射**（随机窗口 0.84 µs vs `ifstream` seek 的 97 µs）
 > 与**异步预取**，P1/P1.5 已把 3.64 GB 数据集"启动到第一步"从 **360 s 压到约 1 s**、峰值常驻从
 > **7514 MB 降到 179 MB**（实测，见 §0）。**格式未改**。
-> **状态**：现行（P1/P1.5 已实施；P2 收尾与 P3/P4 未做，见 §8）
+> **状态**：现行（P1/P1.5/P2 已实施；P3/P4 未做，见 §8）
 
 ## 0. 实施状态（续做入口）
 
@@ -17,22 +17,23 @@
 | P1 取数视图 + TextSampleSet | ✅ 已实施 | `include/neuralnet.cpp/dataset_samples.hpp`：`nn::TextCorpusMode{Mapped,Materialized}`、`detail::TextCorpusView` 两实现、`TextSampleSet` 改为持视图（`offsets_` 删除，`offset = i·stride`）、`corpus()` 删除、`sample()` 返回拥有型 `nn::TextWindow` |
 | P1 门禁 | ✅ 已实施 | `src/dataset_stream_test.cpp`（ctest `dataset_stream_test`）：两后端在 375 个 batch 上逐位一致 + `masked_token_count` 一致；`src/dataset_samples_test.cpp` 跟进新 `sample()` |
 | P1.5 异步预取 | ✅ 已实施 | `include/neuralnet.cpp/dataset_samples.hpp` 的 `nn::TextBatchPrefetcher` / `nn::PreparedStep`；`text_trainer.hpp` 的 `FitState::do_update` 改从 `acquire(step)` 取；`TextTrainReport.prefetch_wait_ns` / `prefetch_stalls` 披露取数等待 |
-| P2 收尾 | ⏳ 未做 | ① 数据集身份 `sha256` 异步化（**当前仍是唯一的大头**：3.64 GB 约 39 s，19.95 GB 约 215 s）；② `--data-mode` / `--prefetch-lookahead` CLI 与 GUI 面（库层 `TextTrainConfig::prefetch_lookahead` 已存在，默认 4） |
+| P2 收尾 | ✅ 已实施 | ① 数据集身份 `sha256` **不再挂在启动路径上**：只有"续训门禁"与"写断点状态段"要身份，前者即时取、后者由 CLI 的后台线程算出、`TextTrainer::ensure_dataset_sha256()` 在首次写断点前取结果（`TextTrainConfig::defer_dataset_sha256` / `dataset_sha256_provider`）；既续训也不写断点的运行完全不哈希。② `--data-mode <mapped\|materialize>` / `--prefetch-lookahead <n>` 已接线（CLI + 配方 + 两个 GUI + 两道 GUI 审计）；③ 逐位门禁 `text_trainer_test` 新增：{mapped, materialize} × {lookahead 0, 4} 四条组合的 batch 哈希与训练后参数逐位相同 |
 | P3 / P4 | ⏳ 未做 | 整文件顺序预热 / 顺序化取数（需裁定）；格式瘦身（u64 → u16/u32，另立项） |
 
 **实测（P1/P1.5 落地后，本机 Windows / clang++ 23 / 64 GB）**：
 
-| 场景（`text_train`，GPT d64·1 层，`--max-steps 3`） | 旧 | 新 |
+| 场景（`text_train`，GPT d64·2 层，`--max-steps 3`） | 旧 | 新 |
 |---|---|---|
-| `tinystories_full`（3.64 GB / 450M tokens）总墙钟 | 321 s（load_text）+ 39 s（sha）+ 训练 | **40.0 s**（其中训练循环 **0.8 s**、剩余几乎全是身份 sha） |
+| `tinystories_full`（3.64 GB / 450M tokens）总墙钟（**不写断点**） | 321 s（load_text）+ 39 s（sha）+ 训练 | **1.2 s**（含启动与 3 步训练；身份 sha 不参与） |
+| 同上，`--save-interval 1`（**要写断点状态段**） | 同上 | 40 s（其中训练循环 <1 s，其余是首次写断点前的身份 sha——后台线程已在算，没跑完就在这里等并打一行提示） |
 | 同上的"启动到第一步" | ≈ 360 s | **≈ 1 s** |
 | 同上峰值工作集 | 7514 MB（语料）+ 模型 | **178.8 MB** |
-| `fineweb_edu_en_10000mb`（19.95 GB / 2,489,338,489 tokens）总墙钟 | 推算 18–30 min（load_text）+ 3.5 min（sha） | **212.5 s**（训练循环 **1.9 s**，其余是身份 sha） |
+| `fineweb_edu_en_10000mb`（19.95 GB / 2,489,338,489 tokens）总墙钟（**不写断点**） | 推算 18–30 min（load_text）+ 3.5 min（sha） | **4.82 s**（启动 + 3 步 + 存 `.nnmodel`；身份 sha 不参与） |
 | 同上的峰值工作集 | 推算 43.6 GB | **393.7 MB**（顺序表 19.4M×8 B + 索引 35 MB + 模型 + 触达的映射页） |
-| `build/ab/bench.nndataset`（7.3 MB）总墙钟 | — | **0.38 s**（含 sha） |
+| `build/ab/bench.nndataset`（7.3 MB）总墙钟 | — | **0.38 s** |
 | ctest（dev preset，全量） | 84 项 | **84/84 通过**（含 GPU 与 `downstream_smoke`） |
 
-`kvrec` 侧待办：**推送**（`git@github.com:neuralnet-cpp-dev/kvrec.git`）+ 主仓 submodule pin 更新，见 §10 D0。
+`kvrec` 侧：0.2.0 已推送到 `origin/main`（`1f36068`），主仓 submodule pin 已更新。
 
 ## 1. 裁定与边界
 
@@ -315,14 +316,19 @@ public:
 | `src/text_trainer_test.cpp` | 端到端不移动（预取只搬顺序，不改内容）；新增"预取开关下逐位相同"的对拍用例 |
 | `core_profile.hpp` 接线 | `data/wait` 进 phase 统计（NN_PROFILE 可见） |
 
-### P2（启动收尾 + 文档）
+### P2（启动收尾 + 文档）✅ 已实施
 
-- `src/text_train.cpp` + `include/neuralnet.cpp/text_trainer.hpp`：打印改 O(1) 访问器；身份哈希异步化。
-- `--data-mode materialize` 逃生阀（CLI + `TrainConfig` 字段 + `bench/gui_cli_audit.py` 与 GUI/schema 同步）。
-- 预取可观测面：`--prefetch-lookahead <n>`（0 = 关，默认 4）。
-- 文档联动：[`19-unified-dataset.md`](19-unified-dataset.md)（"流式留待 P2-4 后半"改为现行口径）、
-  [`18-roadmap.md`](18-roadmap.md) P2-4 状态、[`27-execution-plan.md`](27-execution-plan.md)、
-  [`29-session-architecture.md`](29-session-architecture.md) §8、release-note 破坏性变更段、AGENTS §12。
+| 文件 | 改动 |
+|------|------|
+| `include/neuralnet.cpp/text_train_config.hpp` | `corpus_mode`（取数后端进配方）；`defer_dataset_sha256` + `dataset_sha256_provider`（身份延后计算与其来源） |
+| `include/neuralnet.cpp/text_trainer.hpp` | 便捷入口按 `cfg.corpus_mode` 建样本集；`ensure_dataset_sha256()`（懒补齐、幂等、写断点前调用）；`FitState::on_checkpoint` 先补齐再装配状态段 |
+| `include/neuralnet.cpp/cli/text_train_config.hpp` | `--data-mode <mapped\|materialize>` / `--prefetch-lookahead <n>` 的帮助与解析族（`parse_text_train_loading_flags`） |
+| `src/text_train.cpp` | 样本集按 `cfg.corpus_mode` 建；身份 sha256 的后台线程 + 三态提示（续训即时取 / 后台算 / 不写断点则跳过）；横幅打印加载后端与预取步数 |
+| `gui.py` / `gui_web/schema.py` / `cli_controllers.py` | 两个新参数的字段行与 `ARG_TABLE` 条目（`bench/gui_cli_audit.py` 与 `bench/gui_web_audit.py` 双闸 PASS） |
+| `src/text_trainer_test.cpp` | 逐位门禁：{mapped, materialize} × {lookahead 0, 4} 的 batch 哈希与训练后参数逐位相同；延后身份用例（provider 只调一次、状态段带上补齐值） |
+| `modules/nn.train.cpp` / `modules/nn.cli.cpp` | 导出 `TextCorpusMode`（配方成员类型需对消费方可见） |
+
+文档联动：本节、[`18-roadmap.md`](18-roadmap.md) P2-4 状态、[`27-execution-plan.md`](27-execution-plan.md)、AGENTS §12、[`../usage/02-quickstart-train-infer.md`](../usage/02-quickstart-train-infer.md)。
 
 ### P3（条件触发，先测后做）
 
@@ -342,14 +348,20 @@ public:
 1. **逐位对拍（新增 ctest）**：`Mapped` vs `Materialized` 的 batch 三元组逐字节相同（覆盖矩阵见 P1 表）；
    预取开启/关闭下同一批内容逐字节相同；既有 `dataset_test` / `dataset_integration_test` 的 `load_text`
    round-trip 断言保持、`text_trainer_test` 端到端不移动。
-2. **"训练不等数据"可观测**（P1.5 已实现指标，尚未做单条断言的回归门禁）：`data/wait`（step 线程阻塞在 `acquire` 的时间）在预热后 **p99 ≈ 0**，
-   第 1 步允许一次同步读；`prefetch.stalls` 只允许出现在磁盘真正跟不上时（并打一行提示）。
+2. **逐位一致性（✅ `text_trainer_test`）**：{`Mapped`, `Materialized`} × {`prefetch_lookahead` 0, 4}
+   四条组合喂给模型的 batch（输入 + 目标 + 掩码 + doc_ids）逐位相同、训练后参数逐位相同；
+   `Mapped` vs `Materialized` 的 batch 级对拍另有 `dataset_stream_test`（375 个 batch）。
+   取数等待（`prefetch_wait_ns` / `prefetch_stalls`）**只披露不断言**——阈值是机器相关的，
+   断言会让 CI 在慢盘上假红。
 3. **启动探针**（✅ 已重跑，见 §0 表）：`probe_dataset_load` 的 `open` / `index` / `stream` / `mmap` / `load` 在实现后重跑，
    `open + 首 batch` 的耗时与常驻写回 [`../../research/dataset_load/REPORT.md`](../../research/dataset_load/REPORT.md)。
-4. **大集实跑**（⏳ 仅 `tinystories_full` 已跑通；`fineweb` 待跑）：`fineweb_edu_en_10000mb` 上"启动到第一步 < 5 s、常驻不随语料线性增长、
-   首 epoch 与后续 epoch 的 `data/wait` p99 均 < 1 ms（磁盘带宽饱和时除外）"。
+4. **大集实跑（✅ `fineweb_edu_en_10000mb` 19.95 GB）**：`text_train` d64·2 层、`--max-steps 3`、
+   `--save-interval 0` 全程 **4.82 s**（启动 + 3 步 + 存 `.nnmodel`）⇒"启动到第一步"满足 < 5 s；
+   常驻不随语料线性增长见 §0 表（393.7 MB）。**取数等待的 p99 不做断言**（机器/盘相关，
+   阈值断言会让 CI 在慢盘上假红），一致性由上面第 2 条与 `dataset_stream_test` 保证。
 5. **文档审计**（✅ `doc_audit` 全绿）：`python scripts/doc_audit.py` 全绿；`bench/doc_inventory.ps1` 零新增违规（L2 不得出现 `Matrix` 型 I/O）。
-6. **submodule**（⏳ 待推送）：`kvrec` 新版本已提交并推送，主仓 pin 更新，`cmake --build` 在 CPU-only / GPU 两种配置下均通过。
+6. **submodule（✅ 已推送）**：`kvrec` 0.2.0 在 `origin/main`（`1f36068`），主仓 pin 已更新，
+   CPU-only / GPU 两种配置构建通过。
 
 ## 10. 风险与边界
 
@@ -368,10 +380,10 @@ public:
 
 | # | 问题 | 倾向 |
 |---|------|------|
-| D0 | `kvrec` 0.2.0 的**推送**（外发动作）与主仓 submodule pin 更新 | 需用户点头后执行：`git -C kvrec push origin main` + 主仓 `git add kvrec`（**未执行**） |
+| D0 | `kvrec` 0.2.0 的**推送**（外发动作）与主仓 submodule pin 更新 | ✅ 已执行：`kvrec` `1f36068` 在 `origin/main`，主仓 pin 已更新 |
 | D1 | 默认后端 = `Mapped` 单一生产路径，还是 `Auto` 阈值（小数据物化） | **单一 `Mapped`**：避免"小数据走 A、大数据走 B"的双路径漂移 |
 | D2 | 是否接受删除 `TextSampleSet::corpus()`、`sample()` 改拥有型（下一版记破坏性变更） | 接受（调用点少，收益是消除"整段物化"的对外泄口） |
-| D3 | 身份哈希异步化（`--resume` 时校验结论晚几秒出现）是否本轮做 | 做（否则 20 GB 文件仍有 2 次全量读） |
+| D3 | 身份哈希异步化（`--resume` 时校验结论晚几秒出现）是否本轮做 | ✅ 已做：CLI 后台线程 + `defer_dataset_sha256` / `dataset_sha256_provider`；续训门禁仍即时取（需要它才继续），其余路径延到首次写断点，不写断点则整段不哈希 |
 | D4 | 是否同批做 `load_text` 快解码 | 做（几乎免费，不动任何字节锚） |
 | D5 | P4 格式瘦身（`u64 → u16/u32`）是否另立项 | 另立项（收益最大但动格式，与本条正交） |
 | D6 | 异步预取（P1.5）是否**默认开启**、`lookahead` 默认值 | 默认开、`lookahead=4`（= 4 步、几十 KB；`0` 可关）；理由是"加载等训练"必须是默认行为，而不是要用户记得开的开关 |

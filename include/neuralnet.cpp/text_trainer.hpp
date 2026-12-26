@@ -214,12 +214,12 @@ public:
 
         const TextWindowConfig win{cfg.seq_len, cfg.stride, tokenizer->pad_id()};
         EX_TRY_MSG(train_r, "读取训练样本集失败",
-                   TextSampleSet::create(dataset, DatasetSubset::Train, win));
+                   TextSampleSet::create(dataset, DatasetSubset::Train, win, cfg.corpus_mode));
         std::optional<TextSampleSet> test;
         if (dataset.info().test_docs > 0)
         {
             EX_TRY_MSG(test_r, "读取测试样本集失败",
-                       TextSampleSet::create(dataset, DatasetSubset::Test, win));
+                       TextSampleSet::create(dataset, DatasetSubset::Test, win, cfg.corpus_mode));
             // 空 test 子集（合法文件：test 全是空 doc）⇒ 视为"无 test"，跳过评估
             if (test_r->sample_count() > 0) test = std::move(*test_r);
         }
@@ -281,6 +281,10 @@ public:
     [[nodiscard]] const TextSampleSet* test_samples() const noexcept
     { return test_ ? &*test_ : nullptr; }
     [[nodiscard]] const DatasetIdentity& dataset_identity() const noexcept { return identity_; }
+    // 数据集身份 sha256 的懒补齐（仅 `defer_dataset_sha256` 时有活干）：已有值即返回，
+    // 否则走 `cfg.dataset_sha256_provider`（CLI 的后台哈希线程）或现算一次，并同步进
+    // `train_state_`。幂等——首次写断点状态前调用即可。
+    [[nodiscard]] exstl::Result<void> ensure_dataset_sha256();
     [[nodiscard]] const TextTrainState& train_state() const noexcept { return train_state_; }
     [[nodiscard]] const TextTrainConfig& config() const noexcept { return cfg_; }
 
@@ -391,9 +395,11 @@ private:
 
         // 数据身份：调用方已算好的字段优先（CLI 已为断点门禁算过一次 sha256，
         // 这里不重复哈希大文件）；未给的由样本集合补齐。
+        // `defer_dataset_sha256` = 大集启动优化：先后留空，等到首次写断点状态时
+        // 由 `ensure_dataset_sha256()` 取（可能来自调用方给的 provider/后台线程）。
         DatasetIdentity id = cfg.identity;
         if (id.path.empty()) id.path = train.path();
-        if (id.sha256.empty())
+        if (id.sha256.empty() && !cfg.defer_dataset_sha256)
         {
             EX_TRY_MSG(sha_r, "计算数据集身份失败", sha256_file_hex(id.path));
             id.sha256 = std::move(*sha_r);
@@ -811,9 +817,23 @@ inline exstl::Result<void> TextTrainer::FitState::evaluate_test()
     return {};
 }
 
+// ── 数据集身份：懒补齐（defer_dataset_sha256 的唯一落点）────────────────────
+inline exstl::Result<void> TextTrainer::ensure_dataset_sha256()
+{
+    if (!identity_.sha256.empty()) return {};
+    EX_TRY_MSG(sha_r, "计算数据集身份失败",
+               cfg_.dataset_sha256_provider ? cfg_.dataset_sha256_provider()
+                                            : sha256_file_hex(identity_.path));
+    identity_.sha256 = std::move(*sha_r);
+    train_state_.dataset.sha256 = identity_.sha256;
+    return {};
+}
+
 // ── 断点：状态装配（"何时/是什么"由骨架决定；路径与格式由调用方落地）────────
 inline exstl::Result<void> TextTrainer::FitState::on_checkpoint(const TrainCounters& c)
 {
+    // 延后计算的身份在写状态段之前必须就位（否则断点缺内容身份，续训门禁失效）
+    EX_TRY_CHECK(owner.ensure_dataset_sha256());
     // 权威装配走 make_train_state（配方 + 数据集身份 + 优化器 t 全量重建）
     owner.train_state_ =
         owner.make_train_state(c.epoch, c.step_in_epoch, static_cast<Scalar>(c.lr));

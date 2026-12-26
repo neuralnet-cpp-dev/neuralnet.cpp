@@ -61,4 +61,6 @@ export namespace nn {
         using nn::cli::text_train_ckpt_path;
         using nn::cli::verify_dataset_identity;
     }
+    // TrainConfig 继承的配方结构带该类型成员（--data-mode），消费方读成员时需可见
+    using nn::TextCorpusMode;
 }

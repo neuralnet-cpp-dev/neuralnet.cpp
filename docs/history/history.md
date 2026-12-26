@@ -6739,3 +6739,41 @@ DSL 完成（与 AdamWQuant 逐位一致）；参数更新用重建值 m̂ = sm�
   GPT 架构的"K/V 归属 + GQA + 位置编码 + FFN 激活"，尚无层类型（线性/滑窗）。
 - 关键文件：`gui.py`（ArchEditorTab / GptTrainTab.apply_arch / 字段表）、
   `cli_controllers.py`（cla_group / arch_layout 两条 ArgSpec）。
+
+# 流式加载 P2 收尾：CLI 面 + 数据集身份移出启动路径（2026-12-26）
+
+- 类型：演进记录 + 性能（39 号 P2；v1.19.0-pre1 遗留项）
+- 背景：P1/P1.5 落地后，"启动到第一步"只剩两笔账——取数后端/预取没有对外
+  开关（`TextCorpusMode` 与 `prefetch_lookahead` 只有库层入口），以及**整文件
+  sha256 卡在启动路径上**（3.64 GB ≈ 39 s、19.95 GB ≈ 215 s），换个说法：
+  短跑与调参每一轮都要先等一遍全量读。
+- **改动 ①（CLI/GUI 面）**：`--data-mode <mapped|materialize>` 与
+  `--prefetch-lookahead <n>`。取数后端是"怎么读"，进配方
+  （`TextTrainConfig::corpus_mode`），因此 `TextTrainer::create(session, dataset, cfg)`
+  这条便捷入口也一并认它；预取步数复用已有的配方字段。两个 GUI（`gui.py` /
+  `gui_web/schema.py`）的字段表与 `cli_controllers.py` 的 `ARG_TABLE` 同步，
+  `bench/gui_cli_audit.py` 与 `bench/gui_web_audit.py` 双闸 PASS（参数面 47 项
+  逐项对拍）。`prefetch_lookahead` 的字段**不能**挂 `skip_zero`——0 是"关"、
+  与默认值 4 不同，跳过 0 会让"关预取"静默回落到 4。
+- **改动 ②（身份 sha256）**：真需要身份只有两处——断点续训的门禁、断点状态段
+  的装配。于是把哈希从构造期挪走：`TextTrainConfig::defer_dataset_sha256`
+  + `dataset_sha256_provider`，`TextTrainer::ensure_dataset_sha256()` 在
+  `FitState::on_checkpoint` 里先补齐再装配状态（幂等，provider 只调一次）。
+  CLI 侧由 `std::async` 起后台线程立刻开算；续训门禁显式取（打一行"等它完成"
+  的提示），写断点则等到首次才取；**既续训也不写断点（`--save-interval 0`）
+  的运行连线程都不开**——`.nnmodel` 没有状态段，整段不需要身份。
+- 实测（Windows / clang 23 / 本机，`tinystories_full` 3.64 GB，d64·2 层、
+  `--max-steps 3`）：`--save-interval 0` 总墙钟 **1.2 s**（原 40 s，sha 是全部
+  差值）；`--save-interval 1` 总墙钟 40 s，但那 39 s 落在首次写断点处并打印
+  等待提示；续训 `--resume <.nnckpt>` 的 49.7 s 里同样只有一次哈希。
+- 门禁：`text_trainer_test` 新增逐位用例——{mapped, materialize} ×
+  {lookahead 0, 4} 四条组合的 batch 哈希（输入 + 目标 + 掩码 + doc_ids）与训练
+  后参数逐位相同；延后身份用例断言"构造期留空 / provider 只调一次 / 状态段带上
+  补齐值"。**注意**：逐位对比必须让每条组合用独立引擎——`InitSpec` 的混流序号
+  是引擎内从 0 推进的，复用同一引擎会让后建模型从不同序号起流（首版就栽在这，
+  看似"参数不一致"）。
+- 取数等待（`prefetch_wait_ns` / `prefetch_stalls`）仍只披露：阈值机器相关，
+  断言会让 CI 在慢盘上假红；一致性由上面的逐位门禁保证。
+- 边界：`--resume` 那条路径的哈希仍在训练开始前（门禁要用身份才能决定能不能
+  续），可省的是"新跑"与"不写断点"两类；P3（整文件预热 / 顺序化取数）与
+  P4（格式瘦身 u64→u16/u32）未动，仍在 39 号 §8。

@@ -160,7 +160,8 @@ PRESET_CUSTOM = "自定义（手动四槽）"
 PRECISION_PRESETS = ["f32 (默认)", "f16 (存储)", "t1_58 (BitLinear + f16 存储)", PRESET_CUSTOM]
 # 模型架构：zipt(AttnZip) 已于 2026-10-01 移除（恢复前提见 docs/history/history.md / AGENTS §12）
 GPT_MODEL_OPTIONS = ["gpt", "rapt"]
-
+# 语料取数后端（docs/internal/39 流式加载）：mapped = 只读映射直读；materialize = 整段常驻
+DATA_MODE_OPTIONS = ["mapped", "materialize"]
 
 # ================================================================
 #  进程级上下文：设备
@@ -2491,6 +2492,12 @@ class GptTrainTab(PageBase):
             _i("stride", "滑动窗口步长 (0=seq_len)", "0", skip_zero=True,
                tier=TIER_ADVANCED,
                hint="小于 seq_len 会产生重叠窗口，样本数变多。"),
+            _o("data_mode", "语料取数后端", DATA_MODE_OPTIONS, "mapped",
+               tier=TIER_ADVANCED,
+               hint="mapped = 只读映射直读（打开 O(1)、不整段物化、常驻交给页缓存）；"
+                    "materialize = 整段读进堆（映射不可用的环境：网络盘 / 加密或压缩卷）。"),
+            _i("prefetch_lookahead", "预取步数 (0=关)", "4", tier=TIER_ADVANCED,
+               hint="后台提前装配未来 N 步的 micro-batch；0 = 每步同步装配（排障 / 逐位对照）。"),
             # ── 高级：结构与架构 ──
             _sep("模型结构（唯一真源：本页）", tier=TIER_ADVANCED),
             _i("d_model", "d_model", "128", skip_zero=True, tier=TIER_ADVANCED,

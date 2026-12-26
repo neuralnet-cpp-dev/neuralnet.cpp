@@ -54,6 +54,8 @@ PRECISION_PARAM_OPTIONS = ("f32", "f16", "t1_58")
 PRESET_CUSTOM = "自定义（手动四槽）"
 PRECISION_PRESETS = ("f32 (默认)", "f16 (存储)", "t1_58 (BitLinear + f16 存储)", PRESET_CUSTOM)
 GPT_MODEL_OPTIONS = ("gpt", "rapt")
+# 语料取数后端（docs/internal/39 流式加载）：mapped = 只读映射直读；materialize = 整段常驻
+DATA_MODE_OPTIONS = ("mapped", "materialize")
 
 # 精度四槽：只有"手动四槽"模式才逐个发送，否则由预设别名决定
 PRECISION_SLOTS = ("precision_param", "precision_compute",
@@ -487,6 +489,11 @@ TEXT_TRAIN_FIELDS: Tuple[Field, ...] = (
       hint="每步拆成几次前反向。micro batch = global batch / 累积次数。"),
     I("stride", "滑动窗口步长 (0=seq_len)", "0", skip_zero=True, domain="batch",
       hint="小于 seq_len 会产生重叠窗口，样本数变多。"),
+    O("data_mode", "语料取数后端", DATA_MODE_OPTIONS, "mapped", domain="batch", advanced=True,
+      hint="mapped = 只读映射直读（打开 O(1)、不整段物化、常驻交给页缓存）；"
+           "materialize = 整段读进堆（映射不可用的环境：网络盘 / 加密或压缩卷）。"),
+    I("prefetch_lookahead", "预取步数 (0=关)", "4", domain="batch", advanced=True,
+      hint="后台提前装配未来 N 步的 micro-batch；0 = 每步同步装配（排障 / 逐位对照）。"),
     I("flush_interval", "flush 间隔", "1", emit="always", domain="batch",
       hint="每几个 step 排空一次 GPU 命令录制窗口。"),
 

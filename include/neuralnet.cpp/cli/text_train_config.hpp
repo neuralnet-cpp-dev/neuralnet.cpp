@@ -99,6 +99,15 @@ inline void print_text_train_usage(const char* prog)  // inline：同 parse_text
              "--gpu=NVIDIA / --gpu=40HX");
     help.opt("--help, -h", "显示此帮助信息");
 
+    help.section("数据加载 (docs/internal/39 流式加载)");
+    help.opt("--data-mode <mapped|materialize>",
+             "语料取数后端 (默认: mapped)\nmapped: 只读映射直读——打开 O(1)、不整段物化、"
+             "常驻交给页缓存\nmaterialize: 整段读进堆（映射不可用的环境：网络盘 / 加密或压缩卷；"
+             "也是排障与对拍口径）");
+    help.opt("--prefetch-lookahead <n>",
+             "后台预取的步数 (默认: 4)\n装配未来 n 步的 micro-batch，训练线程只取不算；"
+             "0 = 关闭（每步同步装配，便于逐位对照/排障）");
+
     help.section("模型结构");
     help.opt("--model <type>",
              "模型架构: gpt/rapt (默认: gpt)\ngpt: 标准 Transformer 语言模型\nrapt: ReLU "
@@ -419,6 +428,30 @@ inline bool parse_text_train_data_flags(int argc, char* argv[], int& i, TrainCon
     if (arg == "--stride")
     {
         cfg.stride = text_train_number<std::size_t>(argc, argv, i, arg);
+        return true;
+    }
+    return false;
+}
+
+// ── 数据加载（流式后端与预取；docs/internal/39）──────────────────────────
+inline bool parse_text_train_loading_flags(int argc, char* argv[], int& i, TrainConfig& cfg)
+{
+    const std::string_view arg = argv[i];
+    if (arg == "--data-mode")
+    {
+        const std::string v(text_train_take_value(argc, argv, i, arg));
+        if (v == "mapped") cfg.corpus_mode = nn::TextCorpusMode::Mapped;
+        else if (v == "materialize") cfg.corpus_mode = nn::TextCorpusMode::Materialized;
+        else
+        {
+            std::cerr << "未知数据加载模式: " << v << "，可选: mapped, materialize\n";
+            std::exit(1);
+        }
+        return true;
+    }
+    if (arg == "--prefetch-lookahead")
+    {
+        cfg.prefetch_lookahead = text_train_number<std::size_t>(argc, argv, i, arg);  // 0 = 关
         return true;
     }
     return false;
@@ -774,6 +807,7 @@ inline TrainConfig parse_text_train_args(int argc, char* argv[])  // inline：�
         }
         if (parse_text_train_entry_flags(argc, argv, i, cfg)) continue;
         if (parse_text_train_data_flags(argc, argv, i, cfg)) continue;
+        if (parse_text_train_loading_flags(argc, argv, i, cfg)) continue;
         if (parse_text_train_optimizer_flags(argc, argv, i, cfg)) continue;
         if (parse_text_train_model_flags(argc, argv, i, cfg)) continue;
         if (parse_text_train_precision_flags(argc, argv, i, cfg)) continue;

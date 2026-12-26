@@ -12,10 +12,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 #include <neuralnet.cpp/core_config.hpp>   // nn::Scalar
+#include <neuralnet.cpp/dataset.hpp>       // nn::TextCorpusMode（取数后端）
 #include <neuralnet.cpp/precision.hpp>     // nn::PrecisionProfile
 #include "train_state.hpp"   // nn::DatasetIdentity（断点状态段的数据身份）
 
@@ -80,8 +82,19 @@ struct TextTrainConfig
     // 调用方（CLI）已算好 sha256/身份时直接填入——避免大文件被重复哈希；
     // 未填的字段由训练工厂从样本集合补齐（sha256 空 = 工厂自行计算整文件摘要）。
     DatasetIdentity identity{};
+    // 大集启动优化（docs/internal/39 §8 P2）：`identity.sha256` 为空时**不**在构造期
+    // 哈希整文件，而是延到首次写断点状态（或调用方显式 `ensure_dataset_sha256()`）
+    // 时算一次并缓存。断点续训的门禁需要身份，那条路径仍即时算。
+    bool defer_dataset_sha256 = false;
+    // 延后计算的来源：通常在 CLI 侧由一个后台线程承担——启动即开始哈希，写断点时
+    // 才取结果，首个训练步不再等它（大集上这是几十秒到几分钟）。空 = 届时现算。
+    std::function<exstl::Result<std::string>()> dataset_sha256_provider;
 
-    // ── 异步预取（docs/internal/39 §6）────────────────────────────────────
+    // ── 数据加载（docs/internal/39）────────────────────────────────────────
+    // 语料取数后端：`Mapped`（默认）= 只读映射直读，打开 O(1)、不整段物化；
+    // `Materialized` = 整段常驻（映射不可用的环境：网络盘 / 加密或压缩卷；
+    // 也是两条后端逐位对拍的参考实现）。只影响"怎么读"，不改样本网格。
+    TextCorpusMode corpus_mode = TextCorpusMode::Mapped;
     // 后台线程提前装配未来这么多**步**的 micro-batch，训练线程只取不算：
     // 0 = 关闭（每步同步装配，便于逐位对照与排障）；默认 4（几十 KB，足以覆盖读延迟）。
     std::size_t prefetch_lookahead = 4;

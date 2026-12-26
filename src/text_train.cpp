@@ -33,6 +33,7 @@
 #include <utility>
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -101,6 +102,14 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
     std::cout << "  loss 范围: " << loss_scope << "（生成期定好，随数据集）\n";
     if (cfg.max_steps > 0) std::cout << "  最大步数: " << cfg.max_steps << "\n";
     std::cout << "  轮数: " << cfg.epochs << "  批大小: " << cfg.batch_size << "\n";
+    std::cout << "  数据加载: "
+              << (cfg.corpus_mode == nn::TextCorpusMode::Materialized ? "materialize（整段常驻）"
+                                                                     : "mapped（映射直读）")
+              << "  预取: "
+              << (cfg.prefetch_lookahead == 0
+                      ? std::string("关闭")
+                      : std::to_string(cfg.prefetch_lookahead) + " 步")
+              << "\n";
     std::cout << "  GPU: " << (cfg.gpu_enabled ? "启用" : "禁用") << "\n";
     std::cout << "  梯度日志: " << (cfg.grad_log ? "启用" : "禁用") << "\n";
     std::cout << "========================================\n\n";
@@ -132,6 +141,29 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
     const nn::Dataset& dataset = *ds_r;
     const std::string& loss_scope = dataset.info().loss_scope;
 
+    // ── 数据集身份 sha256：整文件哈希放后台（docs/internal/39 §8 P2）──────────
+    // 哈希本身是整文件顺序读：3.6 GB ≈ 39 s、20 GB ≈ 215 s，挂在启动路径上等于
+    // 开局先等它。真正要身份只有两处——断点续训的门禁、断点状态段的装配；两者
+    // 都不用时连线程都不开（`.nnmodel` 无状态段，纯短跑不该付任何哈希成本）。
+    const bool want_identity = adoption.adopted || cfg.save_interval > 0;
+    std::shared_future<exstl::Result<std::string>> sha_future;
+    if (want_identity)
+    {
+        sha_future = std::async(std::launch::async, [path = cfg.text_path]
+                                { return nn::sha256_file_hex(path); })
+                         .share();
+        // 配方侧的延后来源：训练工厂在首次写断点状态时才来取（见 ensure_dataset_sha256）
+        cfg.dataset_sha256_provider = [sha_future]
+        {
+            if (sha_future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                std::cout << "数据集身份 sha256: 后台计算还没跑完，等它完成"
+                             "（大集需要几十秒到几分钟）…\n"
+                          << std::flush;
+            return sha_future.get();
+        };
+    }
+    cfg.defer_dataset_sha256 = true;
+
     // 词表来自数据集配套（内嵌三层 kvrec）；保存模型时原样嵌出（模型 v6）。
     EX_TRY_MSG(tokenizer_r, "加载数据集内嵌词表失败",
                nn::load_tokenizer_from_kvrec(dataset.vocab_kvrec()));
@@ -143,7 +175,8 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
     // 窗口化策略留在训练侧（TextWindowConfig），`.nndataset` 只存 docs。
     const nn::TextWindowConfig window{cfg.seq_len, cfg.stride, tokenizer->pad_id()};
     EX_TRY_MSG(train_samples_r, "读取训练样本集失败",
-               nn::TextSampleSet::create(dataset, nn::DatasetSubset::Train, window));
+               nn::TextSampleSet::create(dataset, nn::DatasetSubset::Train, window,
+                                         cfg.corpus_mode));
     nn::TextSampleSet train_samples = std::move(*train_samples_r);
     if (train_samples.sample_count() == 0)
         EX_FAIL("数据集 train 子集为空（无 token）: " + cfg.text_path);
@@ -155,7 +188,8 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
     if (dataset.info().test_docs > 0)
     {
         EX_TRY_MSG(test_samples_r, "读取测试样本集失败",
-                   nn::TextSampleSet::create(dataset, nn::DatasetSubset::Test, window));
+                   nn::TextSampleSet::create(dataset, nn::DatasetSubset::Test, window,
+                                             cfg.corpus_mode));
         if (test_samples_r->sample_count() > 0) test_samples = std::move(*test_samples_r);
         else empty_test_tokens = test_samples_r->token_count();
     }
@@ -197,8 +231,21 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
     // （出口 = 从 .nnmodel 开新一轮，docs/internal/23 §2.1.1）。
     nn::DatasetIdentity dataset_identity;
     dataset_identity.path = cfg.text_path;
-    EX_TRY_MSG(sha_r, "计算数据集身份失败", nn::sha256_file_hex(cfg.text_path));
-    dataset_identity.sha256 = std::move(*sha_r);
+    if (adoption.adopted)
+    {
+        // 续训门禁必须有身份：这里显式取（provider 若还在等后台线程会打一行提示）
+        EX_TRY_MSG(sha_r, "计算数据集身份失败", cfg.dataset_sha256_provider());
+        dataset_identity.sha256 = std::move(*sha_r);
+        cfg.defer_dataset_sha256 = false;   // 身份已就位，训练工厂无须再延后
+    }
+    else if (want_identity)
+    {
+        std::cout << "数据集身份: 后台计算中（不阻塞训练；首次写断点前取结果）\n";
+    }
+    else
+    {
+        std::cout << "数据集身份: 本次运行不写断点，跳过整文件 sha256（省一次全量读）\n";
+    }
     dataset_identity.num_tokens = train_samples.token_count();
     dataset_identity.num_docs = train_samples.doc_count();
     dataset_identity.num_samples = train_samples.sample_count();

@@ -433,6 +433,149 @@ void test_checkpoint_hook(const std::string& dir)
             CHECK(pts->stride == st.stride, "stride 往返");
         }
     }
+
+    // ── 延后身份（docs/internal/39 §8 P2）：构造期不算，首次写断点前补齐 ──────
+    {
+        nn::TrainingSession s2 = make_session(f);
+        nn::TextTrainConfig dcfg = default_cfg(s2);
+        dcfg.save_interval = 1;   // 每步都存 → 多次 ensure，验证幂等
+        dcfg.identity.path = f.dataset_path;
+        dcfg.identity.sha256.clear();   // 身份不预给
+        dcfg.defer_dataset_sha256 = true;
+        std::size_t provider_calls = 0;
+        dcfg.dataset_sha256_provider = [&provider_calls]
+        {
+            ++provider_calls;
+            return exstl::Result<std::string>(std::string(64, 'a'));
+        };
+
+        std::vector<nn::TextTrainState> deferred_states;
+        nn::TextTrainerHooks dh;
+        std::ostringstream d_out;
+        dh.out = &d_out;
+        dh.on_checkpoint = [&deferred_states](const nn::TextCheckpointRequest& req)
+            -> exstl::Result<void>
+        {
+            deferred_states.push_back(req.state);
+            return {};
+        };
+
+        auto t2 = nn::TextTrainer::create(std::move(s2), *ds, dcfg, dh);
+        CHECK(t2, "defer: create");
+        if (!t2) return;
+        CHECK(t2->dataset_identity().sha256.empty(), "defer: 构造期不哈希整文件（身份留空）");
+        const auto r2 = t2->fit();
+        CHECK(r2 && r2->ckpt_failures == 0, "defer: fit 成功");
+        CHECK(provider_calls == 1, "defer: provider 只被调用一次（结果缓存、幂等）");
+        CHECK(!deferred_states.empty() && deferred_states.front().dataset.sha256 == std::string(64, 'a'),
+              "defer: 断点状态段带上了补齐的身份");
+        CHECK(t2->dataset_identity().sha256 == std::string(64, 'a'),
+              "defer: 访问器可见补齐结果");
+    }
+}
+
+// ── [5a] 取数后端 × 预取开关：batch 内容与训练轨迹逐位不变 ─────────────────
+// 契约（docs/internal/39 §7）：`corpus_mode` 只决定"怎么读"、`prefetch_lookahead`
+// 只决定装配时机 —— 同一配方 + 同一种子下，各组合喂给模型的 batch 必须逐位相同，
+// 训练后的参数也必须逐位相同（预取线程不得引入顺序差或缓冲复用残留）。
+[[nodiscard]] inline std::uint64_t fnv1a_bytes(std::uint64_t h, const void* data, std::size_t bytes)
+{
+    const auto* p = static_cast<const unsigned char*>(data);
+    for (std::size_t i = 0; i < bytes; ++i)
+    {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+template <typename T>
+[[nodiscard]] inline std::uint64_t fnv1a_vector(std::uint64_t h, const std::vector<T>& v)
+{
+    return v.empty() ? h : fnv1a_bytes(h, v.data(), v.size() * sizeof(T));
+}
+
+struct LoadingRun
+{
+    std::vector<std::uint64_t> batch_hashes;   // 每步一份（输入 + 目标 + 掩码 + doc_ids）
+    std::vector<nn::Scalar> params_before;
+    std::vector<nn::Scalar> params_after;
+    std::size_t steps = 0;
+};
+
+[[nodiscard]] LoadingRun run_loading_combo(const Fixture& shared, nn::TextCorpusMode mode,
+                                           std::size_t lookahead)
+{
+    // 每条组合用**独立引擎**：InitSpec 的混流序号是引擎内从 0 推进的（compute_engine.hpp），
+    // 复用同一引擎会让后建的模型从不同序号起流 → 起点参数天然不同，逐位对比就失去意义。
+    Fixture f;
+    f.engine = nn::create_cpu_engine();
+    f.spec = shared.spec;
+    f.dataset_path = shared.dataset_path;
+    auto ds = nn::Dataset::open(f.dataset_path);
+    EX_ASSERT_ALWAYS(ds, "loading: Dataset::open 失败");
+
+    LoadingRun run;
+    nn::TrainingSession session = make_session(f);
+    run.params_before = snapshot_params(*f.engine, session.model());
+    nn::TextTrainConfig cfg = default_cfg(session);
+    cfg.corpus_mode = mode;
+    cfg.prefetch_lookahead = lookahead;
+    cfg.shuffle_seed = 20261226;   // 固定洗牌顺序：各组合必须看到同一批样本
+    cfg.identity.path = f.dataset_path;
+    cfg.identity.sha256 = std::string(64, 'e');
+
+    std::ostringstream out;
+    nn::TextTrainerHooks hooks;
+    hooks.out = &out;
+    hooks.on_batch_ready = [&run](nn::TrainingSession&, const nn::TextSampleBatch& b, std::size_t)
+    {
+        std::uint64_t h = 1469598103934665603ull;
+        const auto in = b.input.span();
+        h = fnv1a_bytes(h, in.data(), in.size() * sizeof(nn::Scalar));
+        h = fnv1a_vector(h, b.flat_targets);
+        h = fnv1a_vector(h, b.flat_mask);
+        h = fnv1a_vector(h, b.doc_ids);
+        run.batch_hashes.push_back(h);
+    };
+    auto trainer_r = nn::TextTrainer::create(std::move(session), *ds, cfg, hooks);
+    EX_ASSERT_ALWAYS(trainer_r, "loading: TextTrainer::create 失败");
+    auto report = trainer_r->fit();
+    EX_ASSERT_ALWAYS(report, "loading: fit 失败");
+    run.steps = report->steps_executed;
+    run.params_after = snapshot_params(*f.engine, trainer_r->session().model());
+    return run;
+}
+
+void test_loading_backends_bitwise(const std::string& dir)
+{
+    Fixture f = make_fixture(dir);
+    CHECK(!f.dataset_path.empty(), "loading: fixture 就绪");
+
+    const LoadingRun base = run_loading_combo(f, nn::TextCorpusMode::Mapped, /*lookahead=*/4);
+    CHECK(!base.batch_hashes.empty(), "loading: 采集到 batch 哈希");
+
+    const std::pair<nn::TextCorpusMode, std::size_t> combos[] = {
+        {nn::TextCorpusMode::Mapped, 0},
+        {nn::TextCorpusMode::Materialized, 4},
+        {nn::TextCorpusMode::Materialized, 0},
+    };
+    for (const auto& [mode, lookahead] : combos)
+    {
+        const LoadingRun other = run_loading_combo(f, mode, lookahead);
+        const std::string tag =
+            std::string(mode == nn::TextCorpusMode::Mapped ? "mapped" : "materialize") +
+            "/lookahead=" + std::to_string(lookahead);
+        CHECK(other.steps == base.steps, ("step 数一致: " + tag).c_str());
+        CHECK(other.batch_hashes == base.batch_hashes,
+              ("batch 逐位相同（mapped/lookahead=4 为基准）: " + tag).c_str());
+        CHECK(other.params_before == base.params_before,
+              ("同一 shape 的起点参数逐位相同（初始化确定性）: " + tag).c_str());
+        CHECK(other.params_after.size() == base.params_after.size(),
+              ("参数个数一致: " + tag).c_str());
+        CHECK(other.params_after == base.params_after,
+              ("训练后参数逐位相同: " + tag).c_str());
+    }
 }
 
 // ── [6] 前置条件 ─────────────────────────────────────────────────────────
@@ -514,6 +657,7 @@ int main()
     test_global_batch_accumulation(d);
     test_fast_path_sets(d);
     test_checkpoint_hook(d);
+    test_loading_backends_bitwise(d);
     test_preconditions(d);
 
     std::filesystem::remove_all(dir);

@@ -138,11 +138,17 @@ GPT 训练需要一份文本语料（如 `datasets/llm_corpus.txt`，用 `script
 | `--d-ff <n>` | `512` | FFN 中间维度 |
 | `--gpu <索引>` / `--gpu=<名称>` | 禁用 | 启用 Vulkan GPU 加速；可选指定计算设备（索引如 `2`，名称子串如 `--gpu=40HX`/`--gpu=NVIDIA`） |
 | `--log-interval <n>` | `50` | 日志间隔 |
+| `--data-mode <mapped\|materialize>` | `mapped` | 语料取数后端：`mapped` = 只读映射直读（打开 O(1)、不整段物化）；`materialize` = 整段常驻（映射不可用的环境：网络盘 / 加密或压缩卷） |
+| `--prefetch-lookahead <n>` | `4` | 后台预取步数（提前装配未来 n 步的 micro-batch）；`0` = 每步同步装配 |
 
 > 词表、loss 范围（`all`/`assistant`）、test 子集都随数据集（生成期定好），
 > 不再是 `text_train` 的选项；窗口化（`--seq-len`/`--stride`）仍属训练策略，
 > 由库层 `TextSampleSet` / `TextTrainer` 承担；`batch` 指 global batch，
 > `step = ceil(样本数/global_batch_size)` 是一次 optimizer update。
+>
+> 数据集身份（整文件 `sha256`）只在**续训门禁**与**写断点状态段**时要：前者在
+> 续训启动时算，后者交给后台线程（首次写 `.nnckpt` 前取结果）；既续训也不写断点
+> 的运行完全不哈希，20 GB 语料也不会上来先等几分钟。
 
 ### 推理
 
