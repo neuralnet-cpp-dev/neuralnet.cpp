@@ -101,7 +101,7 @@ HISTORICAL_SYMS = {'TextSample'}
 HEADER_EXEMPT = [
     re.compile(r'^research/'),              # research/ 有自己的四段式口径（research/README.md）
     re.compile(r'^docs/history/history\.md$'),
-    re.compile(r'^docs/release-notes/v[\d.]+(-rc[\d.]+)?\.md$'),
+    re.compile(r'^docs/release-notes/v[\d.]+(-(?:rc|pre)[\d.]+)?\.md$'),
     re.compile(r'^docs/benchmarks/.+\.md$'),
     # 用户提供的只读实施文档（头部由用户撰写并锁定；实施状态语义见其头部自述）
     re.compile(r'^docs/internal/35-modules-migration-implementation\.md$'),
