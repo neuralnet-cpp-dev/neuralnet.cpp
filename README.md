@@ -72,7 +72,7 @@ if (!pred) return 1;                                    // 失败即 Result 错�
 | **从零实现，全程可读** | 计算引擎、表达式 DSL、运行期 JIT 算子生成（`.nnk` 缓存）、Vulkan 后端、BPE 分词器、训练循环全部自研——想搞懂"框架底层发生了什么"，每一层都有源码与文档 |
 | **CPU / Vulkan GPU 双后端** | 同一套模型代码切换后端；GPU 侧表达式折叠成 `ExprSpec` 后**按结构 key 运行期现编 kernel**（首次执行落 `.nnk` 缓存，`nn::model_warmup()` 可预热）；f16 混合精度 |
 | **C++26 抽象层 header-only + 双引擎 .so** | 消费侧只 include 抽象层头 + 工厂 + 链 `libnn-cpu.so` / `libnn-gpu.so`；`FetchContent` / `add_subdirectory` 接入；零手动内存管理 |
-| **训练 + 推理闭环** | MLP / CNN / ViT / Transformer / GPT；优化器目录由 `nn::optimizer_names()` 提供（真源 = `kOptimizerTable`，含 SGD / Adam / AdamW / Muon 与量化状态变体）；`.nnpkg` 训练包跨设备复现；GUI 图形界面 |
+| **训练 + 推理闭环** | MLP / CNN / ViT / Transformer / GPT；优化器目录由 `nn::optimizer_names()` 提供（真源 = `kOptimizerTable`，含 SGD / Adam / AdamW / Muon 与量化状态变体）；`.nnpkg` 训练包跨设备复现；桌面 GUI 与**浏览器控制台**（`gui_web/`，零第三方依赖，日志可回放） |
 | **RL 与可组合训练** | GAE、REINFORCE/PPO/GRPO、具名多输出、多模型 Session 与可替换 rollout pipeline |
 | **严谨的工程口径** | 数值梯度自检、CPU/GPU 位级一致门禁、可引用的研究档案（每个结论带证据 + 重跑命令 + 边界，见 [`research/`](research/README.md)） |
 
@@ -81,7 +81,9 @@ if (!pred) return 1;                                    // 失败即 Result 错�
 诚实设定边界，避免不匹配的预期：
 
 - **不做分布式训练**——单机单卡/CPU 为主，没有多机多卡、模型并行或流水线并行；
-- **不追吞吐排名**——与 PyTorch 的 f32 训练吞吐差距约 2.0×（见 [基准报告](docs/benchmarks/2026-11-12-vulkan-vs-torch.md)），
+- **不追吞吐排名**——与 PyTorch 的 f32 训练吞吐差距约 **1.2×**（同卡同配置 GPT d64 复测
+  ≈65–67 ms/step vs torch 53.5，见 [v1.18.0 release notes](docs/release-notes/v1.18.0.md) §1.3；
+  [基准报告](docs/benchmarks/2026-11-12-vulkan-vs-torch.md) 采集时为 2.03×），
   本项目的价值在**可读、自研、可嵌入**，不是 benchmark 榜单；
 - **不是 Python 生态替代品**——没有 autograd 图、没有 pip 包、不兼容 ONNX/checkpoint 格式生态；
 - **GPU 只走 Vulkan**——不做 CUDA/Metal 后端；部分精度路径（全 f16 训练）有已知数值限制，
@@ -94,6 +96,7 @@ if (!pred) return 1;                                    // 失败即 Result 错�
 | 我想… | 去看 |
 |-------|------|
 | 跑通训练/推理（CLI + GUI） | [docs/usage/02-quickstart-train-infer.md](docs/usage/02-quickstart-train-infer.md) |
+| 用浏览器界面跑（`gui_web/`） | [docs/usage/09-web-ui.md](docs/usage/09-web-ui.md) |
 | 用 C++ API 写自己的模型 | [docs/development/02-cpp-api-manual.md](docs/development/02-cpp-api-manual.md) |
 | 把库嵌进自己的工程 | [docs/development/01-cmake-integration.md](docs/development/01-cmake-integration.md) |
 | 了解架构与数据流 | [docs/introduction/01-architecture.md](docs/introduction/01-architecture.md) |
@@ -107,7 +110,7 @@ if (!pred) return 1;                                    // 失败即 Result 错�
 | 构建 | CMake ≥ 3.30 + Ninja（预设：`cmake --preset dev` 等，见 [CMakePresets.json](CMakePresets.json)） |
 | 标准库 | 跟随编译器默认选择，但**编译与链接两侧必须一致**（否则链接期大量 `std::__cxx11::*` 未定义） |
 | GPU（可选） | Vulkan SDK；无 GPU 用 `--preset cpu` 纯 CPU 构建 |
-| GUI（可选） | Python 3.10+ + `pip install customtkinter pillow` |
+| GUI（可选） | 桌面 GUI：Python 3.10+ + `pip install customtkinter pillow`；浏览器控制台 `gui_web/` 只需要 Python 标准库 |
 
 <details>
 <summary>项目结构</summary>
@@ -123,6 +126,7 @@ neuralnet.cpp/
 ├── docs/                    ← 文档总索引（docs/README.md）：usage / development / contributors / internal / history
 ├── research/                ← 可引用的研究档案（定义基线 / 实测结论 / 明确标注的 TODO）
 ├── gui.py                   ← 图形化操作界面（CustomTkinter）
+├── gui_web/                 ← 浏览器控制台：本地服务端 + 页面（零第三方依赖）
 ├── datasets/ · pretrained/  ← 训练数据 · 预训练模型
 ├── scripts/ · bench/ · compare_with_torch/  ← 数据脚本 · 基准测试 · torch 对拍
 └── CMakePresets.json        ← 预设构建（dev / portable / cpu / probes ...）
