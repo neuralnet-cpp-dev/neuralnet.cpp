@@ -123,18 +123,19 @@ void test_windowing_and_samples()
     CHECK(set.stride() == 2 && set.seq_len() == 4, "窗口参数回显");
     CHECK(set.token_count() == 9 && set.doc_count() == 3, "元数据回显");
 
-    // [2] 样本视图
+    // [2] 样本视图（拥有型快照）
     {
-        const nn::TextSample s2 = set.sample(2);   // offset 4: [5,6,7,8]
+        auto s2_r = set.sample(2);   // offset 4: [5,6,7,8]
+        CHECK(s2_r, "sample(2) 成功");
+        if (!s2_r) return;
+        const nn::TextWindow& s2 = *s2_r;
         CHECK(s2.offset == 4 && s2.valid_len == 4, "sample(2) 偏移/有效长度");
-        CHECK(std::vector<std::size_t>(s2.tokens.begin(), s2.tokens.end()) ==
-                  std::vector<std::size_t>({5, 6, 7, 8}),
-              "sample(2) tokens");
-        CHECK(std::vector<std::size_t>(s2.doc_ids.begin(), s2.doc_ids.end()) ==
-                  std::vector<std::size_t>({1, 2, 2, 2}),
+        CHECK(s2.tokens == std::vector<std::size_t>({5, 6, 7, 8}), "sample(2) tokens");
+        CHECK(s2.doc_ids == std::vector<std::size_t>({1, 2, 2, 2}),
               "sample(2) doc_ids（跨 doc 窗口保留逐 token 文档号）");
-        const nn::TextSample s3 = set.sample(3);   // offset 6: [7,8,9]，末窗
-        CHECK(s3.valid_len == 3, "末窗 valid_len < seq_len");
+        CHECK(s2.loss_mask == std::vector<unsigned char>({1, 1, 1, 1}), "sample(2) 掩码合成全 1");
+        auto s3_r = set.sample(3);   // offset 6: [7,8,9]，末窗
+        CHECK(s3_r && s3_r->valid_len == 3, "末窗 valid_len < seq_len");
     }
 
     // [3] batch 装配（逐位约定）

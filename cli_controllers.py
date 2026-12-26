@@ -896,6 +896,9 @@ class GptTrainController(CLIController):
         ArgSpec("positional_encoding", "--positional-encoding"),
         ArgSpec("activation", "--activation"),
         ArgSpec("norm", "--norm"),
+        # CLA 分组 / 自定义逐层排布（GUI「架构编辑器」产出；arch_layout 空串不发）
+        ArgSpec("cla_group", "--cla-group"),
+        ArgSpec("arch_layout", "--arch-layout"),
         # 模型架构（gpt / rapt）
         ArgSpec("model", "--model"),
         ArgSpec("log_interval", "--log-interval"),

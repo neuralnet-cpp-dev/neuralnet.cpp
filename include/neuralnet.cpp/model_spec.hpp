@@ -209,6 +209,70 @@ public:
 };
 
 // ── GPT（含 ALiBi/RoPE 变体；旧 ALiBi_GPT 数值 type 同归本类）──────────────
+// ── GPT 逐层排布（自定义层级排布，2026-12-25）─────────────────────────────
+// 空 layout = 经典同构模型（全部层 own KV + 统一 n_head_kv）；非空时每层一项：
+//   share_kv=false：本层自持 K/V 投影（"own" 层；n_head_kv 可逐层不同 = GQA）
+//   share_kv=true ：复用**上一个 own 层**的 K/V（CLA 跨层共享；n_head_kv 继承）
+// 文本格式（CLI/GUI 共用）：逗号分隔的 `own:<n_head_kv>` / `share`，
+//   如 `own:4,share,share,own:2,share`（5 层，两个共享组）。
+// 约束：首层必须 own；share 层数量不限（都指向同一个最近 own 层）。
+struct GptLayerEntry
+{
+    bool share_kv = false;
+    std::size_t n_head_kv = 0; // 0 = num_heads（MHA）；share 层忽略（继承组长）
+};
+
+[[nodiscard]] inline std::string format_gpt_layout(std::span<const GptLayerEntry> layers)
+{
+    std::string s;
+    for (std::size_t i = 0; i < layers.size(); ++i)
+    {
+        if (i != 0) s += ',';
+        if (layers[i].share_kv) s += "share";
+        else s += "own:" + std::to_string(layers[i].n_head_kv);
+    }
+    return s;
+}
+
+// 解析并校验：格式错误 / 首层 share / own 头数为 0 以外都可接受（0 = MHA）
+[[nodiscard]] inline exstl::Result<std::vector<GptLayerEntry>>
+parse_gpt_layout(std::string_view text)
+{
+    std::vector<GptLayerEntry> out;
+    std::size_t pos = 0;
+    while (pos <= text.size())
+    {
+        const std::size_t comma = text.find(',', pos);
+        const std::string_view tok =
+            text.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
+        if (tok.empty()) EX_FAIL("arch-layout: 空层条目（逗号间为空）");
+        if (tok == "share")
+        {
+            if (out.empty()) EX_FAIL("arch-layout: 首层不能是 share（没有可共享的 K/V）");
+            out.push_back(GptLayerEntry{true, 0});
+        }
+        else if (tok.substr(0, 4) == "own:")
+        {
+            std::size_t v = 0;
+            const std::string_view num = tok.substr(4);
+            if (num.empty()) EX_FAIL("arch-layout: own: 后缺头数");
+            for (char ch : num)
+            {
+                if (ch < '0' || ch > '9') EX_FAIL("arch-layout: own: 后必须是整数");
+                v = v * 10 + static_cast<std::size_t>(ch - '0');
+            }
+            out.push_back(GptLayerEntry{false, v});
+        }
+        else
+        {
+            EX_FAIL("arch-layout: 未知层条目 '" + std::string(tok) + "'（应为 own:N 或 share）");
+        }
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
+
 class GptSpec : public ModelSpecBase
 {
 public:
@@ -229,6 +293,12 @@ public:
     std::size_t n_head_kv = 0;       // GQA 的 KV 头数（0 = MHA）
     bool tie_embeddings = false;     // head 复用 token embedding
     WeightQuant weight_quant = WeightQuant::None;
+    // CLA（Cross-Layer Attention）：每 N 个相邻块共用一组 K/V（1 = 关闭）。
+    // 跟随块不建 w_k/w_v → 参数表条目数随组大小变化（旧文件缺键 = 1，零破坏）。
+    std::size_t cla_group = 1;
+    // 自定义逐层排布（format_gpt_layout 的规范文本；空 = 经典同构）。
+    // 非空时优先于 cla_group（逐层 share/own + 逐层 GQA 头数）。
+    std::string arch_layout;
 
     [[nodiscard]] std::size_t n_head_kv_or_heads() const noexcept
     { return n_head_kv == 0 ? num_heads : n_head_kv; }
@@ -243,7 +313,8 @@ public:
                pos_encoding == p->pos_encoding && activation == p->activation &&
                norm_type == p->norm_type && subln == p->subln &&
                n_head_kv_or_heads() == p->n_head_kv_or_heads() &&
-               tie_embeddings == p->tie_embeddings && weight_quant == p->weight_quant;
+               tie_embeddings == p->tie_embeddings && weight_quant == p->weight_quant &&
+               cla_group == p->cla_group && arch_layout == p->arch_layout;
     }
     [[nodiscard]] std::string summary(const ModelSpec& shell) const override;
     void write_kv(KeyValueRecord& kv) const override;
@@ -507,7 +578,8 @@ private:
            ",layers=" + std::to_string(num_layers) + (subln ? ",subln=1" : "") +
            (n_head_kv_or_heads() != num_heads ? ",kv_heads=" + std::to_string(n_head_kv_or_heads())
                                               : "") +
-           (tie_embeddings ? ",tied=1" : "") + ")";
+           (tie_embeddings ? ",tied=1" : "") + (cla_group > 1 ? ",cla=" + std::to_string(cla_group) : "") +
+           (arch_layout.empty() ? "" : ",layout=" + arch_layout) + ")";
 }
 
 [[nodiscard]] inline std::string CnnSpec::summary(const ModelSpec&) const
@@ -569,6 +641,8 @@ inline void GptSpec::write_kv(KeyValueRecord& kv) const
     kv.set("n_head_kv", static_cast<std::uint64_t>(n_head_kv));
     kv.set("tie_embeddings", static_cast<std::uint64_t>(tie_embeddings ? 1 : 0));
     kv.set("weight_quant", static_cast<std::uint64_t>(weight_quant));
+    kv.set("cla_group", static_cast<std::uint64_t>(cla_group));
+    if (!arch_layout.empty()) kv.set("arch_layout", arch_layout);
 }
 
 inline void CnnSpec::write_kv(KeyValueRecord& kv) const
@@ -695,6 +769,10 @@ inline exstl::Result<void> GptSpec::read_kv(const KeyValueRecord& kv)
     v = static_cast<std::uint64_t>(weight_quant);
     get_u64(kv, "weight_quant", v);
     weight_quant = static_cast<WeightQuant>(v);
+    // 缺键 → 保持默认 1（旧文件 = 无 CLA，零破坏）
+    get_size(kv, "cla_group", cla_group);
+    std::string layout_text;
+    if (kv.get("arch_layout", layout_text)) arch_layout = layout_text;
     return {};
 }
 

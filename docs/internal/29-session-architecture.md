@@ -233,8 +233,10 @@ private:
 - 验收：新增 `dataset_samples_test` / `text_trainer_test`；`text_train_modules_test` /
   `train_state_test` / `training_session_test` 全绿；CPU ctest 57/57。
 - 文档：`usage/` 训练示例、API 手册、AGENTS 训练范式同步（P4 同批完成）。
-- **仍未做（明示）**：`P2-4` 的流式 DataLoader（`TextSampleSet` 仍整段物化
-  `TextCorpus`）；`InferenceSession` 仍为设计占位，`TrainingGroupSession` 架构已冻结但未实施；
+- **流式 DataLoader（P2-4 后半）✅ P1/P1.5 已实施**：`TextSampleSet` 走只读映射视图
+  （`TextCorpusMode::Mapped`，打开 O(1)）+ `TextBatchPrefetcher` 后台装配（训练线程取数等待趋 0），
+  见 [`39-dataset-streaming.md`](39-dataset-streaming.md)；剩身份哈希异步化与 CLI/GUI 开关。
+- **仍未做（明示）**：`InferenceSession` 仍为设计占位，`TrainingGroupSession` 架构已冻结但未实施；
   `create_optimizer` 自由工厂签名未收口（D7）。
 
 ## 9. 验收（P2 整体）

@@ -23,6 +23,9 @@ export namespace nn {
     using nn::GPTModel;
     using nn::GeLU;
     using nn::GptSpec;
+    using nn::GptLayerEntry;
+    using nn::format_gpt_layout;
+    using nn::parse_gpt_layout;
     using nn::Layer;
     using nn::LayerNorm;
     using nn::Linear;

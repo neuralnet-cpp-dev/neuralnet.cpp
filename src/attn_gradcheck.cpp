@@ -109,6 +109,7 @@ int main(int argc, char* argv[])
     std::size_t seq = 8;
     std::string pos_enc_name = "learned";
     bool use_doc = false;
+    std::size_t n_head_kv = 0; // 0 = MHA；>0 = GQA/MQA（反向 fold 的展开 + fold_kv 归并）
     for (int i = 1; i < argc; ++i)
     {
         std::string a = argv[i];
@@ -132,11 +133,17 @@ int main(int argc, char* argv[])
         }
         else if (a == "--pos-enc" && i + 1 < argc) pos_enc_name = argv[++i];
         else if (a == "--doc") use_doc = true;
+        else if (a == "--n-head-kv" && i + 1 < argc)
+        {
+            auto v = exstl::parse_number<std::size_t>(argv[++i]);
+            EX_EXIT(v, 1, "无效 --n-head-kv\n");
+            n_head_kv = *v;
+        }
         else if (a == "--gpu") use_gpu = true;
         else if (a == "--help")
         {
             std::cout << "用法: attn_gradcheck [--gpu] [--batch N] [--seq N] [--tol <f>] "
-                         "[--pos-enc learned|sinusoidal|alibi|rope] [--doc]\n";
+                         "[--pos-enc learned|sinusoidal|alibi|rope] [--doc] [--n-head-kv N]\n";
             return 0;
         }
     }
@@ -159,11 +166,12 @@ int main(int argc, char* argv[])
     std::cout << "========================================\n";
     std::cout << "  CausalSelfAttention 数值梯度检查 (gradcheck)\n";
     std::cout << "========================================\n";
-    std::cout << "  d_model=" << d_model << " heads=" << num_heads << " seq=" << seq
+    std::cout << "  d_model=" << d_model << " heads=" << num_heads << " n_head_kv=" << n_head_kv << " seq=" << seq
               << " batch=" << batch << " tol=" << tol << " pos_enc=" << pos_enc_name
               << " doc=" << (use_doc ? 1 : 0) << "\n";
 
-    CausalSelfAttention attn(d_model, num_heads, seq, seq, pos_enc);
+    CausalSelfAttention attn(d_model, num_heads, seq, seq, pos_enc, /*subln=*/false,
+                            nn::NormType::LayerNorm, n_head_kv);
     EX_EXIT(attn.init(eng), 1, "CausalSelfAttention init 失败: ");
     if (use_doc)
     {

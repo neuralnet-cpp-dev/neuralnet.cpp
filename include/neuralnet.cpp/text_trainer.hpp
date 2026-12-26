@@ -113,6 +113,10 @@ struct TextTrainReport
     // 这两个字段仍报告实际位置。
     std::size_t final_epoch = 0;
     std::size_t final_step_in_epoch = 0;
+    // 取数等待（docs/internal/39 §6 的验收指标）：训练线程阻塞在预取 acquire 上的
+    // 累计纳秒与"超过 1 ms"的次数。预热后应趋 0（第 1 步允许一次同步读）。
+    std::uint64_t prefetch_wait_ns = 0;
+    std::size_t prefetch_stalls = 0;
 };
 
 // ── 从 Session 的优化器配方派生训练配方（避免两份默认值漂移）──────────────
@@ -454,7 +458,11 @@ private:
         std::chrono::steady_clock::time_point epoch_t0;
         Scalar cur_epoch_lr = 0;
         bool saw_final_step = false;
-        TextSampleBatch batch;   // 可复用的装配缓冲（训练 micro + 评估共用）
+        TextSampleBatch batch;   // 可复用的装配缓冲（测试评估用）
+        // 异步预取（docs/internal/39 §6）：后台装配未来步的 micro-batch。
+        // 由 fit() 创建；`prefetch_epoch` 记录当前已交给它的 epoch（换 epoch 时重设顺序）。
+        std::unique_ptr<TextBatchPrefetcher> prefetcher;
+        std::size_t prefetch_epoch = static_cast<std::size_t>(-1);
 
         // 单 micro 的结果（public：run_micro 的出参类型，供 out-of-line 定义声明用）
         struct MicroResult
@@ -468,12 +476,11 @@ private:
         [[nodiscard]] exstl::Result<void> on_epoch_end(std::size_t epoch);
         [[nodiscard]] exstl::Result<void> on_checkpoint(const TrainCounters& counters);
         [[nodiscard]] exstl::Result<void> drain_loss();
-        // 单个 micro-batch：装配 → 上传 → train_step（sparse-CE）→ 记账。
+        // 单个 micro-batch：上传 → train_step（sparse-CE）→ 记账。
         // micro_index/micro_count 决定 force_update 与剖析相位。
         [[nodiscard]] exstl::Result<MicroResult>
-        run_micro(const UpdateRequest& req, std::span<const std::size_t> micro_indices,
-                  std::size_t micro_index, std::size_t micro_count, std::size_t normalization_units,
-                  prof::Phase& phase);
+        run_micro(const UpdateRequest& req, const TextSampleBatch& mb, std::size_t micro_index,
+                  std::size_t micro_count, std::size_t normalization_units, prof::Phase& phase);
 
     private:
         void reset_epoch(std::size_t epoch);
@@ -577,18 +584,18 @@ inline exstl::Result<void> TextTrainer::FitState::record_loss(const TrainingStep
     return {};
 }
 
-// 一个 micro-batch：装配 → Matrix→Tensor（录制前）→ sparse-CE train_step → 记账。
+// 一个 micro-batch：Matrix→Tensor（录制前）→ sparse-CE train_step → 记账。
+// 装配（含取数与掩码）已由 TextBatchPrefetcher 在后台线程完成，本函数只上传与训练。
 // 只有完成参数更新的那个 micro 才提交 loss 回读（其余 micro 仍在累积梯度）。
 inline exstl::Result<TextTrainer::FitState::MicroResult> TextTrainer::FitState::run_micro(
-    const UpdateRequest& req, std::span<const std::size_t> micro_indices, std::size_t micro_index,
+    const UpdateRequest& req, const TextSampleBatch& mb, std::size_t micro_index,
     std::size_t micro_count, std::size_t normalization_units, prof::Phase& phase)
 {
-    EX_TRY_MSG(batch_r, "装配训练 micro-batch 失败", owner.train_.make_batch(micro_indices, batch));
-    model.set_doc_ids(batch.doc_ids);
-    if (owner.hooks_.on_batch_ready) owner.hooks_.on_batch_ready(owner.session_, batch, req.step);
+    model.set_doc_ids(mb.doc_ids);
+    if (owner.hooks_.on_batch_ready) owner.hooks_.on_batch_ready(owner.session_, mb, req.step);
 
     // Matrix → Tensor 必须在 Session 开始录制之前完成。
-    EX_TRY_MSG(x_tensor_r, "\nfrom_matrix(x_tokens) failed", engine.from_matrix(batch.input));
+    EX_TRY_MSG(x_tensor_r, "\nfrom_matrix(x_tokens) failed", engine.from_matrix(mb.input));
     owner.mem_mark("micro/ready");
 
     TrainingStepOptions options;
@@ -614,7 +621,7 @@ inline exstl::Result<TextTrainer::FitState::MicroResult> TextTrainer::FitState::
     const std::size_t vocab = vocab_size;
     EX_TRY_MSG(step_r, "TrainingSession::train_step 失败",
                owner.session_.train_step(
-                   batch, std::move(options),
+                   mb, std::move(options),
                    [&](Model& step_model, ComputeEngine& step_engine,
                        const TextSampleBatch& micro_batch) -> exstl::Result<TrainingStepOutput>
                    {
@@ -667,14 +674,21 @@ inline exstl::Result<UpdateOutcome> TextTrainer::FitState::do_update(const Updat
     const std::size_t normalization_units = at_r->units;
     if (normalization_units == 0)
         EX_FAIL("TextTrainer::fit: 当前 global batch 没有任何有效 loss token");
-    const std::size_t offset = req.step * owner.cfg_.batch_size;
-    const auto global_indices =
-        std::span<const std::size_t>(source.order().data() + offset, global_bs);
 
     UpdateOutcome outcome;
     outcome.samples = global_bs;
-    const std::size_t micro_count =
-        (global_bs + owner.micro_batch_size_ - 1) / owner.micro_batch_size_;
+
+    // ── 异步预取：换 epoch ⇒ 把新顺序交给预取器；然后取本步已装配好的 micro ──
+    if (!prefetcher)
+        EX_FAIL("TextTrainer::fit: 预取器未创建（fit 内部错误）");
+    if (req.epoch != prefetch_epoch)
+    {
+        prefetcher->restart_epoch(source.order(), req.step);
+        prefetch_epoch = req.epoch;
+    }
+    EX_TRY_MSG(ps_r, "预取 micro-batch 失败", prefetcher->acquire(req.step));
+    const PreparedStep& ps = **ps_r;
+    const std::size_t micro_count = ps.micros.size();
 
     NN_PROF_SCOPE("step");
     prof::Phase phase;
@@ -683,11 +697,7 @@ inline exstl::Result<UpdateOutcome> TextTrainer::FitState::do_update(const Updat
     bool updated = false;
     for (std::size_t micro = 0; micro < micro_count; ++micro)
     {
-        const std::size_t micro_offset = micro * owner.micro_batch_size_;
-        const std::size_t this_micro_bs =
-            std::min(owner.micro_batch_size_, global_bs - micro_offset);
-        EX_TRY(mr, run_micro(req, global_indices.subspan(micro_offset, this_micro_bs), micro,
-                             micro_count, normalization_units, phase));
+        EX_TRY(mr, run_micro(req, ps.micros[micro], micro, micro_count, normalization_units, phase));
         if (mr->aborted)
         {
             outcome.aborted = true;
@@ -834,10 +844,8 @@ inline exstl::Result<TextTrainReport> TextTrainer::fit()
     {
         if (test_->loss_scope() == "assistant")
         {
-            std::size_t t_asst = 0;
-            for (unsigned char m : test_->corpus().loss_mask)
-                t_asst += m;
-            out << "测试集 assistant 掩码: " << t_asst << " / " << test_->token_count()
+            EX_TRY_MSG(t_asst, "统计测试集 assistant 掩码失败", test_->masked_token_count());
+            out << "测试集 assistant 掩码: " << *t_asst << " / " << test_->token_count()
                 << " tokens 参与评估\n";
         }
         out << "测试集: " << test_->doc_count() << " docs  样本数: " << test_->sample_count()
@@ -862,6 +870,10 @@ inline exstl::Result<TextTrainReport> TextTrainer::fit()
                          }));
 
     FitState fstate{*this, *source_r, out, err};
+    // 异步预取（docs/internal/39 §6）：装配（取数 + 掩码 + doc_ids）放到后台线程，
+    // 训练线程的取数等待趋 0。`prefetch_lookahead = 0` ⇒ 退化为每步同步装配。
+    fstate.prefetcher = std::make_unique<TextBatchPrefetcher>(
+        train_, cfg_.batch_size, micro_batch_size_, cfg_.prefetch_lookahead);
 
     // ── RunDriver 配置（"不变"侧全部交骨架）──────────────────────────────
     RunDriverConfig rcfg;
@@ -919,8 +931,7 @@ inline exstl::Result<TextTrainReport> TextTrainer::fit()
     }
 
     TextTrainReport report;
-    report.seconds = (rep.abort_code == 0) ? rep.seconds : Scalar{0};
-    report.elapsed_ns = (rep.abort_code == 0) ? rep.elapsed_ns : 0;
+    report.seconds = (rep.abort_code == 0) ? rep.seconds : Scalar{0};    report.elapsed_ns = (rep.abort_code == 0) ? rep.elapsed_ns : 0;
     report.steps_executed = rep.steps_executed;
     report.samples_executed = rep.samples_executed;
     report.ckpt_failures = rep.ckpt_failures;
@@ -935,6 +946,12 @@ inline exstl::Result<TextTrainReport> TextTrainer::fit()
     {
         report.final_epoch = rep.final_epoch;
         report.final_step_in_epoch = rep.final_step_in_epoch;
+    }
+    if (fstate.prefetcher)
+    {
+        const auto pf = fstate.prefetcher->stats();
+        report.prefetch_wait_ns = pf.wait_ns;
+        report.prefetch_stalls = static_cast<std::size_t>(pf.stalls);
     }
     hooks_ = {};   // hooks 的契约 = 只活到 fit 返回（见 set_hooks 注释）
     return report;

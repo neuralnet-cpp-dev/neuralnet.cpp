@@ -80,5 +80,10 @@ struct TextTrainConfig
     // 调用方（CLI）已算好 sha256/身份时直接填入——避免大文件被重复哈希；
     // 未填的字段由训练工厂从样本集合补齐（sha256 空 = 工厂自行计算整文件摘要）。
     DatasetIdentity identity{};
+
+    // ── 异步预取（docs/internal/39 §6）────────────────────────────────────
+    // 后台线程提前装配未来这么多**步**的 micro-batch，训练线程只取不算：
+    // 0 = 关闭（每步同步装配，便于逐位对照与排障）；默认 4（几十 KB，足以覆盖读延迟）。
+    std::size_t prefetch_lookahead = 4;
 };
 } // namespace nn

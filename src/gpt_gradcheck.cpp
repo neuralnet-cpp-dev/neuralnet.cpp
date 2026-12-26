@@ -134,6 +134,7 @@ int main(int argc, char* argv[])
     std::size_t num_layers = 2;
     std::size_t batch = 2;
     std::string pos_enc_name = "learned";
+    std::size_t cla_group = 1;
     for (int i = 1; i < argc; ++i)
     {
         std::string a = argv[i];
@@ -156,11 +157,17 @@ int main(int argc, char* argv[])
             batch = *v;
         }
         else if (a == "--pos-enc" && i + 1 < argc) pos_enc_name = argv[++i];
+        else if (a == "--cla-group" && i + 1 < argc)
+        {
+            auto v = exstl::parse_number<std::size_t>(argv[++i]);
+            EX_EXIT(v, 1, "无效 --cla-group\n");
+            cla_group = *v;
+        }
         else if (a == "--gpu") use_gpu = true;
         else if (a == "--help")
         {
             std::cout << "用法: gpt_gradcheck [--gpu] [--layers N] [--batch N] [--tol <f>] "
-                         "[--pos-enc learned|sinusoidal|alibi|rope]\n";
+                         "[--pos-enc learned|sinusoidal|alibi|rope] [--cla-group N]\n";
             return 0;
         }
     }
@@ -190,12 +197,14 @@ int main(int argc, char* argv[])
     std::cout << "========================================\n";
     std::cout << "  vocab=" << vocab << " d_model=" << d_model << " seq=" << seq_len
               << " batch=" << batch << " heads=" << num_heads << " d_ff=" << d_ff
-              << " layers=" << num_layers << "\n";
+              << " layers=" << num_layers << " cla_group=" << cla_group << "\n";
     std::cout << "  activation=SwiGLU norm=RMSNorm pos=" << pos_enc_name << "\n";
     std::cout << "  tol=" << tol << "\n";
 
     GPTModel model(vocab, d_model, seq_len, num_heads, d_ff, num_layers, pos_enc,
-                   ActivationType::SwiGLU, NormType::RMSNorm);
+                   ActivationType::SwiGLU, NormType::RMSNorm, nn::PrecisionProfile{}, false,
+                   /*n_head_kv=*/0, /*tie_embeddings=*/false, nn::WeightQuant::None,
+                   /*inference_only=*/false, cla_group);
     EX_EXIT(model.init(eng), 1, "GPTModel init 失败: ");
 
     std::mt19937_64 rng(123);

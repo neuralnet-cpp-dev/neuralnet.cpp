@@ -6596,3 +6596,146 @@ DSL 完成（与 AdamWQuant 逐位一致）；参数更新用重建值 m̂ = sm�
 - 关键文件：`audit-report/`（总报告 + 10 分片）、`CMakeLists.txt`、
   `cmake/downstream_smoke.cmake`、`bench/doc_inventory.ps1`、`bench/gui_cli_audit.py`、
   `include/neuralnet.cpp/{training_session,run_driver,text_trainer}.hpp`。
+
+# fold v3：注意力反向改为 fold 表达式生成（LSE/dQ/dK/dV 四折叠，2026-12-25）
+
+- 类型：能力扩展（fold v3）+ 反向重写（去物化）
+- 背景：注意力反向（`attention_backward_rx_`）把 W/P/X 三张 (BH·seq, seq) f32
+  全部物化（b32/h12/seq4096 ⇒ 每张 ~2GB，三者并存），长序列训练显存被 O(seq²)
+  中间量主导；正向早已是单 fold kernel（S 不物化），反向是最后的物化残留。
+- 裁定：用户选「B. fold v3 引擎扩展（单 kernel 反向）」路线（而非层内分块流式）。
+- 引擎扩展（abstraction + CPU/GPU 实现）：
+  ① `FoldSpec.matmul_b`（第二内层收缩段）：与 `matmul` 同网格/同 PC 槽，
+     k/batch 必须逐值相同（validate 强制）；槽位/转置进 key，k/batch 不进；
+  ② `ExprOperandKind::Matmul2` 操作数（仅 fold body；顶层/尾链一律拒）；
+  ③ GPU 生成器（`generate_glsl_fold_v2`）：`Ash2` 预载 + `smm2` 结果槽，
+     块首串行算两段收缩（复用 spart，中间屏障隔开）；`matmul_b` 存在时
+     `invert_kv` 强制关（反转路径的按行分槽与第二预载叠加，收益未实测）；
+  ④ CPU fold 求值：`compute_mm` 提取为可复用 lambda，按段各算一次 C；
+  ⑤ `kernel_cache.hpp` 序列化补 matmul_b；genver **"6"→"7"**（旧缓存 shader
+     不含第二段，必须整代作废）。
+- 层侧（`compute_layer_attention.hpp`）：
+  ① 反向数学换锚：`D = rowsum(dO ⊙ O)`（恒等变形 rowsum(W ⊙ P)，P 也随之消失），
+     O 由 forward 缓存（`O_cache_`）；`LSE = m + log l` 由独立标量 fold 现算；
+  ② 三个梯度 fold：dQ（行=查询，matmul=Q·Kᵀ + matmul_b=dO·Vᵀ，vecacc b=Kᵀ 布局）、
+     dK（行=键的转置网格，matmul=K·Qᵀ + matmul_b=V·dOᵀ，vecacc b=Qᵀ）、
+     dV（行=键，单段 matmul，vecacc b=dOᵀ）；转置网格的因果掩码用 Lt(Col,Row)、
+     ALiBi 用 (Row−Col)，与正向镜像（`emit_bwd_mask` 统一发射）；
+  ③ GQA：反向在"满头"空间做（转置收缩无法在 kernel 内做头分组累加，dK/dV 的
+     B 侧会落到 n_rep 个查询头），K/V 先 gather 展开（索引按 batch 缓存），
+     梯度仍由既有 `fold_kv` 归并回 n_head_kv 头；
+  ④ scale 补乘保持旧语义（forward 把 1/√d_k 折进 Q → dQ 补乘同因子）；
+  ⑤ 删除 `recompute_W_`（唯一调用点已换）。
+- 验收：主仓 ctest **82/82**（含 downstream_smoke）；`attn_test` 新增
+  `--n-head-kv` 数值梯度（MQA 变体，含 doc/alibi 变体照旧）与 GQA(MQA)
+  CPU/GPU 反向 + 参数梯度一致性（max_abs 5.96e-07）。`doc_attn_test` /
+  `expr_cpu_test`（fold 前向对拍）/ `gpt` 系模型测试全绿（前向路径逐位不变——
+  只新增反向结构，forward fold spec 未改）。
+- 成本口径：反向的 QKᵀ 由 1 次变 4 次（LSE/dQ/dK/dV 各一次；dP 由 matmul_b
+  在同一 kernel 内算，不额外建 kernel），大 matmul 总数 5→6；换来 O(seq²) 中间量
+  全部消失（峰值只剩每头行标量 + 块局部 (BLOCK,seq) 级流量）。
+- 未做（登记）：① dK/dV 的转置网格未做 tri_skip（三角方向相反，v1 全量算，
+  半区靠 exp(−inf)=0 丢弃）；② dK+dV 合并为单 fold（需多 vecacc 槽）未做；
+  ③ `invert_kv` 与 matmul_b 的组合未实测（当前强制关）；④ LSE 若能从 forward
+  导出（fold 标量态 extras）可省一次 QKᵀ——列为后续优化。
+- 关键文件：`expr_spec.hpp`（FoldSpec/Matmul2/validate/key）、`expr_glsl_gen.hpp`
+  （v2 生成器）、`compute_cpu_engine.hpp`（fold 求值）、`kernel_cache.hpp`
+  （序列化 + genver）、`compute_layer_attention.hpp`（四个 fold 构造 + 反向）、
+  `attn_gradcheck.cpp` / `attn_test.cpp`（验收）。
+
+# CLA（Cross-Layer Attention）跨层 KV 共享（2026-12-25）
+
+- 类型：能力扩展（KV 压缩第二腿；与 GQA 正交）
+- 背景：四方对照（Qwen GQA / DeepSeek MLA / Kimi+MiniMax 混合）后裁定 CLA 先落——
+  它是最便宜的一档 KV 压缩：不做低秩、不做稀疏，只把**相邻 N 层的 K/V 合成一份**。
+- 结构：`cla_group`（1=关，N>1=每 N 块一组）——
+  · 组内**首块（组长）**持 w_k/w_v，算出（RoPE 后）K/V 缓存；
+  · 其后 N-1 块（跟随块）以 `external_kv` 构造：**不建 w_k/w_v**（参数表、梯度表、
+    序列化条目一并消失），forward 走 `forward_with_kv`（Q 仍出自本层输入），
+    解码走 `forward_step_with_kv`（只算 Q，K/V 读组长的共享 cache）；
+  · 反向：跟随块把 dK/dV（**已做反角旋转**的原始空间梯度）交回组长
+    （`add_shared_kv_grad`），组长并入自身梯度后整组只做一次 fold_kv + w_k/w_v
+    反向；组长的输入梯度因此同时含自身与跟随块两路贡献。
+  · 解码 cache：`generate` 里同组共用同一对 Tensor（1 份 cache 服务整组）。
+- 约束（fail-fast）：CLA 与梯度检查点互斥（反向逐块回放时组长的缓存重建顺序
+  无法保证）；跟随块单输入 forward/backward/forward_step 直接报错并指向
+  `*_with_kv` 变体。
+- 规格/CLI：`GptSpec.cla_group`（缺键 = 1，旧文件零破坏；进 arch_compatible）；
+  `--cla-group N`（进断点续训禁列——结构类旗标）；`--checkpoint-every` 与
+  cla_group>1 同时给会被 `set_checkpoint_every` 断言拒绝。
+- 验收：`cla_test`（参数账 34 vs 38、解码共享 cache 末列 ≡ 整段 forward、
+  .nnmodel 往返前向一致）；`gpt_gradcheck --cla-group 2`（整链数值梯度，
+  组长参数收到的两路梯度只有对拍能抓住）；主仓 ctest **83/83**；
+  `gui_cli_audit.py` PASS（禁列集合与 CLI 同步）。
+- 已知边界：CLA 省的是 **KV cache 与 KV 投影参数**，不改变 Q/O/FFN；组内
+  跟随块的注意力输入仍各自投影 Q，"跨层"只跨 K/V。
+- 关键文件：`compute_layer_attention.hpp`（external_kv / forward_with_kv /
+  backward_with_kv / add_shared_kv_grad / forward_step_with_kv）、
+  `compute_layer_gpt.hpp`（kv_leader_ 接线、generate 共享 cache、检查点互斥）、
+  `model_spec.hpp` / `domain_gpt.hpp` / `cli/text_train_config.hpp`（cla_group
+  规格与 CLI）、`src/cla_test.cpp`、`src/gpt_gradcheck.cpp`（--cla-group）。
+
+# 自定义层级排布（arch-layout）与逐层 GQA/CLA（2026-12-25）
+
+- 类型：能力扩展（架构维度的可组合性骨架）
+- 背景：混合层间架构（Qwen3.5 3:1 / Kimi 3:1 / MiniMax 7:1）是 2026 主流形态；
+  本库此前只有"同构 N 层"（GQA/CLA 只能整模一组）。本轮把**每层**的 K/V 归属与
+  GQA 头数变成可配置项，为后续线性注意力子层 / 滑窗层挂进同一张表留好接口。
+- 结构：`GptLayerEntry { share_kv, n_head_kv }` 的逐层表——
+  · `share_kv=false`（own 层）：自持 w_k/w_v，n_head_kv 可**逐层不同**（逐层 GQA）；
+  · `share_kv=true`（share 层）：复用**最近一个 own 层**的 K/V（CLA），头数继承；
+    多个 share 指向同一组长（组长反向累加所有跟随层的 dK/dV）。
+- 文本格式（CLI / GUI / 文件三处共用）：逗号分隔的 `own:<n_head_kv>` / `share`，
+  如 `own:4,share,share,own:2,share`。校验：首层必须 own、条目非空、
+  头数非负整数；`arch_layout` 为空 = 经典同构（逐位不变）。
+- 接线：`GPTModel` 构造期解析表 → 逐层建块（follower=share）→ 组长指针接线
+  （`kv_leader_index_`）；解码 `generate` 按同一索引共享 cache；梯度检查点与
+  任何 share 层互斥（fail-fast）。`cla_group` 保留为"同构快捷方式"（与
+  arch_layout 互斥，二者同一份内部表示）。
+- 规格/CLI：`GptSpec.arch_layout`（规范文本；进 arch_compatible，缺键=空，旧文件
+  零破坏）；`--arch-layout <text|file>`（文件路径则读内容）；组合校验前移到
+  argparse 层（层数、首层 share、与 cla_group/checkpoint 互斥都报可读错误）；
+  `--arch-layout` 进断点续训禁列（结构类旗标）。
+- 验收：`cla_test` 新增 10 项（语法接受/拒绝、`own,share,own,share` 与
+  cla_group=2 参数账一致、规范文本往返、逐层 GQA 前向、make_gpt_spec 记录）；
+  主仓 ctest **83/83**；`gui_cli_audit.py` PASS（gui.py 禁列补 arch_layout）。
+- 已知边界：share 层不能再自带 GQA 头数（继承组长）；不校验"逐层 n_head_kv 是否
+  整除 num_heads"以外的语义（由 AttentionBase 构造期断言兜底）；RLA/滑窗等
+  "注意力种类"字段尚未进表（下一步：把 layer kind 扩成枚举）。
+- 关键文件：`model_spec.hpp`（GptLayerEntry / parse_gpt_layout / format_gpt_layout /
+  GptSpec.arch_layout）、`compute_layer_gpt.hpp`（逐层建块 + leader 索引 +
+  generate/检查点）、`domain_gpt.hpp`（GptConfig.arch_layout / 工厂）、
+  `cli/text_train_config.hpp`（--arch-layout 解析与组合校验）、`src/cla_test.cpp`。
+
+# GUI 模型架构编辑器（拖拽排层 / 多头优化 / 实时预估，2026-12-25）
+
+- 类型：GUI 能力扩展（架构可组合性的可视化入口）
+- 背景：`--arch-layout` 与 `--cla-group` 落地后，手写 `own:4,share,...` 对用户
+  不友好；本面板把逐层排布变成"看得见、拖得动、有即时反馈"的编辑行为，
+  并把"不同方案优劣"变成角落实时数字（不训练也能看出代价）。
+- 交互（无第三方 DnD 依赖，纯 Canvas 鼠标事件；**左键只拖动、右键只设置**——
+  首版左键同时管"拖动"和"切换 own/share"会抢手势，已按用户反馈拆开）：
+  · **左键按住层块上下拖动 = 重排层序**（share 链随顺序变化），拖动时画插入线；
+    单击不动 = 无操作。
+  · **右键层块 = 该层的设置弹窗**：注意力机制（全注意力；线性 RLA 项以禁用态
+    标注"尚未接入"）/ KV 复用（自持 own ↔ 复用最近 own 层 CLA；首层禁用
+    CLA 项）/ 多头优化（GQA KV 头数：全部头或整除数）。share 层的 GQA 项禁用
+    并注明"头数继承组长"。
+  · 悬停层块 = 角标说明（own/share 语义、GQA 分组、当前头数）。
+  · 顶部形状控件（层数/d_model/heads/d_ff/seq/位置编码/FFN 激活/权重存储）+
+    「示例：CLA 2:1」/「全部 own」预设；「应用到 GPT 训练页」把形状 +
+    `--arch-layout` 写回该页字段（再点训练按钮即生效）。
+- 实时预估（右侧角标，随任何编辑刷新）：层数 own/share 分解、参数量（含嵌入与
+  FFN）、每 token KV 字节（按权重存储 f32/f16）、8 GiB 显存可容上下文 token 数、
+  每 token 前向 FLOPs（近似口径：注意力项 + 投影 + FFN，seq 线性项按当前 seq）。
+  口径是**解析估算**（非实测），用途是方案间相对比较。
+- 门禁：`bench/gui_cli_audit.py` 七节全 PASS（新字段 cla_group/arch_layout 进
+  声明式表与 Controller ARG_TABLE；arch_layout 空串不发；禁列集合与 CLI 对齐）；
+  无头冒烟覆盖控件构建、点击/右键/预设/应用/预估文本（临时脚本，未入库）。
+- 端到端验证（构建目录临时数据，未入库）：tokenizer_train → dataset_gen →
+  `text_train --arch-layout "own:0,share,own:0,share"` 2 步 loss 5.88→5.84 →
+  存 .nnmodel → `text_infer` 载入生成 8 token 正常。
+- 已知边界：预估不含激活/临时张量（只算权重+KV+FLOPs 近似）；面板只编辑
+  GPT 架构的"K/V 归属 + GQA + 位置编码 + FFN 激活"，尚无层类型（线性/滑窗）。
+- 关键文件：`gui.py`（ArchEditorTab / GptTrainTab.apply_arch / 字段表）、
+  `cli_controllers.py`（cla_group / arch_layout 两条 ArgSpec）。

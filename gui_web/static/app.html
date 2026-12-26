@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>neuralnet.cpp 控制台</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">neuralnet.cpp<small>训练 / 推理控制台</small></div>
+  <div class="spacer"></div>
+  <button id="artifact" class="artifact" hidden></button>
+  <span class="devlabel">设备</span>
+  <div id="device" class="seg" role="radiogroup" aria-label="计算设备"></div>
+</header>
+
+<div class="shell">
+  <nav id="nav" aria-label="页面导航"></nav>
+
+  <main id="main">
+    <div class="pagehead">
+      <h1 id="page-title"></h1>
+      <p id="page-sub"></p>
+    </div>
+    <div id="cards" class="cards"></div>
+  </main>
+
+  <aside id="run" aria-label="运行面板">
+    <div class="runhead">
+      <span id="run-dot" class="statusdot"></span>
+      <span id="run-status">就绪</span>
+      <div id="metrics" class="metrics"></div>
+    </div>
+    <div class="cmdbar">
+      <span class="prompt">$</span>
+      <code id="cmd" title="这一行就是将要执行的命令"></code>
+      <button id="copy" class="ghost" title="复制命令">复制</button>
+    </div>
+    <div id="charts" class="charts"></div>
+    <div class="logbox">
+      <div class="loghead">
+        <span>日志</span>
+        <span class="spacer"></span>
+        <label class="chk"><input type="checkbox" id="autoscroll" checked>自动滚动</label>
+        <button id="clear-log" class="ghost">清空</button>
+      </div>
+      <pre id="log" tabindex="0"></pre>
+    </div>
+    <div class="actions">
+      <button id="btn-run" class="primary">▶ 运行<kbd>F5</kbd></button>
+      <button id="btn-stop" disabled>■ 停止</button>
+      <span class="spacer"></span>
+      <button id="pack" class="ghost" title="把当前配方 + 数据打成 .nnpkg">导出训练包</button>
+    </div>
+  </aside>
+</div>
+
+<!-- 文件浏览（浏览器拿不到本地路径，这条路是必需的） -->
+<div id="modal" class="modal" hidden>
+  <div class="modalbox">
+    <div class="modalhead">
+      <strong id="modal-title">选择文件</strong>
+      <span class="spacer"></span>
+      <button id="modal-up" class="ghost">上级</button>
+      <button id="modal-root" class="ghost">工程根</button>
+      <button id="modal-close" class="ghost">关闭</button>
+    </div>
+    <div id="modal-path" class="modalpath"></div>
+    <div id="modal-list" class="modallist"></div>
+    <div class="modalfoot">
+      <input id="modal-manual" placeholder="或直接粘贴绝对路径">
+      <button id="modal-ok" class="primary">使用这个路径</button>
+    </div>
+  </div>
+</div>
+
+<div id="tip" class="tip" hidden></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

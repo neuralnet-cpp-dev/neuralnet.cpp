@@ -77,6 +77,14 @@ int main(int argc, char* argv[])
     std::puts("=== gpt_gradcheck (full-chain numerical) ===");
     failures += test_gpt_gradcheck(argc, argv);
 
+    { // CLA 变体：跟随块无 w_k/w_v、K/V 共享 → 整链数值梯度单独验一遍
+        //   （组长参数收到的梯度 = 自身 + 组内跟随块两路贡献，只有对拍能抓住）
+        std::puts("--- gpt_gradcheck: CLA(cla_group=2) variant ---");
+        char n0[] = "gpt_gradcheck", n1[] = "--cla-group", n2[] = "2";
+        char* av_cla[] = {n0, n1, n2};
+        failures += test_gpt_gradcheck(3, av_cla);
+    }
+
     std::puts("=== gpt_checkpoint (activation checkpointing) ===");
     failures += test_gpt_checkpoint();
 

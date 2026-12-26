@@ -848,7 +848,9 @@ EX_UNWRAP(nn::load_model("ternary.nnmodel", model2, nullptr, nullptr,
 nn::Dataset ds = EX_UNWRAP(nn::Dataset::open("llm.nndataset"));   // 也接受 .nnvocab（词表独立场景）
 const nn::DatasetInfo& info = ds.info();    // kind / num_docs / test_docs / loss_scope / source_*
 
-nn::TextCorpus train = EX_UNWRAP(ds.load_text(nn::DatasetSubset::Train));  // train 子集
+// O(1) 元数据（打开即得，不读全量）：文件以只读映射打开，索引由 doc_index 反演
+std::uint64_t n_tok = ds.token_count(nn::DatasetSubset::Train);   // 子集 token 总数
+nn::TextCorpus train = EX_UNWRAP(ds.load_text(nn::DatasetSubset::Train));  // 整段物化（参考实现/小数据）
 nn::TextCorpus test  = EX_UNWRAP(ds.load_text(nn::DatasetSubset::Test));   // test 子集（无则报错）
 
 std::uint64_t n_docs = ds.doc_count(nn::DatasetSubset::Train);   // 存储单位 = doc
@@ -859,12 +861,16 @@ const kvrec::KeyValueRecord& vocab = ds.vocab_kvrec();      // 词表（模型 v
 
 `nn::TextCorpus { token_flow, doc_ids, loss_mask }`——三者都是扁平数组，
 `doc_ids` 是每 token 的文档 id（1 起），`loss_mask` 在 `loss_scope=all` 时全 1。
-`Dataset` 只读、**不做窗口化**（存储单位是 doc）。
+`Dataset` 只读、**不做窗口化**（存储单位是 doc）。`load_text` 是"整段物化"的参考实现：
+**训练路径默认不物化**，而是经 `Dataset::make_text_view` 走 `nn::TextCorpusMode::Mapped`
+（只读映射直读，见 §13.3），因此打开一个 GB 级数据集是 O(1) 的。
 
 ### 13.3 训练样本：`nn::TextSampleSet`（训练单位 = 样本/窗口）
 
-窗口化是**训练策略**，在 `dataset_samples.hpp`：`TextSampleSet` 把子集 corpus 切成
-`seq_len` 窗口（**样本**），并负责 batch 装配；**`step` 是派生量**，不属于数据集格式。
+窗口化是**训练策略**，在 `dataset_samples.hpp`：`TextSampleSet` 把子集切成 `seq_len`
+窗口（**样本**），并负责 batch 装配；**`step` 是派生量**，不属于数据集格式。
+取数后端二选一（`nn::TextCorpusMode`）：`Mapped`（默认，只读映射 + O(1) 打开）/
+`Materialized`（整段物化，对拍参考与小数据）。
 
 ```cpp
 #include <neuralnet.cpp/dataset_samples.hpp>
@@ -875,11 +881,14 @@ win.stride  = 128;          // 0 = 不重叠（stride = seq_len）
 win.pad_id  = 0;            // 末窗不足 seq_len 时的填充 id（通常 = tokenizer.pad_id()）
 
 nn::TextSampleSet samples =
-    EX_UNWRAP(nn::TextSampleSet::create(ds, nn::DatasetSubset::Train, win));
+    EX_UNWRAP(nn::TextSampleSet::create(ds, nn::DatasetSubset::Train, win));   // 默认 Mapped
+// 需要逐位对照/诊断时可显式物化：
+// EX_UNWRAP(nn::TextSampleSet::create(ds, nn::DatasetSubset::Train, win,
+//                                     nn::TextCorpusMode::Materialized));
 
 std::size_t n_samples = samples.sample_count();                    // 训练样本数
 std::size_t n_steps   = samples.steps_per_epoch(/*global_batch_size=*/8); // update step 数
-nn::TextSample s0     = samples.sample(0);   // tokens/doc_ids/loss_mask/valid_len/offset 视图
+nn::TextWindow w0     = EX_UNWRAP(samples.sample(0));  // 拥有型快照：tokens/doc_ids/loss_mask/valid_len/offset
 
 // 按样本下标装配一个 batch（末批可不满）：
 nn::TextSampleBatch batch;

@@ -305,9 +305,11 @@ private:
 
 - **只读、不转换、不窗口化**——数据集给的是 corpus（`tokens/doc_ids/loss_mask`，存储单位 = doc）；
   窗口化是**训练策略**，P2b 起落在 `dataset_samples.hpp` 的 `TextSampleSet`（`TextWindowConfig{seq_len,stride,pad_id}`）；
-- `load_text` 一次性给出训练所需的全部三样（flow/doc_ids/mask），语料超大时
-  分块迭代接口（`for_each_chunk`）留作 P2-4 流式后半的扩展点，本轮不设计细节
-  （`TextSampleSet` 仍整段物化 `TextCorpus`）；
+- `load_text` 一次性给出训练所需的全部三样（flow/doc_ids/mask）——它是**整段物化的参考实现**
+  （对拍 / 小数据 / 诊断）；**训练路径不再物化**：`Dataset::make_text_view` 给出
+  `nn::TextCorpusMode::Mapped` 视图（只读映射直读），打开 O(1)、常驻交给页缓存。
+  格式未改版——`doc_index` 相邻差 + 块长定式即可反演每个 doc 的 token 前缀和
+  （实现与实测见 [`39-dataset-streaming.md`](39-dataset-streaming.md)）；
 - `.nnvocab` 也能 `open`（词表独立加载场景：`text_infer --vocab` 兜底、转换器等）。
 
 **样本层（P2b，`dataset_samples.hpp`）**：`TextSampleSet::create(dataset, subset, TextWindowConfig)`

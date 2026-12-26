@@ -60,13 +60,15 @@ export namespace nn {
     using nn::SampledKlObjective;
     using nn::TensorRecord;
     using nn::TextCheckpointRequest;
-    using nn::TextSample;
+    using nn::PreparedStep;
+    using nn::TextBatchPrefetcher;
     using nn::TextSampleBatch;
     using nn::TextSampleSet;
     using nn::TextTrainConfig;
     using nn::TextTrainReport;
     using nn::TextTrainer;
     using nn::TextTrainerHooks;
+    using nn::TextWindow;
     using nn::TextWindowConfig;
     using nn::Tokenizer;
     using nn::TrainerHooks;

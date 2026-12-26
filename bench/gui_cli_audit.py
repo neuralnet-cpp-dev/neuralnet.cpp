@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """GUI / CLI 参数一致性审计（可复现门禁）。
 
 复现：`python bench/gui_cli_audit.py`（需先构建 build/ 下的可执行文件）
@@ -240,6 +240,8 @@ BASE_ATTRS = {
     "grid_propagate", "grid_rowconfigure", "grid_columnconfigure",
     "destroy", "protocol", "title", "geometry", "minsize", "configure",
     "winfo_children", "winfo_width", "winfo_height", "bind", "update_idletasks",
+    # Tk 自带方法（与 after/bind 同类：白名单只列"确实来自 tkinter"的名字）
+    "clipboard_clear", "clipboard_append",
 }
 
 
@@ -257,19 +259,31 @@ def _own_names(node: ast.ClassDef) -> set[str]:
     return out
 
 
+def _assigned_attrs(node: ast.ClassDef) -> set[str]:
+    """该类（含其方法体，不含嵌套类）里 `self.X = …` 赋值过的属性名"""
+    out: set[str] = set()
+    for sub in ast.walk(node):
+        if (isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Store)
+                and isinstance(sub.value, ast.Name) and sub.value.id == "self"):
+            out.add(sub.attr)
+    return out
+
+
 def audit_gui_attrs() -> int:
     print("\n=== [3] gui.py 静态属性（self.X 读取是否都有赋值）===")
     tree = ast.parse((ROOT / "gui.py").read_text(encoding="utf-8"))
     classes = [n for n in tree.body if isinstance(n, ast.ClassDef)]
     own = {c.name: _own_names(c) for c in classes}
+    assigned = {c.name: _assigned_attrs(c) for c in classes}
     bases = {c.name: [b.id for b in c.bases if isinstance(b, ast.Name)] for c in classes}
 
     def inherited(name: str, seen: set | None = None) -> set[str]:
+        """祖先类的名字 + **祖先方法体里赋值的 self.X**（子类读它们是合法的）"""
         seen = seen or set()
         if name in seen or name not in own:
             return set()
         seen.add(name)
-        out = set(own[name])
+        out = set(own[name]) | set(assigned.get(name, ()))
         for b in bases.get(name, []):
             out |= inherited(b, seen)
         return out
@@ -389,10 +403,14 @@ def _load_gui_tables():
 
 
 def _probe_value(field):
-    """给字段造一个"控制器认得出"的探测值（类型按 cast 定）"""
+    """给字段造一个"控制器认得出"的探测值（类型按 cast 定）
+
+    option 与 segment 是同一语义的两种控件（下拉 / 分段按钮），
+    都用各自的默认项探测。
+    """
     if field.kind == "check":
         return True
-    if field.kind == "option":
+    if field.kind in ("option", "segment"):
         return field.default
     if field.cast is int:
         return "1"
@@ -501,13 +519,13 @@ def audit_ckpt_resume_filter() -> int:
     for role, label, expect_forbidden in ((1, "Checkpoint（.nnckpt 续训）", False),
                                          (0, "Model（.nnmodel warm start）", True)):
         path = make_file(role)
-        tab = gui.GptTrainTab.__new__(gui.GptTrainTab)   # 不建控件：直接装假 _w
-        tab._w = {}
+        tab = gui.GptTrainTab.__new__(gui.GptTrainTab)   # 不建控件：直接装假 _fields_w
+        tab._fields_w = {}
         for field in gui.GptTrainTab.fields():
             if field.kind == "label":
                 continue
             value = path if field.key == "resume" else field.default
-            tab._w[field.name] = _W(value)
+            tab._fields_w[field.name] = _W(value)
         try:
             args = tab.collect_args()
         except Exception as exc:
