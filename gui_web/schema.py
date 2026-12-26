@@ -25,7 +25,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -155,7 +155,6 @@ def B(name, label, default=False, **kw): return Field(name, label, "check", defa
 def FILE(name, label, **kw):             return Field(name, label, "file", "", **kw)
 def DIR(name, label, default="", **kw):  return Field(name, label, "dir", default, **kw)
 def SAVE(name, label, default="", **kw): return Field(name, label, "save", default, **kw)
-def SEP(label, **kw):                    return Field("", label, "label", **kw)
 def V(key, note=""):                     return Field(key, note, "virtual")
 
 
@@ -325,17 +324,6 @@ class PageSpec:
     artifact_kind: Optional[str] = None      # 训练页：成功后把 save 路径交给推理页
     artifact_field: str = "save_path"
 
-    def fields_of(self, domain_id: str, owner: str = "page") -> List[Field]:
-        return [f for f in self.fields
-                if f.domain == domain_id and f.owner == owner
-                and f.kind not in ("virtual",)]
-
-    def field_by_name(self, name: str) -> Optional[Field]:
-        for f in self.fields:
-            if f.name == name:
-                return f
-        return None
-
     def is_active(self, f: Field, values: Dict[str, Any]) -> bool:
         if f.mode and self.mode and f.mode != self.mode:
             return False
@@ -409,12 +397,6 @@ def _post_train_ckpt(args: Dict[str, Any], values: Dict[str, Any]) -> Dict[str, 
     return args
 
 
-def _post_device_only(args: Dict[str, Any], values: Dict[str, Any]) -> Dict[str, Any]:
-    if DeviceContext.is_gpu():
-        args["gpu"] = True
-    return args
-
-
 def _post_mnist_infer(args: Dict[str, Any], values: Dict[str, Any]) -> Dict[str, Any]:
     """图像推理：输入方式三态 → --input"""
     args.pop("input_method", None)
@@ -433,9 +415,21 @@ def _post_mnist_infer(args: Dict[str, Any], values: Dict[str, Any]) -> Dict[str,
 
 
 def _post_chat(args: Dict[str, Any], values: Dict[str, Any]) -> Dict[str, Any]:
-    """文本生成：设备开关；多轮历史由前端以 turns 列表给出"""
+    """文本生成：设备开关 + 多轮对话历史。
+
+    `turns` / `reply_out` 不在字段表里：它们是前端随每次请求临时给的（历史逐轮累积、
+    回复落盘路径每次新建），语义上属于"后处理"，与旧 GUI 一致。CLI 侧 `--turn` 与
+    `--prompt` 互斥，所以给了历史就必须把 `--prompt` 摘掉。
+    """
     if DeviceContext.is_gpu():
         args["gpu"] = True
+    turns = values.get("turns") or []
+    if turns:
+        args.pop("prompt", None)
+        args["turns"] = [str(t) for t in turns]
+        reply_out = _as_text(values.get("reply_out"))
+        if reply_out:
+            args["reply_out"] = reply_out
     return args
 
 
