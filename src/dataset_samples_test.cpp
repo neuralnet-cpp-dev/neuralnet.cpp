@@ -1,4 +1,4 @@
-// ── dataset_samples_test — 训练样本概念（TextSampleSet / TextSample / batch）──
+// ── dataset_samples_test — 训练样本概念（TextSampleSet / TextWindow / batch）──
 //
 // P2b 验收（docs/internal/29 §8）：数据集只存 doc；**训练单位 = 样本（窗口）**；
 // update step = ceil(样本数 / global_batch_size) 是派生量。本测试锁住：

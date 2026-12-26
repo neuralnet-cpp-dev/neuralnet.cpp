@@ -92,6 +92,11 @@ HISTORICAL_TESTS = {
     'rapt_offload_test',
 }
 
+# [F] 已改名的 nn:: 符号（旧名，勿再报警）
+#   TextSample → TextWindow（v1.19.0，样本类型按"窗口"命名）。v1.10.x 的 release note
+#   已随 tag 冻结、写的是当时的名字，不得回改；当前状态文档必须用新名。
+HISTORICAL_SYMS = {'TextSample'}
+
 # [E] 头部模板豁免（文档规范 §2.2）：历史归档 / 随 tag 冻结 / 采集时快照
 HEADER_EXEMPT = [
     re.compile(r'^research/'),              # research/ 有自己的四段式口径（research/README.md）
@@ -406,9 +411,12 @@ def check_F(docs, code_text):
                 continue
             for m in test_pat.finditer(line):
                 tests.setdefault(m.group(1), []).append(f'{rel(d)}:{i+1}')
-    miss_s = 0
+    miss_s = hist_s = 0
     for s in sorted(syms):
         if not re.search(r'\b' + re.escape(s) + r'\b', code_text):
+            if s in HISTORICAL_SYMS:
+                hist_s += 1
+                continue
             miss_s += 1
             print(f'  -- nn::{s}   出现于: {", ".join(syms[s][:3])}')
     with open(os.path.join(ROOT, 'CMakeLists.txt'), encoding='utf-8') as f:
@@ -423,7 +431,8 @@ def check_F(docs, code_text):
             continue
         miss_t += 1
         print(f'  -- 测试名 {t}   出现于: {", ".join(tests[t][:3])}')
-    print(f'  [F] nn:: 符号找不到 {miss_s} 个；测试名可行动 {miss_t} 个（历史白名单跳过 {hist_t} 个）\n')
+    print(f'  [F] nn:: 符号找不到 {miss_s} 个；测试名可行动 {miss_t} 个'
+          f'（历史白名单跳过 {hist_t + hist_s} 个）\n')
     return miss_s + miss_t
 
 

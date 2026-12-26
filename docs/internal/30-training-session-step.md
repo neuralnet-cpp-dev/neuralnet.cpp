@@ -58,7 +58,7 @@
 
 “哪些 token 参与 loss”是样本语义，不是 Session 语义。
 
-- `TextSample.loss_mask` 是样本内最终掩码；
+- `TextWindow.loss_mask` 是样本内最终掩码；
 - `TextTrainer` 在切样本时固化文档边界、窗口边界、assistant 区段等规则；
 - `TextSampleBatch.flat_loss_mask` 只携带已计算好的逐位置 mask；
 - Session 不识别 token、doc、assistant 或 CE，只接收 Step 回调给出的有效单位数。
@@ -195,7 +195,7 @@ GPU 录制期间按铁律 6 管理张量生命周期：Session 的 pending loss�
   - global normalization 与手工构造的单批结果一致；
   - 错误/hook 中止后累积状态不被静默复用；
   - move 后 optimizer TensorRef 与累积状态有效。
-- `TextSample` / `TextSampleBatch`：
+- `TextWindow` / `TextSampleBatch`：
   - mask 在 Sample 中确定，batch 逐位携带；
   - 不同 micro 有效 token 数不等时，梯度等于全 global batch 一次 backward。
 
