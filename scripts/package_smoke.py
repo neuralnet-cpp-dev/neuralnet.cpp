@@ -30,6 +30,8 @@ def run(bin_dir: Path, gpu: bool = False, legacy_model: Path | None = None) -> N
     env.pop("VULKAN_SDK", None)
     with tempfile.TemporaryDirectory(prefix="nn-package-smoke-") as td:
         cwd = Path(td)
+        cache = cwd / "kernels.nnk"
+        env["NN_KERNEL_CACHE_PATH"] = str(cache)
 
         def invoke(name: str, *args: str) -> None:
             exe = bin_dir / (name + suffix)
@@ -91,6 +93,8 @@ def run(bin_dir: Path, gpu: bool = False, legacy_model: Path | None = None) -> N
             # dynamic kernel generator, not merely loader startup.
             invoke("text_train", *recipe, "--gpu")
             invoke("text_infer", "--model", "fresh.nnmodel", *infer, "--gpu")
+            if not cache.is_file() or cache.stat().st_size == 0:
+                raise RuntimeError("GPU smoke did not create a fresh JIT cache")
 
 
 if __name__ == "__main__":
