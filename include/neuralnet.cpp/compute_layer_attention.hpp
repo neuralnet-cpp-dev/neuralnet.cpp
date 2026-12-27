@@ -1034,8 +1034,12 @@ protected:
     std::vector<std::size_t> local_docs_;
     [[nodiscard]] bool use_tiles_(std::size_t seq) const noexcept
     {
-        // For short/wide windows a single fused fold avoids tile dispatch overhead.
-        return seq_len_ && seq >= 64 && context_.capacity(seq) <= seq / 2;
+        // Full fused fold avoids the host-side tile construction/dispatch cliff
+        // on short sequences. At seq=512 the old half-window crossover (255/256 vs
+        // 257) was measured to be much slower at the same masking semantics.
+        // Retain the windowed tile path for long sequences, where the sparse
+        // union of visible keys can reduce work. Do not change decode capacity.
+        return seq_len_ && seq > 512 && context_.capacity(seq) <= seq / 2;
     }
     bool dense_slots_ = false;
     mutable ContextDecodePlan decode_plan_cache_;

@@ -21,6 +21,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 import nn.cli;
 import nn.core;
@@ -467,9 +468,14 @@ int main(int argc, char* argv[])
     }
 
     // A gradient on the last token cannot flow through masked keys or across samples.
-    for (const std::size_t length : {8u, 65u})
+    // Include the old half-window dispatch boundary at T=512, plus a longer
+    // sequence that still takes the Full tiled path. Exercise the exact mask
+    // on both sides of the old cliff rather than assuming performance means correctness.
+    const std::vector<std::pair<std::size_t, nn::ContextPolicy>> context_cases = {
+        {8, {3, 1, 5, true}}, {65, {3, 1, 5, true}},
+        {512, {255}}, {512, {256}}, {512, {257}}, {513, {3, 1, 5, true}}};
+    for (const auto& [length, policy] : context_cases)
     {
-        const nn::ContextPolicy policy{3, 1, 5, true};
         nn::CausalSelfAttention full(d_model, num_heads, length, length, PosEncodingType::RoPE,
                                      false, NormType::LayerNorm, 0, nn::WeightQuant::None, false,
                                      false, policy);
@@ -477,6 +483,8 @@ int main(int argc, char* argv[])
                                        policy);
         for (nn::DecoderAttention* layer : std::vector<nn::DecoderAttention*>{&full, &linear})
         {
+            // RLA is not changed by the Full tile dispatch adjustment.
+            if (length >= 512 && layer == &linear) continue;
             EX_EXIT(layer->init(eng), 1, "context grad init");
             Matrix x(d_model, 2 * length), dy(d_model, 2 * length);
             std::vector<std::size_t> docs(2 * length, 1);
@@ -510,7 +518,8 @@ int main(int argc, char* argv[])
                 }
             check(isolated && magnitude > 0,
                   std::string(layer->layer_name()) +
-                      " context gradient isolation seq=" + std::to_string(length));
+                      " context gradient isolation seq=" + std::to_string(length) +
+                      " window=" + std::to_string(policy.window));
         }
     }
 
