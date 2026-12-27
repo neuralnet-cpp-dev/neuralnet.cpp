@@ -37,6 +37,12 @@ class MemoryEstimateTest(unittest.TestCase):
         self.assertLess(self.budget(cla_group=2)["params"], a["params"])
         self.assertGreater(self.budget(activation="swiglu")["params"], a["params"])
 
+    def test_web_offload_field(self):
+        actual = self.budget(activation_offload_var=True)
+        self.assertEqual(actual, self.budget(activation_offload=True))
+        self.assertLess(actual["retained"], self.budget(activation_offload_var=False)["retained"])
+        self.assertEqual(self.budget(activation_offload_var=False, activation_offload=True), self.budget())
+
     def test_missing_dataset(self):
         self.assertTrue(self.budget(text_file="no-such-dataset.nndataset")["assumed"])
 

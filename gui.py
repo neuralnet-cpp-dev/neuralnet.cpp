@@ -287,7 +287,7 @@ CKPT_RESUME_FORBIDDEN_KEYS = frozenset({
     "f16", "t1_58",
     "precision_param", "precision_compute", "precision_stable", "precision_optimizer",
     "lr_schedule", "warmup_epochs", "warmup_steps", "min_lr", "lr_per_epoch",
-    "max_norm", "positional_encoding", "activation", "norm_type", "cla_group",
+    "max_norm", "positional_encoding", "activation", "norm", "cla_group",
     "arch_layout", "model",  # legacy CLI alias remains forbidden on checkpoint resume
 })
 
@@ -2440,7 +2440,7 @@ class GptTrainTab(PageBase):
             _save("save_path", "模型保存到", "gpt_model.nnmodel", arg="save",
                   filetypes=[("模型文件", "*.nnmodel")],
                   hint="训练结束写出的推理模型；训练中按 save_interval 写 .nnckpt 断点。"),
-            _i("epochs", "训练轮数", "10", skip_zero=True,
+            _i("epochs", "训练轮数", "10",
                hint="整个数据集过几遍；0 = 不限（配合最大步数）。"),
             _i("batch_size", "理论 global batch", "32", skip_zero=True,
                hint="一次 optimizer update 覆盖的样本数；实际按 accum_steps 拆成多个 micro-batch。"),

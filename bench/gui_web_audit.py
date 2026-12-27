@@ -116,7 +116,9 @@ def main() -> int:
         flags = {a for a in argv[1:] if a.startswith("--")}
         help_cache.setdefault(spec.exe, cli_flags(spec.exe))
         unknown = sorted(flags - help_cache[spec.exe]) if help_cache[spec.exe] else []
-        check(not unknown, f"{key:18s} {spec.exe:17s} flags={len(flags)} 未声明={unknown or '无'}",
+        check(bool(help_cache[spec.exe]) and not unknown,
+              f"{key:18s} {spec.exe:17s} flags={len(flags)} 未声明={unknown or '无'}"
+              f"{'（--help 无有效输出）' if not help_cache[spec.exe] else ''}",
               bad)
 
     # ── [3] 键集合与旧 GUI 一致 ──
@@ -145,7 +147,7 @@ def main() -> int:
         check(False, "头文件里找不到 kForbiddenResumeFlags", bad)
     else:
         cli_set = set(re.findall(r'"(--[a-z0-9_\-]+)"', m.group(1)))
-        override = {"norm_type": "--norm", "t1_58": "--t1_58"}
+        override = {"t1_58": "--t1_58"}
         ours = {override.get(k, "--" + k.replace("_", "-"))
                 for k in S.CKPT_RESUME_FORBIDDEN_KEYS}
         check(ours == cli_set, f"禁列 {len(ours)} 项 ↔ CLI {len(cli_set)} 项"

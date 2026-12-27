@@ -289,16 +289,29 @@ jobs:
 
     - name: Package binaries (Windows)
       if: runner.os == 'Windows'
+      shell: pwsh
       run: |
-        7z a ${{github.workspace}}/build/${{ matrix.archive-name }} `
-          ${{github.workspace}}/build/mnist_train.exe `
-          ${{github.workspace}}/build/mnist_infer.exe `
-          ${{github.workspace}}/build/text_train.exe `
-          ${{github.workspace}}/build/text_infer.exe `
-          ${{github.workspace}}/build/tokenizer_train.exe `
-          ${{github.workspace}}/build/tokenizer_infer.exe `
-          ${{github.workspace}}/build/dataset_gen.exe `
-          ${{github.workspace}}/build/dataset_convert.exe
+        $stage = "${{github.workspace}}/build/package-stage"
+        $archive = "${{github.workspace}}/build/${{ matrix.archive-name }}"
+        cmake --install "${{github.workspace}}/build" --config "${{env.BUILD_TYPE}}" --prefix $stage
+        if ($LASTEXITCODE -ne 0) { throw "Install failed" }
+        cmake "-DSTAGE_DIR=$stage" -P scripts/package_windows_runtime.cmake
+        if ($LASTEXITCODE -ne 0) { throw "Runtime closure failed" }
+        Push-Location "$stage/bin"
+        try {
+          7z a $archive *.exe *.dll
+          if ($LASTEXITCODE -ne 0) { throw "Package failed" }
+        } finally { Pop-Location }
+
+    - name: Smoke test extracted Windows archive
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $unpacked = Join-Path $env:RUNNER_TEMP "nn-release-smoke"
+        7z x "${{github.workspace}}/build/${{ matrix.archive-name }}" "-o$unpacked"
+        if ($LASTEXITCODE -ne 0) { throw "Extract failed" }
+        python scripts/package_smoke.py --bin-dir $unpacked
+        if ($LASTEXITCODE -ne 0) { throw "Packaged binaries failed smoke test" }
 
     # 将 7z 包上传为 artifact，供 release job 使用
     - name: Upload build artifacts
@@ -336,6 +349,10 @@ jobs:
       run: python3 scripts/check_env_vars.py
     - name: doc_audit
       run: python3 scripts/doc_audit.py
+    - name: Training package safety and memory estimation
+      run: |
+        python3 bench/train_pkg_test.py
+        python3 bench/memory_estimate_test.py
 
   # ══════════════════════════════════════════════════════════════════════
   # engine 子模块独立构建 + ctest（CPU-only 稳定口径）

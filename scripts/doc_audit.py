@@ -421,10 +421,10 @@ def check_F(docs, code_text):
             print(f'  -- nn::{s}   出现于: {", ".join(syms[s][:3])}')
     with open(os.path.join(ROOT, 'CMakeLists.txt'), encoding='utf-8') as f:
         cm = f.read()
-    real_src = {os.path.basename(p) for p in walk({'.cpp'})}
+    real_src = {os.path.splitext(os.path.basename(p))[0] for p in walk({'.cpp', '.py', '.mjs'})}
     miss_t = hist_t = 0
     for t in sorted(tests):
-        if t + '.cpp' in real_src or t in cm:
+        if t in real_src or t in cm:
             continue
         if t in HISTORICAL_TESTS:
             hist_t += 1

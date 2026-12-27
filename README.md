@@ -24,10 +24,14 @@
 ## 🚀 快速开始
 
 ```bash
-git clone git@github.com:neuralnet-cpp-dev/neuralnet.cpp.git
+git -c url.https://github.com/.insteadOf=git@github.com: clone --recurse-submodules https://github.com/neuralnet-cpp-dev/neuralnet.cpp.git
 cd neuralnet.cpp
 cmake --preset dev && cmake --build --preset dev        # 需要 CMake ≥3.30 + Ninja + GNU 驱动 Clang
 ```
+
+Windows 二进制压缩包须整体解压（EXE 与同目录的引擎 / JIT DLL 不可拆开）；运行需要
+Windows x64、Microsoft Visual C++ x64 Redistributable 与 Vulkan loader（GPU 用户通常随显卡驱动安装）。
+无需安装构建用 Vulkan SDK 即可运行已打包的 JIT 算子生成器。
 
 训练你的第一个模型（MNIST，默认数据目录 `datasets/mnist_data/`）：
 

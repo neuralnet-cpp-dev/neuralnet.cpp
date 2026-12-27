@@ -31,6 +31,7 @@
 
 | 版本 | 主题 |
 |---|---|
+| [v1.19.0](v1.19.0.md) | **正式版**：流式数据集加载（kvrec 映射 + 异步预取 + 身份 sha256 延后）+ 本地 Web UI（`gui_web/`）+ 注意力反向 fold v3（去 O(seq²) 物化）+ CLA 跨层 KV 共享与自定义逐层排布 + 混合注意力（`--arch-layout` 混排 rla + 逐层上下文策略：滑窗 / Attention Sink / 周期锚点）+ 训练显存估算工具；无格式变更、无破坏性 API 变更 |
 | [v1.19.0-pre2](v1.19.0-pre2.md) | **预览版**：流式加载 P2 收尾——`--data-mode` / `--prefetch-lookahead` 接线（取数后端进配方）+ 数据集身份 `sha256` 移出启动路径（后台线程 + 首写断点时取结果）+ 取数后端×预取开关的逐位门禁；纯新增、无破坏性变更 |
 | [v1.19.0-pre1](v1.19.0-pre1.md) | **预览版**：流式数据集加载（映射 + 索引反演 + 异步预取）+ 本地 Web UI（`gui_web/`）+ 注意力反向 fold v3（去物化）+ CLA 跨层 KV 共享与自定义逐层排布 + GUI 架构编辑器；无格式变更，一处模块导出改名（`TextSample` → `TextWindow`） |
 | [v1.18.0](v1.18.0.md) | **端到端训练性能**：e2e 109→≈65–67 ms/step（对 torch 2.03×→≈1.22×）+ 池保留/龄期、去重复 zero_grad、LN 双 kernel、f16 typed JIT、offload f16；**含破坏性变更**：`parse_precision` 改名、`param_*_to_blob` 下沉 detail、offload 字节偏移+Precision、`nn_core` include 收敛 |

@@ -170,7 +170,7 @@ CKPT_RESUME_FORBIDDEN_KEYS = frozenset({
     "f16", "t1_58",
     "precision_param", "precision_compute", "precision_stable", "precision_optimizer",
     "lr_schedule", "warmup_epochs", "warmup_steps", "min_lr", "lr_per_epoch",
-    "max_norm", "positional_encoding", "activation", "norm_type", "cla_group",
+    "max_norm", "positional_encoding", "activation", "norm", "cla_group",
     "arch_layout", "model",  # legacy CLI alias remains forbidden on checkpoint resume
 })
 
@@ -240,6 +240,8 @@ def cli_help_text(exe_name: str) -> str:
                               errors="replace", timeout=15,
                               env=child_env_for(str(exe)))
     except (OSError, subprocess.SubprocessError, ImportError):
+        return ""
+    if proc.returncode != 0:
         return ""
     return (proc.stdout or "") + (proc.stderr or "")
 
@@ -456,7 +458,7 @@ TEXT_TRAIN_FIELDS: Tuple[Field, ...] = (
       hint="只对旧式 .bin 断点有意义；.nnckpt 由状态段自带。"),
     I("resume_step", "续训起始 step", "0", skip_zero=True, domain="io", advanced=True,
       hint="同上。"),
-    I("epochs", "训练轮数", "10", skip_zero=True, domain="io",
+    I("epochs", "训练轮数", "10", domain="io",
       hint="整个数据集过几遍；0 = 不限（配合最大步数）。"),
     I("max_steps", "最大训练步数 (0=不限)", "0", skip_zero=True, domain="io",
       hint="调试用：跑固定步数就停。一步 = 一次 optimizer update。"),

@@ -165,6 +165,10 @@ CASES.append(("text_train", GptTrainController(), dict(
        "lr_per_epoch": "0.001"})))
 CASES.append(("text_train", GptTrainController(), dict(
     model="gpt", text_file="t.txt", f16=True, max_steps=5)))
+CASES.append(("text_train", GptTrainController(), dict(
+    arch_layout="own:0@4:1:0,share@8", positional_encoding="rope",
+    data_mode="mapped", prefetch_lookahead=2)))
+CASES.append(("text_train", GptTrainController(), dict(cla_group=2)))
 CASES.append(("text_infer", GptInferController(), dict(
     model="g.bin", vocab="v.json", prompt="hello", max_tokens=200,
     temperature=1.0, top_k=40, top_p=0.9, repeat_penalty=1.2,
@@ -490,7 +494,7 @@ def audit_ckpt_resume_filter() -> int:
 
     # 例外（其余 = 键名去 `--` 再把 `_` 换成 `-`）：两个字段有 arg= 覆盖；
     # `--t1_58` 的flag 本身带下划线（保留下划线是 CLI 的既有拼写）。
-    arg_overrides = {"norm_type": "--norm", "t1_58": "--t1_58"}
+    arg_overrides = {"t1_58": "--t1_58"}
     gui_flags = {arg_overrides.get(k, "--" + k.replace("_", "-"))
                  for k in gui.CKPT_RESUME_FORBIDDEN_KEYS}
     bad = 0

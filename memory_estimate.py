@@ -135,7 +135,7 @@ def estimate(values):
     hidden = f * (2 if str(values.get("activation", "")).lower() in ("swiglu", "relu2", "relu2glu") else 1)
     tokens = seq * (batch // accum)
     checkpoint = num("checkpoint_every", 0)
-    offload = bool(values.get("activation_offload"))
+    offload = bool(values.get("activation_offload_var", values.get("activation_offload", False)))
     params = 2 * d * v + v + norm
     if values.get("positional_encoding", "learned") == "learned":
         params += d * seq
