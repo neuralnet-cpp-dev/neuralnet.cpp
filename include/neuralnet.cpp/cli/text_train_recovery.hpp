@@ -188,6 +188,16 @@ adopt_resume_state(TrainConfig& cfg, std::ostream& out, std::ostream& err)
                 (s.dataset.num_samples + s.recipe.batch_size - 1) / s.recipe.batch_size;
     }
     cfg.stride = static_cast<std::size_t>(s.stride);
+    if (s.sampler_version != 0)
+    {
+        cfg.shuffle_seed = s.shuffle_seed;
+    }
+    else
+    {
+        // 旧状态没有实际种子，历史顺序无法重建，不得声称逐位续训。
+        err << "[警告] 旧断点未记录实际采样种子，无法复现历史取样顺序；"
+               "本次使用新种子（后续新断点将保存它）。\n";
+    }
     cfg.lr_per_epoch.clear();
     cfg.lr_per_epoch.reserve(s.recipe.lr_per_epoch.size());
     for (double v : s.recipe.lr_per_epoch)

@@ -179,6 +179,8 @@ make_text_train_state(const TextTrainConfig& cfg, const DatasetIdentity& identit
     s.recipe.batch_size_is_global = true;
     s.recipe.accum_steps = static_cast<std::uint64_t>(cfg.accum_steps);
     s.stride = static_cast<std::uint64_t>(cfg.stride);
+    s.shuffle_seed = cfg.shuffle_seed;
+    s.sampler_version = cfg.shuffle_seed == 0 ? 0 : TEXT_SAMPLER_VERSION;
     s.recipe.lr_per_epoch.clear();
     s.recipe.lr_per_epoch.reserve(cfg.lr_per_epoch.size());
     for (Scalar v : cfg.lr_per_epoch)
@@ -410,6 +412,15 @@ private:
         id.steps_per_epoch = steps;
         id.loss_scope = train.loss_scope();
 
+        // 新训练只采种一次，配置、数据源与每次断点状态共用该实际种子。
+        if (cfg.shuffle_seed == 0)
+        {
+            std::random_device rd;
+            const auto hi = static_cast<std::uint64_t>(rd());
+            const auto lo = static_cast<std::uint64_t>(rd());
+            cfg.shuffle_seed = (hi << 32) | lo;
+            if (cfg.shuffle_seed == 0) cfg.shuffle_seed = 1;
+        }
         return TextTrainer(std::move(session), std::move(train), std::move(test),
                            std::move(tokenizer), std::move(cfg), std::move(hooks), std::move(id),
                            steps, micro_batch_size);
@@ -430,13 +441,6 @@ private:
     void mem_mark(const char* tag) const
     {
         if (hooks_.on_phase) hooks_.on_phase(tag);
-    }
-
-    // 每 epoch shuffle 的种子：配方显式给出即可复现，否则每进程从 random_device 取。
-    [[nodiscard]] std::uint64_t shuffle_seed_() const
-    {
-        if (cfg_.shuffle_seed != 0) return cfg_.shuffle_seed;
-        return static_cast<std::uint64_t>(std::random_device{}());
     }
 
     // ── 一次 fit 的可变运行态：取批 / micro 切分 / loss 回读 / epoch 汇总 ────
@@ -608,7 +612,9 @@ inline exstl::Result<TextTrainer::FitState::MicroResult> TextTrainer::FitState::
     options.lr = req.lr;
     options.clip_grad_norm = owner.cfg_.max_norm;
     options.normalization_units = normalization_units;
-    options.force_update = (micro_index + 1 == micro_count) || req.is_final_step;
+    // max_steps 限制的是 optimizer update 数，而不是 micro-batch 数。
+    // 即使是本次运行最后一步，也必须消费完本次 global batch；仅末 micro 收尾。
+    options.force_update = (micro_index + 1 == micro_count);
     if (owner.hooks_.on_probe_check)
     {
         options.before_update = [this, &req]() -> exstl::Result<bool>
@@ -711,8 +717,9 @@ inline exstl::Result<UpdateOutcome> TextTrainer::FitState::do_update(const Updat
             return outcome;
         }
         if (!mr->updated) continue;
+        if (micro + 1 != micro_count)
+            EX_FAIL("TextTrainer::fit: global batch 尚未消费完即更新参数");
         updated = true;
-        break;
     }
     if (!updated) EX_FAIL("TextTrainer::fit: global batch 结束时未完成参数更新");
 
@@ -876,11 +883,11 @@ inline exstl::Result<TextTrainReport> TextTrainer::fit()
     // 保证"日志/断点配方里的 lr"和优化器实际 lr 从第一步起就同源。
     session_.set_lr(cfg_.lr);
 
-    // ── 数据源：样本表 + 每 epoch shuffle（单流语义，见 IndexedBatchSource）──
+    // ── 数据源：样本表 + 每 epoch 版本化确定 shuffle（见 IndexedBatchSource）──
     // 装配回调只产出归一化单位（有效 token）；真正的 batch 装配在 do_update
     // 里按 micro 子跨度做（global batch 的 micro 切分是文本域语义）。
     EX_TRY(source_r, IndexedBatchSource::create(
-                         train_.sample_count(), cfg_.batch_size, shuffle_seed_(),
+                         train_.sample_count(), cfg_.batch_size, cfg_.shuffle_seed,
                          [this](std::span<const std::size_t> ix)
                              -> exstl::Result<std::pair<std::any, std::size_t>>
                          {

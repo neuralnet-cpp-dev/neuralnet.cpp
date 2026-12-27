@@ -52,7 +52,7 @@ struct UpdateRequest
     std::uint64_t global_step = 0;      // 绝对步号 = epoch·steps_per_epoch + step
                                         //（跨续训累计，与 step 级调度同定义）
     Scalar lr = 0;                      // 本步学习率（driver 按 schedule 算好）
-    bool is_final_step = false;         // 达到 max_steps：域需 force_update 收尾
+    bool is_final_step = false;         // 完整执行本次 update 后停止（不是提前结束微批）
     std::size_t steps_per_epoch = 0;    // 0 = 无固定 epoch（步进驱动）
 };
 

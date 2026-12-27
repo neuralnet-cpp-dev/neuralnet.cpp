@@ -47,6 +47,7 @@
 #include <exstl/errors.hpp>           // exstl::Result / EX_FAIL / EX_TRY
 #include <kvrec/kvrecord.hpp> // kvrec::KeyValueRecord
 #include <neuralnet.cpp/precision.hpp>             // nn::Precision / nn::PrecisionProfile
+#include "sample_order.hpp"
 
 namespace nn
 {
@@ -181,10 +182,14 @@ public:
 
     std::uint64_t stride = 0;   // 滑动窗口步长（0 = 等于 seq_len）
     DatasetIdentity dataset;    // 数据集身份（续训门禁的数据源）
+    std::uint64_t shuffle_seed = 0;     // 实际使用的种子，非 0
+    std::uint64_t sampler_version = 0;  // 0 = 旧断点未记录取样器
 
     void write_extra_kv(KeyValueRecord& kv) const override
     {
         kv.set("stride", stride);
+        kv.set("shuffle_seed", shuffle_seed);
+        kv.set("sampler_version", sampler_version);
         kv.set("dataset_path", dataset.path);
         kv.set("dataset_sha256", dataset.sha256);
         kv.set("dataset_tokens", dataset.num_tokens);
@@ -198,6 +203,12 @@ public:
     {
         std::uint64_t u = 0;
         if (kv.get("stride", u)) stride = u;
+        if (kv.get("shuffle_seed", u)) shuffle_seed = u;
+        if (kv.get("sampler_version", u)) sampler_version = u;
+        if (sampler_version != 0 && sampler_version != TEXT_SAMPLER_VERSION)
+            EX_FAIL("未知的文本采样器版本: " + std::to_string(sampler_version));
+        if ((sampler_version != 0) != (shuffle_seed != 0))
+            EX_FAIL("文本采样器版本与 shuffle_seed 状态不完整");
         if (!kv.get("dataset_path", dataset.path)) dataset.path.clear();
         if (!kv.get("dataset_sha256", dataset.sha256)) dataset.sha256.clear();
         if (kv.get("dataset_tokens", u)) dataset.num_tokens = u;
@@ -222,6 +233,9 @@ public:
         const std::string why = dataset_mismatch_reason(dataset, ts->dataset);
         if (!why.empty())
             EX_FAIL("续训交叉校验: 数据集身份不一致（内容身份变了 ⇒ 续训不存在正确语义）:\n" + why);
+        if (sampler_version != 0 &&
+            (sampler_version != ts->sampler_version || shuffle_seed != ts->shuffle_seed))
+            EX_FAIL("续训交叉校验: 文本采样器版本或种子不一致");
         if (stride != ts->stride)
             EX_FAIL("续训交叉校验: 滑窗 stride 不一致（" + std::to_string(stride) + " vs " +
                     std::to_string(ts->stride) + "）");

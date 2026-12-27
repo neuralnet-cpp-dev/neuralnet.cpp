@@ -115,10 +115,10 @@ void test_windowing_and_samples()
     if (!set_r) return;
     const nn::TextSampleSet& set = *set_r;
 
-    // [1] 切窗：偏移 = 0,2,4,6,8（9 token / stride 2）⇒ 5 个样本
-    CHECK(set.sample_count() == 5, "样本数 = ceil(token 数 / stride)");
-    CHECK(set.steps_per_epoch(2) == 3, "step = ceil(样本数 / global_batch_size)（派生）");
-    CHECK(set.steps_per_epoch(5) == 1, "batch = 样本数 ⇒ 1 步");
+    // [1] 切窗：偏移 = 0,2,4,6（9 token / stride 2），排除单 token 尾窗
+    CHECK(set.sample_count() == 4, "样本数 = ceil((token 数 - 1) / stride)");
+    CHECK(set.steps_per_epoch(2) == 2, "step = ceil(样本数 / global_batch_size)（派生）");
+    CHECK(set.steps_per_epoch(4) == 1, "batch = 样本数 ⇒ 1 步");
     CHECK(set.steps_per_epoch(0) == 0, "batch_size=0 ⇒ 0（调用方负责拒绝）");
     CHECK(set.stride() == 2 && set.seq_len() == 4, "窗口参数回显");
     CHECK(set.token_count() == 9 && set.doc_count() == 3, "元数据回显");
@@ -140,37 +140,38 @@ void test_windowing_and_samples()
 
     // [3] batch 装配（逐位约定）
     {
-        const std::vector<std::size_t> idx{3, 4};
+        const std::vector<std::size_t> idx{2, 3};
         nn::TextSampleBatch batch;
         auto vr = set.make_batch(idx, batch);
         auto units_r = set.valid_target_count(idx);
-        CHECK(vr && *vr == 2, "make_batch 返回本批参与 loss 的位置数");
-        CHECK(units_r && *units_r == 2, "valid_target_count 与 batch 的 loss 有效单位一致");
+        CHECK(vr && *vr == 5, "make_batch 返回本批参与 loss 的位置数");
+        CHECK(units_r && *units_r == 5, "valid_target_count 与 batch 的 loss 有效单位一致");
         CHECK(batch.batch == 2 && batch.seq_len == 4, "batch 形状");
-        CHECK(batch.valid_tokens == 2, "valid_tokens");
+        CHECK(batch.valid_tokens == 5, "valid_tokens");
         // input: (seq_len, batch) 列 = 样本
         const auto in = batch.input.span();
-        // b=0: [7,8,9,99]，b=1: [9,99,99,99]
-        CHECK(in[0 * 2 + 0] == 7 && in[1 * 2 + 0] == 8 && in[2 * 2 + 0] == 9 && in[3 * 2 + 0] == 99,
+        // b=0: [5,6,7,8]，b=1: [7,8,9,99]
+        CHECK(in[0 * 2 + 0] == 5 && in[1 * 2 + 0] == 6 && in[2 * 2 + 0] == 7 && in[3 * 2 + 0] == 8,
               "input 列为样本、行 = 窗口内位置、末尾 PAD");
-        CHECK(in[0 * 2 + 1] == 9 && in[1 * 2 + 1] == 99, "末窗 PAD");
+        CHECK(in[0 * 2 + 1] == 7 && in[3 * 2 + 1] == 99, "末窗 PAD");
         // 扁平目标/掩码：batch-major i = b*seq+t，目标 = 下一 token
-        const std::vector<std::size_t> exp_targets{8, 9, 99, 99, 99, 99, 99, 99};
-        const std::vector<nn::Scalar> exp_mask{1, 1, 0, 0, 0, 0, 0, 0};
+        const std::vector<std::size_t> exp_targets{6, 7, 8, 99, 8, 9, 99, 99};
+        const std::vector<nn::Scalar> exp_mask{1, 1, 1, 0, 1, 1, 0, 0};
         CHECK(batch.flat_targets == exp_targets, "flat_targets = 目标下一 token（batch-major）");
         CHECK(batch.flat_mask == exp_mask, "flat_mask 仅真实目标位置参与 loss");
-        const std::vector<std::size_t> exp_docs{2, 2, 3, 0, 3, 0, 0, 0};
+        const std::vector<std::size_t> exp_docs{1, 2, 2, 2, 2, 2, 3, 0};
         CHECK(batch.doc_ids == exp_docs, "doc_ids（batch-major；PAD=0）");
     }
 
-    // 末批（样本数 5、batch 2 ⇒ 最后一批 1 个）可正常装配
+    // 短末窗仍可装配，但单 token 无目标末窗不属于样本网格
     {
-        const std::vector<std::size_t> idx{4};
+        const std::vector<std::size_t> idx{3};
         nn::TextSampleBatch batch;
         const auto vr = set.make_batch(idx, batch);
         const auto units_r = set.valid_target_count(idx);
-        CHECK(vr && *vr == 0, "单 token 末窗：无目标 ⇒ 0 个有效位置");
-        CHECK(units_r && *units_r == 0, "valid_target_count：末窗无目标 ⇒ 0");
+        CHECK(vr && *vr == 2, "短末窗有 2 个目标");
+        CHECK(units_r && *units_r == 2, "valid_target_count：短末窗仍然参与训练");
+        CHECK(!set.sample(4), "单 token 无目标尾窗被排除");
         CHECK(batch.batch == 1 && batch.flat_targets.size() == 4, "末批可不满");
     }
 
@@ -189,7 +190,7 @@ void test_windowing_and_samples()
         auto bad =
             nn::TextSampleSet::create(ds, nn::DatasetSubset::Test, nn::TextWindowConfig{4, 0, 99});
         CHECK(bad, "有 test 子集 ⇒ create(Test) 成功");
-        if (bad) CHECK(bad->sample_count() == 2, "test 样本数 = ceil(5/4)");
+        if (bad) CHECK(bad->sample_count() == 1, "test 单 token 尾窗被排除");
     }
 
     std::error_code ec;

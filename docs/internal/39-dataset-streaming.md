@@ -175,7 +175,7 @@ public:
 | 现状 | 目标 |
 |------|------|
 | 持有 `TextCorpus corpus_` | 持有 `std::shared_ptr<const DatasetCore>` + 一个 `TextCorpusView`（自包含，不依赖 `Dataset` 对象存活） |
-| `offsets_`（8 B/样本全量） | 派生式：`offset = i * stride`（`sample_count = ceil(token_count/stride)`） |
+| `offsets_`（8 B/样本全量） | 派生式：`offset = i * stride`（`sample_count = ceil((token_count-1)/stride)，token_count < 2 时为 0`） |
 | `sample(i)` 返回 span 视图 | 返回**拥有型**窗口（`tokens` / `loss_mask` / doc 段），供检查与调试 |
 | `corpus()`（对外泄口） | 删除；改为 O(1) 访问器 `token_count()` / `doc_count()` / `loss_scope()` / `masked_token_count()` |
 | `create(dataset, subset, window)` | 增加可选 `TextCorpusMode` 形参（默认 `Mapped`） |
@@ -289,10 +289,13 @@ public:
 
 1. **batch 内容**：`input` / `flat_targets` / `flat_mask` / `doc_ids` / `valid_tokens` 与今天逐字节相同
    （`Mapped` 与 `Materialized` 两后端互相对拍，且 `Materialized` 与今天实现等价）。
-2. **取样**：`IndexedBatchSource` 的每 epoch 洗牌、单 RNG 流语义、末批不满、`step = ceil(样本数/global_batch)`。
+2. **取样**：`IndexedBatchSource` 的每 epoch 洗牌、版本化的 (seed, epoch) 确定性语义、末批不满、`step = ceil(样本数/global_batch)`。
+   采样器 v1 使用实际 seed 与 epoch 独立初始化随机数流，显式 Fisher–Yates 消除标准库洗牌差异；
+   断点保存 seed / sampler_version，计数器保存下一步位置。历史断点缺种子无法复现旧顺序，CLI 会提示。
+   单 token 尾窗无移位目标，自样本网格排除；旧断点若网格改变仍按身份门禁拒绝续训。
 3. **`load_text` 输出**：`(token_flow, doc_ids, loss_mask)` 逐字节不变（只是变快）。
 4. **打印与错误文案**：启动信息、epoch 汇总、测试评估的顺序与文案不变。
-5. **数据集身份字段**：`DatasetIdentity` 的字段集合与 `sha256` 定义（整文件）不变 ⇒ 旧断点仍可续训。
+5. **数据集身份字段**：`DatasetIdentity` 的字段集合与 `sha256` 定义（整文件）不变。旧断点仅在身份和网格一致时允许续训。
 
 ## 8. 分期与改动清单（✅ = 已实施）
 

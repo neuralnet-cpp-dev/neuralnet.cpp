@@ -4,7 +4,7 @@
 //   [1] epoch×step 循环：步数、epoch 边界、global_step 递增
 //   [2] lr 接线：cosine（epoch 级）与 step_cosine（step 级）逐 lr 正确
 //   [3] 断点节奏：epoch 边界 + save_interval 触发 on_checkpoint，计数器归一化
-//   [4] --max-steps 提前停（is_final_step 标记 + force 收尾）
+//   [4] --max-steps 提前停（is_final_step 标记，完成本次 update 后退出）
 //   [5] --stop-after-epoch 存档退出
 //   [6] 探针中止 → abort_code=9，停止推进
 //   [7] 步进驱动（steps_per_epoch=nullopt）：跑满 max_steps

@@ -137,11 +137,13 @@ public:
     ~TextSampleSet() = default;
 
     // ── 样本概念 ────────────────────────────────────────────────────────
-    // 样本数 = ceil(token 数 / stride)（派生量；不物化偏移表）
+    // 起点必须至少留两个 token（输入 + 真实移位目标）。
+    // 样本数 = ceil((token 数 - 1) / stride)，不扫描 loss mask/不物化偏移表。
     [[nodiscard]] std::size_t sample_count() const noexcept
     {
         const std::size_t total = token_count();
-        return (total + stride_ - 1) / stride_;
+        if (total < 2 || cfg_.seq_len < 2 || stride_ == 0) return 0;
+        return 1 + (total - 2) / stride_;
     }
 
     // optimizer update 数 = ceil(样本数 / global_batch_size)（派生量）。

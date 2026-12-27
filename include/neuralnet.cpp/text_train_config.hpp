@@ -62,8 +62,8 @@ struct TextTrainConfig
     std::size_t log_interval = 50;
     std::size_t save_interval = 100;
     bool grad_log = false;
-    // 每 epoch shuffle 的种子；0 = 每进程从 random_device 取（默认，不可复现），
-    // 非 0 = 固定种子（同种子同数据 ⇒ 同 batch 顺序，用于可复现实验/单测）。
+    // 每 epoch shuffle 的种子；0 = 新训练构造时随机生成一次并写入断点。
+    // 非 0 = 固定种子（同种子同数据同 epoch ⇒ 同 batch 顺序）。
     std::uint64_t shuffle_seed = 0;
 
     // ── 训练期配方（也写进断点状态段，续训时是权威）──────────────────────

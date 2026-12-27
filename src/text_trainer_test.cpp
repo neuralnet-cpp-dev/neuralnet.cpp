@@ -183,7 +183,7 @@ void test_fit_end_to_end(const std::string& dir)
 
     const std::size_t samples = trainer.sample_count();
     const std::size_t steps = trainer.steps_per_epoch();
-    CHECK(samples == (tokens + 7) / 8, "样本数 = ceil(tokens / stride)");
+    CHECK(samples == (tokens > 1 ? 1 + (tokens - 2) / 8 : 0), "样本数排除单 token 尾窗");
     CHECK(steps == (samples + 1) / 2, "step = ceil(样本数 / batch_size)");
     CHECK(trainer.dataset_identity().num_samples == samples, "身份 num_samples");
     CHECK(trainer.dataset_identity().steps_per_epoch == steps, "身份 steps_per_epoch");
@@ -417,6 +417,9 @@ void test_checkpoint_hook(const std::string& dir)
     CHECK(st.optimizer_step == trainer_r->session().optimizer().state_step(),
           "状态含 Adam 的 t（优化器权威 t，issue #42）");
     CHECK(st.stride == cfg.stride, "状态含 stride（文本域扩展）");
+    CHECK(st.shuffle_seed != 0 && st.sampler_version == 1, "断点保存实际种子与版本");
+    CHECK(std::all_of(states.begin(), states.end(), [&](const nn::TextTrainState& x)
+                      { return x.shuffle_seed == st.shuffle_seed; }), "同一训练的所有断点共享种子");
 
     // 落盘状态可被 peek/load 读回（与 CLI 断点同一文件格式）
     auto peeked = nn::peek_train_state(ckpt);
@@ -431,6 +434,8 @@ void test_checkpoint_hook(const std::string& dir)
             CHECK(pts->dataset.num_samples == st.dataset.num_samples, "样本数往返");
             CHECK(pts->optimizer_step == st.optimizer_step, "优化器 t 往返");
             CHECK(pts->stride == st.stride, "stride 往返");
+            CHECK(pts->shuffle_seed == st.shuffle_seed && pts->sampler_version == st.sampler_version,
+                  "采样器状态往返");
         }
     }
 
@@ -578,6 +583,133 @@ void test_loading_backends_bitwise(const std::string& dir)
     }
 }
 
+// 连续运行 vs --max-steps 1 + 磁盘断点续训：用 CLI 的采纳函数恢复实际
+// 种子/配方/游标与优化器。固定初始模型，比较每个微批、第一步权重、最终权重。
+void test_resume_trajectory(const std::string& dir)
+{
+    Fixture f = make_fixture(dir);
+    auto ds = nn::Dataset::open(f.dataset_path);
+    CHECK(ds, "resume trajectory: dataset open");
+    if (!ds) return;
+    const std::string ckpt = dir + "/trajectory.nnckpt";
+    auto batch_hook = [](LoadingRun& run)
+    {
+        return [&run](nn::TrainingSession&, const nn::TextSampleBatch& b, std::size_t)
+        {
+            std::uint64_t h = 1469598103934665603ull;
+            const auto in = b.input.span();
+            h = fnv1a_bytes(h, in.data(), in.size() * sizeof(nn::Scalar));
+            h = fnv1a_vector(h, b.flat_targets);
+            h = fnv1a_vector(h, b.flat_mask);
+            h = fnv1a_vector(h, b.doc_ids);
+            run.batch_hashes.push_back(h);
+        };
+    };
+
+    LoadingRun first;
+    nn::TrainingSession first_session = make_session(f, 1e-2f, 0.0f, 2);
+    nn::TextTrainConfig cfg = default_cfg(first_session);
+    cfg.batch_size = 4;
+    cfg.epochs = 2;
+    cfg.max_steps = 1;
+    cfg.save_interval = 1;
+    cfg.shuffle_seed = 0;
+    first.params_before = snapshot_params(*f.engine, first_session.model());
+    std::ostringstream first_out;
+    nn::TextTrainerHooks first_hooks;
+    first_hooks.out = &first_out;
+    first_hooks.on_batch_ready = batch_hook(first);
+    first_hooks.on_checkpoint = [&](const nn::TextCheckpointRequest& req) -> exstl::Result<void>
+    {
+        std::vector<nn::Tensor> blobs;
+        EX_TRY_CHECK(req.session.optimizer().save_state(blobs));
+        const nn::CheckpointState ck{&req.state, blobs};
+        return nn::save_model(ckpt, req.session.model(), f.spec, "tok-bytes", nn::ModelRole::Checkpoint, ck);
+    };
+    auto t1 = nn::TextTrainer::create(std::move(first_session), *ds, cfg, first_hooks);
+    CHECK(t1, "resume trajectory: first create");
+    if (!t1) return;
+    const auto r1 = t1->fit();
+    CHECK(r1 && r1->steps_executed == 1 && r1->ckpt_failures == 0, "max-steps=1 saves checkpoint");
+    CHECK(first.batch_hashes.size() == 2, "max-steps=1 consumes both micro-batches");
+    if (!r1 || r1->ckpt_failures != 0) return;
+    first.params_after = snapshot_params(*f.engine, t1->session().model());
+
+    // CLI 采纳断点状态：不用从旧进程抄种子。
+    nn::cli::TrainConfig adopted;
+    adopted.resume_path = ckpt;
+    adopted.load_existing = true;
+    std::ostringstream resume_out, resume_err;
+    auto state = nn::cli::adopt_resume_state(adopted, resume_out, resume_err);
+    CHECK(state && state->adopted && adopted.shuffle_seed != 0 &&
+              adopted.shuffle_seed == t1->train_state().shuffle_seed &&
+              adopted.start_epoch == 0 && adopted.start_step == 1,
+          "CLI restores actual seed and update cursor");
+    if (!state || !state->adopted) return;
+
+    // 新引擎、从磁盘载参，按恢复配方和优化器状态接着训练。
+    Fixture resumed{nn::create_cpu_engine(), f.spec, f.dataset_path};
+    auto s2 = make_session(resumed, 1e-2f, 0.0f, 2);
+    CHECK(nn::load_model(ckpt, s2.model(), nullptr, nullptr, nn::WeightLoadIntent::Trainable),
+          "resume trajectory: model loaded");
+    CHECK(nn::cli::load_optimizer_state(*resumed.engine, ckpt, s2.optimizer(), resume_out),
+          "resume trajectory: optimizer loaded");
+    adopted.max_steps = 0;
+    adopted.save_interval = 0;
+    LoadingRun continued;
+    nn::TextTrainerHooks h2;
+    h2.out = &resume_out;
+    h2.on_batch_ready = batch_hook(continued);
+    auto t2 = nn::TextTrainer::create(std::move(s2), *ds, adopted, h2);
+    CHECK(t2, "resume trajectory: resumed create");
+    if (!t2) return;
+    auto r2 = t2->fit();
+    CHECK(r2, "resume trajectory: resumed fit");
+    if (!r2) return;
+    continued.params_after = snapshot_params(*resumed.engine, t2->session().model());
+
+    Fixture baseline{nn::create_cpu_engine(), f.spec, f.dataset_path};
+    auto sb = make_session(baseline, 1e-2f, 0.0f, 2);
+    CHECK(snapshot_params(*baseline.engine, sb.model()) == first.params_before,
+          "resume trajectory: identical initialization");
+    cfg.shuffle_seed = adopted.shuffle_seed;
+    cfg.max_steps = 0;
+    cfg.save_interval = 0;
+    LoadingRun full;
+    std::vector<nn::Scalar> first_full_weights;
+    std::ostringstream full_out;
+    nn::TextTrainerHooks hb;
+    hb.out = &full_out;
+    hb.on_batch_ready = batch_hook(full);
+    hb.on_update = [&](nn::TrainingSession& s, std::size_t epoch, std::size_t step, nn::Scalar)
+    { if (epoch == 0 && step == 0) first_full_weights = snapshot_params(*baseline.engine, s.model()); };
+    auto tb = nn::TextTrainer::create(std::move(sb), *ds, cfg, hb);
+    CHECK(tb, "resume trajectory: baseline create");
+    if (!tb) return;
+    auto rb = tb->fit();
+    CHECK(rb, "resume trajectory: baseline fit");
+    if (!rb) return;
+    CHECK(first_full_weights == first.params_after, "max-steps does not change first update weights");
+    first.batch_hashes.insert(first.batch_hashes.end(), continued.batch_hashes.begin(),
+                              continued.batch_hashes.end());
+    CHECK(first.batch_hashes == full.batch_hashes, "continuous and resumed micro-batch sequence identical");
+    CHECK(continued.params_after == snapshot_params(*baseline.engine, tb->session().model()),
+          "continuous and resumed final weights bit-identical");
+    CHECK(t2->session().optimizer().state_step() == tb->session().optimizer().state_step(),
+          "continuous and resumed optimizer step identical");
+    std::vector<nn::Tensor> moments_a, moments_b;
+    CHECK(t2->session().optimizer().save_state(moments_a), "resumed moments saved");
+    CHECK(tb->session().optimizer().save_state(moments_b), "baseline moments saved");
+    CHECK(moments_a.size() == moments_b.size(), "optimizer blob counts identical");
+    for (std::size_t i = 0; i < std::min(moments_a.size(), moments_b.size()); ++i)
+    {
+        const auto a = download(*resumed.engine, moments_a[i]);
+        const auto b = download(*baseline.engine, moments_b[i]);
+        CHECK(std::equal(a.span().begin(), a.span().end(), b.span().begin(), b.span().end()),
+              "optimizer moments bit-identical");
+    }
+}
+
 // ── [6] 前置条件 ─────────────────────────────────────────────────────────
 void test_preconditions(const std::string& dir)
 {
@@ -658,6 +790,7 @@ int main()
     test_fast_path_sets(d);
     test_checkpoint_hook(d);
     test_loading_backends_bitwise(d);
+    test_resume_trajectory(d);
     test_preconditions(d);
 
     std::filesystem::remove_all(dir);

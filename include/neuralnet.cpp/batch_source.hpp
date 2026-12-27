@@ -32,6 +32,7 @@
 #include <vector>
 
 #include <exstl/errors.hpp>   // exstl::Result / EX_FAIL / EX_TRY
+#include "sample_order.hpp"
 
 namespace nn
 {
@@ -123,14 +124,8 @@ public:
         if (start_step > steps)
             EX_FAIL("IndexedBatchSource::rewind: start_step " + std::to_string(start_step) +
                     " 超出每 epoch 步数 " + std::to_string(steps));
-        // 单 RNG 流语义：从恒等序起，用同一 RNG 依次重放 0..epoch 共 epoch+1 次
-        // shuffle —— 与"每 epoch 顺序推进同一 RNG 流"的取样语义一致，同时
-        // (seed, epoch) 唯一决定顺序 ⇒ 幂等（重复 rewind 同一 epoch 结果不变）。
-        for (std::size_t i = 0; i < sample_count_; ++i)
-            order_[i] = i;
-        std::mt19937_64 rng(seed_);
-        for (std::size_t e = 0; e <= epoch; ++e)
-            std::shuffle(order_.begin(), order_.end(), rng);
+        // 版本化确定性乱序：(seed, epoch) 独立定位，无需重放此前 epoch。
+        reset_sample_order(order_, seed_, epoch);
         epoch_ = epoch;
         return {};
     }

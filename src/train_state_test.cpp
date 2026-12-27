@@ -126,6 +126,8 @@ std::filesystem::path scratch_dir()
     s.recipe.batch_size_is_global = true;
     s.recipe.accum_steps = 4;
     s.stride = 128;
+    s.shuffle_seed = 0x789abcdef1234567ull;
+    s.sampler_version = 1;
     s.recipe.lr_per_epoch = {1e-3, 5e-4, 2.5e-4};
     s.dataset.path = "/data/tiny.nndataset";
     s.dataset.sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -141,7 +143,7 @@ std::filesystem::path scratch_dir()
 [[nodiscard]] bool same_state(const nn::TrainState& a, const nn::TrainState& b)
 {
     if (std::string(a.state_kind()) != std::string(b.state_kind())) return false;
-    return a.counters.global_step == b.counters.global_step &&
+    if (!(a.counters.global_step == b.counters.global_step &&
            a.counters.epoch == b.counters.epoch &&
            a.counters.step_in_epoch == b.counters.step_in_epoch && a.counters.lr == b.counters.lr &&
            a.optimizer_step == b.optimizer_step &&
@@ -162,14 +164,15 @@ std::filesystem::path scratch_dir()
            a.recipe.micro_batch_size == b.recipe.micro_batch_size &&
            a.recipe.batch_size_is_global == b.recipe.batch_size_is_global &&
            a.recipe.accum_steps == b.recipe.accum_steps &&
-           a.recipe.lr_per_epoch == b.recipe.lr_per_epoch;
+           a.recipe.lr_per_epoch == b.recipe.lr_per_epoch)) return false;
 
     // 文本域扩展字段（stride + 数据集身份）
     const auto* ta = dynamic_cast<const nn::TextTrainState*>(&a);
     const auto* tb = dynamic_cast<const nn::TextTrainState*>(&b);
     if ((ta == nullptr) != (tb == nullptr)) return false;
     if (ta == nullptr) return true;   // 两份都无文本扩展 ⇒ 基类字段一致即一致
-    return ta->stride == tb->stride && ta->dataset.path == tb->dataset.path &&
+    return ta->shuffle_seed == tb->shuffle_seed && ta->sampler_version == tb->sampler_version &&
+           ta->stride == tb->stride && ta->dataset.path == tb->dataset.path &&
            ta->dataset.sha256 == tb->dataset.sha256 &&
            ta->dataset.num_tokens == tb->dataset.num_tokens &&
            ta->dataset.num_docs == tb->dataset.num_docs &&
@@ -241,6 +244,13 @@ void test_kvrec_roundtrip()
     bad.set("precision_param", static_cast<std::uint64_t>(nn::Precision::BF16));
     auto bad_r = nn::train_state_from_kv(bad);
     CHECK(!bad_r.has_value(), "精度槽为保留值（BF16）→ 报错而不是静默接受");
+    kvrec::KeyValueRecord unsupported;
+    unsupported.set("shuffle_seed", std::uint64_t{1});
+    unsupported.set("sampler_version", std::uint64_t{999});
+    CHECK(!nn::train_state_from_kv(unsupported), "未知采样器版本须拒绝");
+    unsupported.set("sampler_version", std::uint64_t{1});
+    unsupported.set("shuffle_seed", std::uint64_t{0});
+    CHECK(!nn::train_state_from_kv(unsupported), "非零采样器版本不能缺种子");
 }
 
 // ── [2][3][4][6][8] 落盘往返与 role 门禁 ───────────────────────────────
