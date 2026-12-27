@@ -352,7 +352,7 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
 
     // ── 断点恢复（--resume / --resume-epoch / --resume-step）──────────────
     // 角色门禁 / 按文件规格重建模型 / 载入参数都在 recovery 模块里；
-    // 非致命失败（读不到规格、载参失败）打印提示后继续从头训练（旧行为）。
+    // 显式 --resume 的任何加载失败均经 Result 传播为非零退出码。
     if (cfg.load_existing)
     {
         // 不加语境前缀：角色门禁的报错文案是用户可见契约（docs/internal/23 §2.1），

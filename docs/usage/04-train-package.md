@@ -94,7 +94,10 @@ python train_pkg.py train runs/gpt.nnpkg --device gpu    # 按设备覆盖
 python train_pkg.py train runs/gpt.nnpkg --save runs/gpt.nnmodel
 ```
 
-`train` 会解包到 `<包路径>.d/` 缓存目录（manifest 未变则复用，不重复解压），
+`train` 默认解包到 `<包路径>.d/`，也可用 `--workdir` 指定新目录或空目录。
+若已有非空目录，只有 manifest 与实际数据均校验通过才复用，不重复解压。
+清单不匹配、数据缺失/损坏时直接报错，**不会清空已有目录**；请指定新的空目录重新解包。
+`extract` 同样只接受新目录或空目录，校验暂存内容成功后才放到目标目录。
 数据路径自动映射，按 `manifest.json` 里的超参调用 `cli_controllers` 训练。
 
 ### 其他命令
@@ -119,7 +122,8 @@ MNIST 与 GPT 各自独立导出，互不影响。
 
 打包时对每个**文件**记录 `sha256`，`train` 解包后按 manifest 定位数据；
 如需核对完整性，可用 `info` 查看校验和。
-目录型数据（MNIST）递归打包、按文件数/总字节记录大小。
+目录型数据（MNIST）递归打包；新包记录每个文件的相对路径、大小和 SHA-256。
+旧目录型包没有成员清单，只能校验目录存在及总字节数。
 
 ## 说明
 

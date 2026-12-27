@@ -47,12 +47,14 @@ import argparse
 import hashlib
 import io
 import json
-import shutil
+import ntpath
+import stat
 import sys
 import tarfile
+import tempfile
 import time
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 # cli_controllers 与本模块同目录
@@ -99,11 +101,6 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
-
-
-def dir_size(path: Path) -> int:
-    """递归统计目录总字节数"""
-    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
 
 
 def _detect_compress(path: Path) -> str:
@@ -155,26 +152,106 @@ def _tar_read(path: Path) -> Iterator[tarfile.TarFile]:
             yield tar
 
 
-def _safe_extract(tar: tarfile.TarFile, out_dir: Path) -> None:
-    """
-    安全解包：逐成员校验路径，拒绝绝对路径 / `..` 逃逸。
+def _is_link(path: Path) -> bool:
+    """拒绝符号链接及 Windows junction / reparse point。"""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(
+        getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
 
-    兼容 Python 3.10（无 extractall filter 参数）与流式 tar（r| 只能读一遍）。
-    """
-    out_dir = out_dir.resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for member in tar:
-        name = member.name.replace("\\", "/")
-        parts = Path(name).parts
-        if not parts or name.startswith("/") or ".." in parts:
+
+def _member_path(root: Path, name: str) -> Path:
+    """统一约束 tar 成员名与 manifest 中的数据路径。"""
+    if not isinstance(name, str) or not name or "\\" in name or ":" in name:
+        raise ValueError(f"包内含不安全路径: {name!r}")
+    rel = PurePosixPath(name)
+    if rel.is_absolute() or PureWindowsPath(name).drive or not rel.parts or ".." in rel.parts:
+        raise ValueError(f"包内含不安全路径: {name!r}")
+    dest = root
+    for part in rel.parts:
+        # Windows 设备名、尾随点/空格会绕开普通目录语义或形成路径别名。
+        if (ntpath.isreserved(part) if hasattr(ntpath, "isreserved") else
+                PureWindowsPath(part).is_reserved()) or part.endswith((".", " ")):
             raise ValueError(f"包内含不安全路径: {name!r}")
-        dest = (out_dir / name).resolve()
-        if dest != out_dir and out_dir not in dest.parents:
-            raise ValueError(f"包内路径逃逸出目录: {name!r}")
-        try:
-            tar.extract(member, out_dir, filter="data")
-        except TypeError:  # Python < 3.12
-            tar.extract(member, out_dir)
+        dest = dest / part
+        if _is_link(dest):
+            raise ValueError(f"解包目录含链接或重解析点: {dest}")
+    if root not in dest.resolve().parents:
+        raise ValueError(f"包内路径逃逸出目录: {name!r}")
+    return dest
+
+
+def _safe_extract(tar: tarfile.TarFile, out_dir: Path) -> None:
+    """仅解包普通文件与目录；不覆盖已有文件，兼容流式 tar。"""
+    root = out_dir.resolve()
+    for member in tar:
+        dest = _member_path(root, member.name)
+        if member.isdir():
+            dest.mkdir(parents=True, exist_ok=True)
+        elif member.isfile():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(member) as src, dest.open("xb") as dst:
+                for chunk in iter(lambda: src.read(1 << 20), b""):
+                    dst.write(chunk)
+        else:
+            raise ValueError(f"训练包不支持链接或特殊文件: {member.name!r}")
+
+
+def _directory_files(root: Path) -> List[Path]:
+    files = []
+    for path in root.rglob("*"):
+        if _is_link(path):
+            raise ValueError(f"训练包数据目录含链接或重解析点: {path}")
+        if path.is_file():
+            files.append(path)
+        elif not path.is_dir():
+            raise ValueError(f"训练包数据目录含特殊文件: {path}")
+    return sorted(files, key=lambda p: p.relative_to(root).as_posix())
+
+
+def _directory_manifest(root: Path, files: List[Path]) -> List[Dict[str, Any]]:
+    return [{"path": p.relative_to(root).as_posix(), "size": p.stat().st_size,
+             "sha256": sha256_file(p)} for p in files]
+
+
+def _data_paths(manifest: Dict[str, Any], root: Path) -> Dict[str, str]:
+    task = validate_config(manifest, need_data=False)
+    package = manifest.get("package")
+    entries = package.get("data") if isinstance(package, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError("训练包缺少数据清单")
+    data_map: Dict[str, str] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("训练包数据清单条目无效")
+        role, kind, size = entry.get("role"), entry.get("kind"), entry.get("size")
+        if (not isinstance(role, str) or role not in TASK_DATA_ROLE_TO_ARG[task] or
+                role in data_map or not isinstance(size, int) or size < 0):
+            raise ValueError(f"训练包数据清单条目无效: {entry!r}")
+        path = _member_path(root, entry.get("archive"))
+        if kind == "file":
+            valid = path.is_file() and path.stat().st_size == size
+            if valid and entry.get("sha256"):
+                valid = sha256_file(path) == entry["sha256"]
+        elif kind == "dir":
+            valid = path.is_dir()
+            if valid:
+                files = _directory_files(path)
+                valid = sum(f.stat().st_size for f in files) == size
+                # 老包只有目录总大小；新包精确检查成员名、尺寸与内容。
+                if valid and "files" in entry:
+                    valid = _directory_manifest(path, files) == entry["files"]
+        else:
+            raise ValueError(f"训练包含未知数据类型: {kind!r}")
+        if not valid:
+            raise ValueError(f"训练包数据缺失或校验不符: {path}；请使用新的空工作目录重新解包")
+        data_map[role] = str(path)
+    if set(data_map) != set(TASK_DATA_ROLE_TO_ARG[task]):
+        raise ValueError("训练包缺少任务所需的数据角色")
+    return data_map
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -318,7 +395,8 @@ def pack(config_src: Any, out_path: str | Path, *,
             raise FileNotFoundError(f"打包数据不存在: {src}（来自 data.{role}）")
 
         if src.is_dir():
-            kind, arc, size = "dir", f"data/{role}", dir_size(src)
+            files = _directory_files(src)
+            kind, arc, size = "dir", f"data/{role}", sum(p.stat().st_size for p in files)
         else:
             kind, arc, size = "file", f"data/{role}/{src.name}", src.stat().st_size
 
@@ -327,6 +405,8 @@ def pack(config_src: Any, out_path: str | Path, *,
             "original": str(raw), "size": size,
             "sha256": None if src.is_dir() else sha256_file(src),
         })
+        if kind == "dir":
+            entries[-1]["files"] = _directory_manifest(src, files)
 
     if not entries:
         raise ValueError("没有可打包的数据，请先填写 config.data.train")
@@ -364,9 +444,14 @@ def pack(config_src: Any, out_path: str | Path, *,
 def read_manifest(pkg_path: Path) -> Dict[str, Any]:
     """读取包内 manifest.json（不整体解包）"""
     with _tar_read(pkg_path) as tar:
-        member = tar.getmember(MANIFEST_NAME)
-        raw = tar.extractfile(member)
-        return json.loads(raw.read().decode("utf-8"))
+        for member in tar:
+            if member.name == MANIFEST_NAME and member.isfile():
+                with tar.extractfile(member) as raw:
+                    manifest = json.loads(raw.read().decode("utf-8"))
+                if not isinstance(manifest, dict):
+                    raise ValueError("训练包 manifest.json 必须为对象")
+                return manifest
+    raise ValueError("训练包缺少 manifest.json")
 
 
 def list_package(pkg_path: Path) -> List[Dict[str, Any]]:
@@ -375,12 +460,35 @@ def list_package(pkg_path: Path) -> List[Dict[str, Any]]:
         return [{"name": m.name, "size": m.size} for m in tar.getmembers() if m.isfile()]
 
 
+def _extract_verified(pkg_path: Path, out_dir: Path, manifest: Dict[str, Any]) -> Dict[str, str]:
+    """校验暂存内容后再发布目录，返回最终数据路径（不重复读取大数据哈希）。"""
+    out_dir = out_dir.absolute()
+    if _is_link(out_dir) or (out_dir.exists() and
+                            (not out_dir.is_dir() or any(out_dir.iterdir()))):
+        raise ValueError(f"解包目标必须是新目录或空目录: {out_dir}")
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    # 只清理本次私有暂存目录；失败不触碰调用者原目录。
+    with tempfile.TemporaryDirectory(prefix=".nnpkg-", dir=out_dir.parent) as tmp:
+        stage = Path(tmp) / "payload"
+        stage.mkdir()
+        with _tar_read(pkg_path) as tar:
+            _safe_extract(tar, stage)
+        if load_config(stage / MANIFEST_NAME) != manifest:
+            raise ValueError("解包清单与包内清单不一致")
+        staged_paths = _data_paths(manifest, stage.resolve())
+        relative_paths = {r: Path(p).relative_to(stage.resolve()) for r, p in staged_paths.items()}
+        if _is_link(out_dir):
+            raise ValueError(f"解包目标变为链接: {out_dir}")
+        if out_dir.exists():
+            out_dir.rmdir()  # 只能移除空目录；并发新增文件会使操作失败。
+        stage.rename(out_dir)
+        return {r: str(out_dir.resolve() / p) for r, p in relative_paths.items()}
+
+
 def extract(pkg_path: Path, out_dir: str | Path) -> Path:
-    """解包到目录并返回包路径"""
+    """解包到一个新目录或空目录并返回包路径。"""
     pkg_path = Path(pkg_path)
-    out_dir = Path(out_dir)
-    with _tar_read(pkg_path) as tar:
-        _safe_extract(tar, out_dir)
+    _extract_verified(pkg_path, Path(out_dir), read_manifest(pkg_path))
     return pkg_path
 
 
@@ -431,16 +539,19 @@ def prepare(config_src: Any, *,
 
     if src is not None and src.suffix == PKG_EXT:
         pkg = src
-        wd = Path(workdir) if workdir else _resolve_workdir(pkg)
+        wd = (Path(workdir) if workdir else _resolve_workdir(pkg)).absolute()
         manifest = read_manifest(pkg)
-        # 已解包且 manifest 一致 -> 复用，避免每次重新解压大数据
-        wd_manifest = wd / MANIFEST_NAME
-        if not (wd_manifest.exists() and wd_manifest.read_text("utf-8") == json.dumps(manifest, ensure_ascii=False, indent=2)):
-            print(f"[train_pkg] 解包 {pkg} -> {wd}")
-            shutil.rmtree(wd, ignore_errors=True)
-            extract(pkg, wd)
-        data_map = {e["role"]: str(wd / e["archive"]) for e in manifest["package"]["data"]}
-        return manifest, data_map
+        if _is_link(wd) or (wd.exists() and not wd.is_dir()):
+            raise ValueError(f"训练包工作目录必须是实体目录: {wd}")
+        if wd.exists() and any(wd.iterdir()):
+            # 已有目录归调用者所有；清单与数据均匹配才允许复用。
+            wd_manifest = wd / MANIFEST_NAME
+            if (_is_link(wd_manifest) or not wd_manifest.is_file() or
+                    load_config(wd_manifest) != manifest):
+                raise ValueError(f"非空训练包工作目录的清单不匹配: {wd}；请指定新的空目录")
+            return manifest, _data_paths(manifest, wd.resolve())
+        print(f"[train_pkg] 解包 {pkg} -> {wd}")
+        return manifest, _extract_verified(pkg, wd, manifest)
 
     # 普通配置
     cfg_path = Path(config_src)
@@ -602,7 +713,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return code
 
         return 0
-    except (ValueError, FileNotFoundError, RuntimeError) as e:
+    except (ValueError, OSError, RuntimeError, tarfile.TarError) as e:
         print(f"[错误] {e}", file=sys.stderr)
         return 1
 

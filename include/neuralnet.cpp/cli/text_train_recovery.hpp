@@ -12,9 +12,8 @@
 //      零破坏）；GPT / ALiBi-GPT 走同一条 `build_gpt_model_from_spec`，RAPT
 //      独立路径。命令行给出的 `spec` 会在成功时被文件规格覆盖。
 //   ③ **载入参数**：`load_model`（回报内嵌词表的字节数）。
-//   非致命失败（读不到规格 / 载入参数失败）与旧行为一致：打印提示后**继续从头
-//   训练**，不算错误；禁列旗标 / 数据集身份不符才是错误
-//   （调用方按 CLI 错误处理）。
+//   显式 --resume 失败（读不到规格 / 载入参数失败）必须返回错误，
+//   不得静默重新训练；调用方按 CLI 错误处理。
 //
 // 本模块**不终止进程**（P1-1 口径：`std::exit` 只允许出现在 CLI 参数解析层）。
 // ─────────────────────────────────────────────────────────────────────────
@@ -47,8 +46,7 @@ namespace nn::cli
 //   · Model（`.nnmodel`）⇒ **warm start**（CLI 全权）：SFT / 换数据集续训的入口，
 //     优化器冷启动、step/lr 从 0 起算。三值模型同样走这里 —— 打包载荷在载入时
 //     按文件 τ 反量化成 f32 latent（P1-7），故不存在"只能从头训练"的组合。
-//   · v7 及以下 / 头部不合法 ⇒ 放行（旧断点零破坏；不存在或损坏的断点由后续
-//     `peek_model_spec` 给出既有的"加载模型失败: …，将从头训练"提示）。
+//   · v7 及以下的合法模型仍可读取；不存在或损坏的模型必须报错。
 
 // ── 断点状态采纳（P1-2 第三刀 B）────────────────────────────────────────
 // 读断点的训练状态段，并按"状态段权威"改写 cfg：断点自带精度 profile / 曲线形状 /
@@ -73,7 +71,7 @@ adopt_resume_state(TrainConfig& cfg, std::ostream& out, std::ostream& err)
     //    不可能把一个 16 维的断点 warm start 成 128 维）。顺带让下方的配置横幅
     //    与实际训练的模型一致（否则 src 会用 CLI 默认形状先建一个丢掉）。
     auto spec_r = nn::peek_model_spec(cfg.resume_path);
-    if (spec_r)
+    if (!spec_r) EX_FAIL("加载模型失败: " + spec_r.error().message);
     {
         const nn::ModelSpec& fs = *spec_r;
         // GPT/RAPT 共享形状视图（两者类型参数同名，按实际类型取值）
@@ -110,14 +108,15 @@ adopt_resume_state(TrainConfig& cfg, std::ostream& out, std::ostream& err)
 
     uint32_t version = 0;
     auto role_r = nn::peek_model_role(cfg.resume_path, &version);
-    const bool is_checkpoint = role_r && version >= 7 && *role_r == nn::ModelRole::Checkpoint;
-    if (role_r && version >= 7 && *role_r == nn::ModelRole::Model)
+    if (!role_r) EX_FAIL("加载模型失败: " + role_r.error().message);
+    const bool is_checkpoint = version >= 7 && *role_r == nn::ModelRole::Checkpoint;
+    if (version >= 7 && *role_r == nn::ModelRole::Model)
     {
         out << "从推理模型 warm start（.nnmodel）：配方与步计数由命令行给出，优化器冷启动"
                "（三值模型的权重按文件 τ 反量化成 f32 latent，P1-7）\n";
         return result;
     }
-    if (!is_checkpoint) return result;   // 老文件 / 打不开：交给 resume_text_train 的老语义
+    if (!is_checkpoint) return result;   // 合法老文件：保持冷启动配方
 
     auto state_r = nn::peek_train_state(cfg.resume_path);
     if (!state_r)
@@ -260,15 +259,11 @@ struct TextTrainResume
 // out/err 语义与旧 main 一致（进度走 out，提示与警告走 err）。
 [[nodiscard]] inline exstl::Result<TextTrainResume>
 resume_text_train(nn::ComputeEngine& engine, const TrainConfig& cfg, nn::Model& model,
-                  nn::ModelSpec& spec, std::ostream& out, std::ostream& err)
+                  nn::ModelSpec& spec, std::ostream& out, std::ostream& /*err*/)
 {
     TextTrainResume result;
     auto spec_result = nn::peek_model_spec(cfg.resume_path);
-    if (!spec_result)
-    {
-        err << "加载模型失败: " << spec_result.error().message << "，将从头训练。\n" << std::endl;
-        return result;
-    }
+    if (!spec_result) EX_FAIL("加载模型失败: " + spec_result.error().message);
 
     auto file_spec = std::move(*spec_result);
     // 角色（v8）：Checkpoint = 断点续训；Model = warm start（SFT）。两者都按
@@ -276,7 +271,8 @@ resume_text_train(nn::ComputeEngine& engine, const TrainConfig& cfg, nn::Model& 
     // （P1-7），dense / `.nnckpt` 路径与逐位不变（意图只影响打包载荷那一条分支）。
     uint32_t file_version = 0;
     const auto role_r = nn::peek_model_role(cfg.resume_path, &file_version);
-    const bool model_role = role_r && file_version >= 7 && *role_r == nn::ModelRole::Model;
+    if (!role_r) EX_FAIL("加载模型失败: " + role_r.error().message);
+    const bool model_role = file_version >= 7 && *role_r == nn::ModelRole::Model;
     // RAPT 独立构建路径
     if (file_spec.is_rapt())
     {
@@ -307,11 +303,7 @@ resume_text_train(nn::ComputeEngine& engine, const TrainConfig& cfg, nn::Model& 
 
     auto load_result =
         nn::load_model(cfg.resume_path, model, nullptr, nullptr, nn::WeightLoadIntent::Trainable);
-    if (!load_result)
-    {
-        err << "加载模型失败: " << load_result.error().message << "，将从头训练。\n" << std::endl;
-        return result;
-    }
+    if (!load_result) EX_FAIL("加载模型失败: " + load_result.error().message);
     result.weights_loaded = true;
     result.vocab_bytes = load_result->size();
     const nn::WeightQuant file_wq = file_spec.is_gpt() ? file_spec.as<nn::GptSpec>()->weight_quant

@@ -438,6 +438,24 @@ void test_integrity(const std::filesystem::path& dir)
                            nn::MODEL_TAIL_MAGIC.size()) == nn::MODEL_TAIL_MAGIC,
           "尾部 5 字节 = \"NNEND\"");
 
+    // 在临时模型写入一半后构造失败：旧目标不应被截断或改写。
+    nn::TextTrainState state;
+    const std::vector<nn::Tensor> invalid_blobs{nn::Tensor{}};
+    const nn::CheckpointState invalid{&state, invalid_blobs};
+    auto failed = nn::save_model(path.string(), *model_r, tiny_spec(), "tok",
+                                 nn::ModelRole::Checkpoint, invalid);
+    CHECK(!failed.has_value(), "包含无效优化器张量的保存失败");
+    CHECK(read_file(path) == good, "保存失败时旧模型逐字节保留");
+    CHECK(nn::verify_model_integrity(path.string()).has_value(), "旧模型仍可校验");
+
+    CHECK(nn::save_model(path.string(), *model_r, tiny_spec(), "changed", nn::ModelRole::Model),
+          "成功保存可替换已有模型");
+    CHECK(read_file(path) != good, "目标文件已更新");
+    CHECK(nn::verify_model_integrity(path.string()).has_value(), "替换后的模型校验通过");
+    for (const auto& item : std::filesystem::directory_iterator(dir))
+        CHECK(!item.path().filename().string().starts_with(".nn-save-"),
+              "成功或失败保存均清理私有暂存目录");
+
     // 翻一字节（中段载荷）
     std::string flipped = good;
     flipped[good.size() / 2] = static_cast<char>(flipped[good.size() / 2] ^ 0xFF);

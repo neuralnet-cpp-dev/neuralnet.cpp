@@ -4,7 +4,7 @@
 // 覆盖：
 //   [1] 断点路径派生：`--save` 的 .nnmodel → 同名 .nnckpt；非 .nnmodel 追加。
 //   [2] 恢复路径的角色语义：Checkpoint = 断点续训、Model = warm start（都放行）；
-//       文件不存在/不可读放行（交给 peek_model_spec 的"从头训练"语义）。
+//       显式指定的文件不存在或不可读必须报错，不得从头训练。
 //       **P1-7 起没有需要拒绝的角色组合**：三值（T1_58）`.nnmodel` 的打包载荷
 //       在载入时按文件 τ 反量化成 f32 latent ⇒ 首次 forward 与推理文件逐位一致、
 //       随后 8 步 Adam 参数确实移动（本节直接覆盖这条）。
@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -138,7 +139,7 @@ void test_role_gate_and_roundtrip(const std::filesystem::path& dir)
 
     // 角色语义（v8，2026-10-16 裁定；docs/internal/23 §2.1.1）：
     //   Model（.nnmodel）= warm start（SFT）⇒ **放行**（三值同样放行，见下面的
-    //     P1-7 反量化块）；Checkpoint / 老文件 / 不存在 ⇒ 放行。
+    //     P1-7 反量化块）；合法 Checkpoint / 老文件放行，不存在则报错。
     //   **P1-7 已删除**"三值 .nnmodel 必须被拒"那条门禁（`check_resume_target`
     //   随之删除）：打包载荷现在按文件 τ 反量化成可训练 latent。
 
@@ -288,6 +289,29 @@ void test_role_gate_and_roundtrip(const std::filesystem::path& dir)
     CHECK(warm.has_value(), "dense 推理模型应能走通恢复流程（warm start）");
     CHECK(err2.str().empty(), "warm start 不应在 stderr 上留痕（错误才经 Result/stderr）");
     if (warm) CHECK(params_identical(eng, original, m2), "warm start 载入的参数应与写出前逐位一致");
+
+    // 显式 resume 的两类失败都必须上抛，经 CLI 入口转非零退出。
+    {
+        nn::cli::TrainConfig bad_cfg;
+        bad_cfg.load_existing = true;
+        const auto missing = dir / "missing_resume.nnmodel";
+        bad_cfg.resume_path = missing.string();
+        nn::ModelSpec bad_spec;
+        nn::Model bad_model;
+        std::ostringstream bad_out, bad_err;
+        CHECK(!nn::cli::adopt_resume_state(bad_cfg, bad_out, bad_err),
+              "不存在的 --resume 文件在配置采纳阶段报错");
+        CHECK(!nn::cli::resume_text_train(eng, bad_cfg, bad_model, bad_spec, bad_out, bad_err),
+              "不存在的 --resume 文件不得返回成功");
+
+        const auto truncated = dir / "truncated_resume.nnmodel";
+        std::filesystem::copy_file(model_file, truncated,
+                                   std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::resize_file(truncated, std::filesystem::file_size(truncated) - 64);
+        bad_cfg.resume_path = truncated.string();
+        CHECK(!nn::cli::resume_text_train(eng, bad_cfg, bad_model, bad_spec, bad_out, bad_err),
+              "可读文件头但载荷损坏的 --resume 不得返回成功");
+    }
 
     // ── P1-7：三值（T1_58）`.nnmodel` 的续训入口（打包 → latent 反量化）──────
     // 三值推理文件的载荷是打包形态（没有 latent，部署态 `backward()` 会报错）。

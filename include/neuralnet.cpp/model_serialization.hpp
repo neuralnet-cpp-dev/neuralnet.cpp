@@ -11,8 +11,11 @@
 //    - 使用 Result<T> 返回错误，不抛异常
 // ═══════════════════════════════════════════════════════════════════════════
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <span>
 #include <streambuf>
@@ -974,6 +977,23 @@ struct CheckpointState
     std::span<const Tensor> optimizer_blobs{};  // 优化器状态张量（Dense 形态落盘）
 };
 
+// 临时文件与目标同卷。只清理由本次 save 独占创建的文件和空目录。
+namespace detail
+{
+struct ModelSaveScratch
+{
+    std::filesystem::path directory;
+    std::filesystem::path file;
+
+    ~ModelSaveScratch()
+    {
+        std::error_code ignored;
+        if (!file.empty()) std::filesystem::remove(file, ignored);
+        if (!directory.empty()) std::filesystem::remove(directory, ignored);
+    }
+};
+} // namespace detail
+
 // ── 保存模型（v8：文件角色 + 参数级 kind + 训练状态段 + 尾部校验和）──────
 // role 决定"写哪些参数"：Model = 推理模型（三值层写打包形态，默认 base-3 载荷）；
 // Checkpoint = 训练断点（三值层写 f32 latent）+ 可选训练状态段。
@@ -989,8 +1009,31 @@ struct CheckpointState
     if (ckpt.state == nullptr && !ckpt.optimizer_blobs.empty())
         EX_FAIL("优化器状态张量必须与训练状态一同写入（CheckpointState::state 为空）");
 
-    std::ofstream ofs(filename, std::ios::binary);
-    if (!ofs) EX_FAIL("Cannot open file for writing: " + filename);
+    // 不直接截断目标文件：先在目标父目录独占创建暂存目录。
+    namespace fs = std::filesystem;
+    const fs::path target(filename);
+    const fs::path parent = target.has_parent_path() ? target.parent_path() : fs::path(".");
+    if (target.filename().empty()) EX_FAIL("Invalid model filename: " + filename);
+    detail::ModelSaveScratch scratch;
+    static std::atomic<std::uint64_t> sequence{0};
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    for (unsigned attempt = 0; attempt < 64; ++attempt)
+    {
+        const auto candidate = parent / (".nn-save-" + std::to_string(stamp) + "-" +
+                                         std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
+        std::error_code ec;
+        if (fs::create_directory(candidate, ec))
+        {
+            scratch.directory = candidate;
+            break;
+        }
+        if (ec && ec != std::errc::file_exists)
+            EX_FAIL("Cannot create model save staging directory: " + ec.message());
+    }
+    if (scratch.directory.empty()) EX_FAIL("Cannot allocate model save staging directory: " + filename);
+    scratch.file = scratch.directory / "payload";
+    std::ofstream ofs(scratch.file, std::ios::binary);
+    if (!ofs) EX_FAIL("Cannot open temporary file for writing: " + filename);
 
     // v8 整文件校验和：所有内容字节经哈希流写入；摘要与尾部标记最后**不经**该流
     detail::Sha256State hasher;
@@ -1073,6 +1116,17 @@ struct CheckpointState
               static_cast<std::streamsize>(digest.size()));
     ofs.write(MODEL_TAIL_MAGIC.data(), static_cast<std::streamsize>(MODEL_TAIL_MAGIC.size()));
     if (!ofs) EX_FAIL("Write error while writing file tail to: " + filename);
+    ofs.flush();
+    if (!ofs) EX_FAIL("Flush error while saving model to: " + filename);
+    ofs.close();
+    if (!ofs) EX_FAIL("Close error while saving model to: " + filename);
+
+    // 完整性校验与关闭成功后才做同卷原子替换；rename 失败不能删除旧目标。
+    EX_TRY_CHECK(verify_model_integrity(scratch.file.string()));
+    std::error_code replace_error;
+    fs::rename(scratch.file, target, replace_error);
+    if (replace_error)
+        EX_FAIL("Cannot replace model file: " + filename + ": " + replace_error.message());
     return {};
 }
 

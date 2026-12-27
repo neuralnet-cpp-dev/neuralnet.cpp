@@ -600,7 +600,7 @@ exstl::Result<nn::ModelSpec> build_spec(const TrainConfig& cfg)
 
 // ==================== resume 规格恢复 ====================
 // --resume 时从文件读取规格覆盖 CLI 参数。返回 0 = 继续，非 0 = 退出码
-//（诊断已打印到 stderr）。文件可解析但读取失败 = 仅告警、沿用 CLI 参数。
+//（诊断已打印到 stderr）。显式 --resume 读取失败必须退出。
 static int apply_resume_spec(TrainConfig& cfg, nn::ModelSpec& spec)
 {
     if (!cfg.load_existing) return 0;
@@ -610,7 +610,12 @@ static int apply_resume_spec(TrainConfig& cfg, nn::ModelSpec& spec)
     {
         uint32_t resume_version = 0;
         auto role_r = nn::peek_model_role(cfg.resume_path, &resume_version);
-        if (role_r && resume_version >= 7 && *role_r != nn::ModelRole::Checkpoint)
+        if (!role_r)
+        {
+            std::cerr << "加载模型失败: " << role_r.error().message << "\n";
+            return 1;
+        }
+        if (resume_version >= 7 && *role_r != nn::ModelRole::Checkpoint)
         {
             std::cerr << "错误: --resume 需要训练断点文件（.nnckpt，Checkpoint 角色），但 "
                       << cfg.resume_path << " 是 " << nn::model_role_name(*role_r)
@@ -665,8 +670,8 @@ static int apply_resume_spec(TrainConfig& cfg, nn::ModelSpec& spec)
     }
     else
     {
-        std::cerr << "读取模型规格失败: " << spec_result.error().message
-                  << "，使用命令行参数。\n";
+        std::cerr << "读取模型规格失败: " << spec_result.error().message << "\n";
+        return 1;
     }
     return 0;
 }
@@ -853,12 +858,8 @@ static nn::TrainingSession build_training_session(nn::ComputeEngine& engine,
         // 遗留项，见 docs/history/history.md）。
         auto load_result = nn::load_model(cfg.resume_path, model, nullptr, nullptr,
                                           nn::WeightLoadIntent::Trainable);
-        if (load_result) { std::cout << "已加载模型: " << cfg.resume_path << "\n" << std::endl; }
-        else
-        {
-            std::cerr << "加载模型失败: " << load_result.error().message << "，将从头训练。\n"
-                      << std::endl;
-        }
+        EX_EXIT(load_result, 1, "加载模型失败: ");
+        std::cout << "已加载模型: " << cfg.resume_path << "\n" << std::endl;
     }
 
     // activation_offload / checkpoint_every 保持默认（迁移前本入口从未对 model
