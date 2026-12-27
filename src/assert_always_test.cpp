@@ -139,6 +139,33 @@ int main(int argc, char* argv[])
             std::printf("不应到达 v=%zu\n", v);
             return 0;
         }
+        if (mode == "--cli-reject-cla-offload" || mode == "--cli-reject-layout-offload" ||
+            mode == "--cli-allow-own-offload")
+        {
+            std::vector<std::string> args = {"text_train", "missing.nndataset", "--gpu",
+                                             "--activation-offload", "--num-layers", "2"};
+            if (mode == "--cli-reject-cla-offload")
+                args.insert(args.end(), {"--cla-group", "2"});
+            else
+                args.insert(args.end(), {"--arch-layout",
+                    mode == "--cli-reject-layout-offload" ? "own:0,share" : "own:0,own:0"});
+            std::vector<char*> argp;
+            for (auto& arg : args) argp.push_back(arg.data());
+            (void)nn::cli::parse_text_train_args(static_cast<int>(argp.size()), argp.data());
+            return 0;
+        }
+        if (mode == "--crash-shared-kv-offload" || mode == "--crash-layout-offload")
+        {
+            const bool layout = mode == "--crash-layout-offload";
+            std::vector<nn::GptLayerEntry> entries;
+            if (layout) entries = {{false, 0}, {true, 0}};
+            nn::GPTModel model(32, 16, 8, 2, 32, 2, nn::PosEncodingType::RoPE,
+                               nn::ActivationType::GeLU, nn::NormType::LayerNorm,
+                               nn::PrecisionProfile{}, false, 0, false,
+                               nn::WeightQuant::None, false, layout ? 1 : 2, entries);
+            model.set_activation_offload(true);
+            return 0;
+        }
         if (mode == "--crash-layer-uninit")
         {
             // 未 init(engine) 的层 → engine_ref() → EX_FATAL（Release 下旧行为是
@@ -176,6 +203,22 @@ int main(int argc, char* argv[])
                      "sample_next_token_ 空 logits → 非零退出");
     check_crash_case("--crash-layer-uninit", kTagFatal, "未绑定引擎（先调 init(engine)）",
                      "未 init 的层 forward → 非零退出");
+
+    check_crash_case("--crash-shared-kv-offload", kTagAssert,
+                     "is incompatible with activation offload", "CLA with offload rejected");
+    check_crash_case("--crash-layout-offload", kTagAssert,
+                     "is incompatible with activation offload", "Explicit share with offload rejected");
+
+    for (const auto* mode : {"--cli-reject-cla-offload", "--cli-reject-layout-offload"})
+    {
+        const int rc = normalize_system_rc(run_child(g_self, mode, kLogPath));
+        if (rc != kSkip)
+            CHECK(rc == 1 && read_file_contents(kLogPath).find("incompatible with --activation-offload")
+                                 != std::string::npos,
+                  mode);
+    }
+    const int offload_rc = normalize_system_rc(run_child(g_self, "--cli-allow-own-offload", kLogPath));
+    if (offload_rc != kSkip) CHECK(offload_rc == 0, "Independent KV with offload allowed");
 
     std::remove(kLogPath);
     std::printf("\nassert_always_test: %d failure(s)\n", g_fail);

@@ -395,6 +395,16 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
         }
         else
         {
+            // Recovery can replace the model; validate its final layout before the library assertion.
+            if (const auto* g = spec.as<nn::GptSpec>(); g && g->cla_group > 1)
+                EX_FAIL("CLA shared K/V is incompatible with activation offload");
+            if (const auto* g = spec.as<nn::GptSpec>(); g && !g->arch_layout.empty())
+            {
+                EX_TRY(layout, nn::parse_gpt_layout(g->arch_layout));
+                for (const auto& layer : *layout)
+                    if (layer.share_kv)
+                        EX_FAIL("CLA shared K/V is incompatible with activation offload");
+            }
             model.set_activation_offload(true);
             std::cout
                 << "activation offload 已启用: 每块激活搬 host-visible，backward 拷回（不重算）\n";

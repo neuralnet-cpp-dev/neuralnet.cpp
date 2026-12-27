@@ -785,6 +785,9 @@ public:
     // backward 拷回再反向（不重算，FLOPs 保持 1.0×，代价是 PCIe 传输）。
     void set_activation_offload(bool enabled) override
     {
+        // Leader KV must survive all dependent blocks; per-block offload clears it early.
+        EX_ASSERT_ALWAYS(!has_shared_kv_ || !enabled,
+                         "GPTModel: shared K/V (CLA / arch_layout share) is incompatible with activation offload");
         activation_offload_ = enabled;
         for (auto& b : blocks_)
             b.set_offload_enabled(enabled);
@@ -898,8 +901,7 @@ public:
     //             历史 K/V 复用缓存，不重复投影。
     //   logits 直接是 (vocab_size, 1)，无需 transpose+slice。
     //
-    // 滑动窗口: 当 cur_len 达到 seq_len_ 时，丢弃最旧 token 重建 cache
-    //           （保留最后 seq_len_-1 个 token 作为新上下文）。
+    // 滑动窗口：先用完整窗口 logits 采样，再纳入新 token 并重建最后 seq_len_ 个 token。
     // 采样配置版（P0-5）：temperature / top-k / top-p / 重复惩罚 / 种子。
     // `cfg.has_seed = true` 时用 `cfg.seed` 播种 ⇒ 同 prompt + 同 seed 输出
     // 可复现（采样器只消耗一次 dist(rng)，见 sample_next_token_ 的注释）。
@@ -911,6 +913,9 @@ public:
     {
         std::vector<std::size_t> context(prompt);
         std::vector<std::size_t> generated;
+        if (max_new_tokens == 0) return generated;
+        if (context.empty() || seq_len_ == 0)
+            EX_FAIL("GPTModel: generation requires a nonempty prompt and decode window");
         std::uint64_t seed = cfg.seed;
         if (!cfg.has_seed)
         {
@@ -958,24 +963,7 @@ public:
 
         for (std::size_t step = 0; step < max_new_tokens; ++step)
         {
-            // Sliding window: rebuild cache when full (keep last seq_len_-1 tokens)
-            if (cur_len >= seq_len_)
-            {
-                for (auto& kc : k_caches)
-                {
-                    EX_TRY(r, engine.zero(kc));
-                }
-                for (auto& vc : v_caches)
-                {
-                    EX_TRY(r, engine.zero(vc));
-                }
-                cur_len = 0;
-                const std::size_t keep = seq_len_ - 1;
-                const std::size_t start_new = (context.size() > keep) ? (context.size() - keep) : 0;
-                EX_TRY(r, fill_cache_(start_new));
-            }
-
-            // Sample from last_logits_t (from prefill or previous step)
+            // Sample before eviction: last_logits_t describes the entire current window.
             auto logits_v = nn::download_vector(engine, last_logits_t);  // 宿主桥
             EX_TRY_CHECK(logits_v);
 
@@ -993,13 +981,31 @@ public:
             if (step >= min_new_tokens && next_token == eos_token_id) break;
 
             generated.push_back(next_token);
+            if (step + 1 == max_new_tokens) break;
 
+            if (cur_len == seq_len_)
+            {
+                // CLA followers alias the leader state; clear only independent caches.
+                for (std::size_t i = 0; i < blocks_.size(); ++i)
+                {
+                    if (kv_leader_index_[i] != kNoLeader) continue;
+                    EX_TRY_CHECK(engine.zero(k_caches[i]));
+                    EX_TRY_CHECK(engine.zero(v_caches[i]));
+                }
+                cur_len = 0;
+                EX_TRY_CHECK(fill_cache_(context.size() - seq_len_));
+                continue;
+            }
             // Run forward_step for next_token to write KV cache and get new logits
             EX_TRY(br, engine.begin_batch());
 
             auto logits_res =
                 forward_step(engine, next_token, cur_len, k_caches, v_caches, cur_len);
-            EX_TRY_CHECK(logits_res);
+            if (!logits_res)
+            {
+                (void)engine.end_batch();
+                EX_TRY_CHECK(logits_res);
+            }
 
             EX_TRY(er, engine.end_batch());
 

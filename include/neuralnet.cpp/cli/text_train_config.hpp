@@ -156,7 +156,8 @@ inline void print_text_train_usage(const char* prog)  // inline：同 parse_text
     help.opt("--activation-offload",
              "把每块激活搬 host-visible，backward 拷回\n不重算，FLOPs 保持 1.0×，代价是 PCIe "
              "传输；可与\n--checkpoint-every 混合使用：checkpoint 块重算、其余块 offload；仅 GPU "
-             "有效；\n与 --t1_58 / bf16 / f64 精度不兼容（slab 只存 f32/f16，f16 激活按 2B 存）");
+             "有效；\n与 --t1_58 / bf16 / f64 精度不兼容（slab 只存 f32/f16，f16 激活按 2B 存）；"
+             "\n与 --cla-group>1 或含 share 的 --arch-layout 互斥");
     help.note("GPU 训练每 step 末尾自动归还完全空闲的内存池底材 (L2 整块释放)。");
 
     help.section("Batch 录制粒度");
@@ -883,11 +884,22 @@ inline TrainConfig parse_text_train_args(int argc, char* argv[])  // inline：�
                          "（共享 K/V 的组长缓存无法随检查点重算顺序重建）\n";
             std::exit(1);
         }
+        if (any_share && cfg.activation_offload && cfg.gpu_enabled)
+        {
+            std::cerr << "--arch-layout share is incompatible with --activation-offload\n";
+            std::exit(1);
+        }
         cfg.arch_layout = nn::format_gpt_layout(*parsed);
     }
     else if (cfg.cla_group > 1 && cfg.checkpoint_every > 0)
     {
         std::cerr << "--cla-group>1 不能与 --checkpoint-every 同用\n";
+        std::exit(1);
+    }
+
+    if (cfg.cla_group > 1 && cfg.activation_offload && cfg.gpu_enabled)
+    {
+        std::cerr << "--cla-group>1 is incompatible with --activation-offload\n";
         std::exit(1);
     }
 

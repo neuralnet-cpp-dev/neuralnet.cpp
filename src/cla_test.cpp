@@ -13,6 +13,7 @@
 
 #include <exstl/error_macros.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -400,6 +401,69 @@ int main(int argc, char* argv[])
         const Scalar d = max_abs_diff(full_last, step_last);
         check(d <= 1e-3f, "受限上下文解码：forward_step 末列 ≡ forward 末列（" + layout_text +
                               "，max_abs=" + std::to_string(d) + "）");
+    }
+
+    // Generation must sample from the entire current window (including the oldest
+    // token at capacity), and match independent full causal forward after rollover.
+    // Use two samples for the reference, with the prompt in the second column.
+    for (const std::string layout_text : {"own:1,own:1", "rla,own:1,share", "rla,rla"})
+    {
+        constexpr std::size_t window = 8;
+        constexpr std::size_t generated_count = 4;
+        auto layout = nn::parse_gpt_layout(layout_text);
+        EX_EXIT(layout, 1, "generation layout: ");
+        GPTModel m(vocab, d_model, window, num_heads, d_ff, layout->size(),
+                   PosEncodingType::RoPE, nn::ActivationType::GeLU, NormType::LayerNorm,
+                   nn::PrecisionProfile{}, false, 0, false, nn::WeightQuant::None, false, 1,
+                   *layout);
+        EX_EXIT(m.init(eng), 1, "generation model init: ");
+        nn::SamplingConfig sampling;
+        sampling.temperature = 0;
+        std::mt19937_64 rng(10483);
+        std::uniform_int_distribution<std::size_t> token(0, vocab - 1);
+        for (const std::size_t length : {1u, 7u, 8u, 9u, 16u})
+        {
+            bool matches = true;
+            for (std::size_t trial = 0; trial < 3; ++trial)
+            {
+                std::vector<std::size_t> prompt(length);
+                for (auto& t : prompt) t = token(rng);
+                auto actual = m.generate(eng, prompt, generated_count, sampling);
+                EX_EXIT(actual, 1, "generation: ");
+                std::vector<std::size_t> context = prompt;
+                std::vector<std::size_t> expected;
+                for (std::size_t step = 0; step < generated_count; ++step)
+                {
+                    const std::size_t keep = std::min(context.size(), window);
+                    Matrix ids(window, 2);
+                    for (std::size_t j = 0; j < window; ++j)
+                    {
+                        ids.set_value_unchecked(j, 0, Scalar{0});
+                        ids.set_value_unchecked(j, 1, j < keep ?
+                            Scalar(context[context.size() - keep + j]) : Scalar{0});
+                    }
+                    auto tokens = eng.from_matrix(ids);
+                    EX_EXIT(tokens, 1, "generation reference input: ");
+                    auto logits = m.forward(*tokens);
+                    EX_EXIT(logits, 1, "generation reference forward: ");
+                    auto host = eng.to_matrix(*logits);
+                    EX_EXIT(host, 1, "generation reference logits: ");
+                    const std::size_t col = window + keep - 1;
+                    std::size_t best = 0;
+                    for (std::size_t r = 1; r < vocab; ++r)
+                        if (host->at_unchecked(r, col) > host->at_unchecked(best, col)) best = r;
+                    expected.push_back(best);
+                    context.push_back(best);
+                }
+                matches &= *actual == expected;
+            }
+            check(matches, "generation rollover: " + layout_text +
+                           " prompt length=" + std::to_string(length));
+        }
+        auto empty = m.generate(eng, {}, 1, sampling);
+        check(!empty, "generation rejects an empty prompt");
+        auto zero = m.generate(eng, {}, 0, sampling);
+        check(zero && zero->empty(), "zero-token request does not require a prompt");
     }
 
     // A gradient on the last token cannot flow through masked keys or across samples.
