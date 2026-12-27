@@ -1722,8 +1722,8 @@ endif()
 #   AUTO / ON = 编 libnn-gpu.so（submodule 内部 find Vulkan，缺则跳过并提示；
 #               ON 的"强制要求"语义由 submodule 自行处理）
 # submodule 自带测试（consumer_test / gpu_consumer_test / kernelgen_smoke）
-# 不并入本仓 ctest（NN_BUILD_TESTS=OFF）；需要时在新仓库单独构建。
-set(NN_BUILD_TESTS OFF CACHE BOOL "Build compute.neuralnet.cpp self-tests" FORCE)
+# 默认不并入本仓 ctest；审查与完整验收时可显式设置 NN_BUILD_TESTS=ON。
+option(NN_BUILD_TESTS "Build compute.neuralnet.cpp self-tests" OFF)
 add_subdirectory(engine)
 
 # 门面携带引擎 .so：外部消费方只写 `target_link_libraries(app PRIVATE
