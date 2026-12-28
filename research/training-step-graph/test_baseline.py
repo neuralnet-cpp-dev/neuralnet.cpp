@@ -3,8 +3,31 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from boundary import analyze, check_pair
 from inventory import ENGINE, Storage, audit_surface, logical_calls, update, validate_order
 from verify import Tensor, adam, cross_entropy
+
+
+class BoundaryTest(unittest.TestCase):
+    def test_frozen_forward_boundaries(self):
+        root = Path(__file__).resolve().parent
+        for case, prefix, saved, uploads in (("gpt", "fwd.blk#0", 13, 1),
+                                             ("mnist", "fwd.layer#", 4, 0)):
+            result = check_pair(root, case, prefix)
+            self.assertEqual(len(result.saved), saved)
+            self.assertEqual(len(result.uploads), uploads)
+            self.assertEqual(len(result.outputs), 1)
+
+    def test_overwritten_view_in_backward(self):
+        rows = [
+            ("fwd.a", "eval_expr", "record", "p.0#1:2x2:f32", "t3#0:2x2:f32", ""),
+            ("fwd.a", "reshape", "record", "t3#0:2x2:f32", "t3#0:1x4:f32", "alias"),
+            ("loss", "zero", "record", "", "t3#1:2x2:f32", ""),
+            ("bwd.a", "eval_expr", "record", "t3#0:1x4:f32", "t5#0:1x4:f32", "")]
+        with self.assertRaisesRegex(ValueError, "overwritten activation"):
+            analyze(rows, "fwd.")
+        result = analyze(rows[:2] + rows[3:], "fwd.")
+        self.assertEqual(result.saved, ("local0#0:2x2:f32",))
 
 
 class InventoryTest(unittest.TestCase):
