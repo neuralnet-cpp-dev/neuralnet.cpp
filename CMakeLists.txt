@@ -585,14 +585,19 @@ set(NN_MOD_TOKENIZER_HEADERS
     ${NN_KVREC_INC}/kvrecord.hpp)
 
 # ── P4 新域闭包（35 号）：跨域头改动触发对应 BMI 重编；宁多勿少 ──────────
-# 由头包含图解析生成（expr 22 / engine 25 / layer 22 / loss 10 / opt 12 /
-# model 31 / train 48 / domain 27 / cli 74）。
+# 各域间接引用相同的引擎接口，不能只刷新 nn.engine 的内联定义。
+# Clang 另用实际依赖文件补齐传递包含，显式依赖同时覆盖 IFC 构建。
+set(NN_MOD_COMPUTE_HEADERS
+    ${NN_ABST_INC}/compute_engine.hpp
+    ${NN_ABST_INC}/compute_tensor.hpp
+    ${NN_ABST_INC}/core_profile.hpp
+    ${NN_ABST_INC}/step_trace.hpp)
 set(NN_MOD_EXPR_HEADERS
+    ${NN_MOD_COMPUTE_HEADERS}
     engine/abstraction/include/neuralnet.cpp/algebra_matrix.hpp
     engine/abstraction/include/neuralnet.cpp/algebra_ops.hpp
     engine/abstraction/include/neuralnet.cpp/algebra_span.hpp
     engine/abstraction/include/neuralnet.cpp/backend/compute_gpu_storage.hpp
-    engine/abstraction/include/neuralnet.cpp/compute_tensor.hpp
     exstl/include/exstl/assert.hpp
     engine/abstraction/include/neuralnet.cpp/core_config.hpp
     engine/abstraction/include/neuralnet.cpp/core_domain.hpp
@@ -612,12 +617,11 @@ set(NN_MOD_EXPR_HEADERS
     include/neuralnet.cpp/tensor_schema.hpp
 )
 set(NN_MOD_ENGINE_HEADERS
+    ${NN_MOD_COMPUTE_HEADERS}
     engine/abstraction/include/neuralnet.cpp/algebra_matrix.hpp
     engine/abstraction/include/neuralnet.cpp/algebra_ops.hpp
     engine/abstraction/include/neuralnet.cpp/algebra_span.hpp
     engine/abstraction/include/neuralnet.cpp/backend/compute_gpu_storage.hpp
-    engine/abstraction/include/neuralnet.cpp/compute_engine.hpp
-    engine/abstraction/include/neuralnet.cpp/compute_tensor.hpp
     exstl/include/exstl/assert.hpp
     engine/abstraction/include/neuralnet.cpp/core_config.hpp
     engine/abstraction/include/neuralnet.cpp/core_domain.hpp
@@ -625,7 +629,6 @@ set(NN_MOD_ENGINE_HEADERS
     exstl/include/exstl/errors.hpp
     exstl/include/exstl/observer_ptr.hpp
     exstl/include/exstl/parallel.hpp
-    engine/abstraction/include/neuralnet.cpp/core_profile.hpp
     exstl/include/exstl/threadpool.hpp
     engine/abstraction/include/neuralnet.cpp/expr_graph.hpp
     engine/abstraction/include/neuralnet.cpp/expr_op_table.hpp
@@ -639,6 +642,7 @@ set(NN_MOD_ENGINE_HEADERS
     ${NN_KVREC_INC}/kvrecord.hpp
 )
 set(NN_MOD_LAYER_HEADERS
+    ${NN_MOD_COMPUTE_HEADERS}
     exstl/include/exstl/assert.hpp
     exstl/include/exstl/errors.hpp
     engine/abstraction/include/neuralnet.cpp/precision.hpp
@@ -664,6 +668,7 @@ set(NN_MOD_LAYER_HEADERS
     include/neuralnet.cpp/tensor_schema.hpp
 )
 set(NN_MOD_LOSS_HEADERS
+    ${NN_MOD_COMPUTE_HEADERS}
     exstl/include/exstl/assert.hpp
     exstl/include/exstl/errors.hpp
     engine/abstraction/include/neuralnet.cpp/precision.hpp
@@ -676,6 +681,7 @@ set(NN_MOD_LOSS_HEADERS
     include/neuralnet.cpp/tensor_schema.hpp
 )
 set(NN_MOD_OPT_HEADERS
+    ${NN_MOD_COMPUTE_HEADERS}
     exstl/include/exstl/assert.hpp
     engine/abstraction/include/neuralnet.cpp/core_config.hpp
     exstl/include/exstl/errors.hpp
@@ -690,6 +696,7 @@ set(NN_MOD_OPT_HEADERS
     include/neuralnet.cpp/tensor_schema.hpp
 )
 set(NN_MOD_MODEL_HEADERS
+    ${NN_MOD_COMPUTE_HEADERS}
     exstl/include/exstl/assert.hpp
     engine/abstraction/include/neuralnet.cpp/core_config.hpp
     exstl/include/exstl/errors.hpp
@@ -724,6 +731,7 @@ set(NN_MOD_MODEL_HEADERS
     include/neuralnet.cpp/training_session.hpp
 )
 set(NN_MOD_TRAIN_HEADERS
+    ${NN_MOD_COMPUTE_HEADERS}
     exstl/include/exstl/assert.hpp
     engine/abstraction/include/neuralnet.cpp/core_config.hpp
     exstl/include/exstl/errors.hpp
@@ -775,6 +783,7 @@ set(NN_MOD_TRAIN_HEADERS
     include/neuralnet.cpp/training_session.hpp
 )
 set(NN_MOD_DOMAIN_HEADERS
+    ${NN_MOD_COMPUTE_HEADERS}
     exstl/include/exstl/assert.hpp
     exstl/include/exstl/errors.hpp
     engine/abstraction/include/neuralnet.cpp/precision.hpp
@@ -805,19 +814,17 @@ set(NN_MOD_DOMAIN_HEADERS
     include/neuralnet.cpp/tensor_schema.hpp
 )
 set(NN_MOD_CLI_HEADERS
+    ${NN_MOD_COMPUTE_HEADERS}
     engine/abstraction/include/neuralnet.cpp/algebra_matrix.hpp
     engine/abstraction/include/neuralnet.cpp/algebra_ops.hpp
     engine/abstraction/include/neuralnet.cpp/algebra_span.hpp
     engine/abstraction/include/neuralnet.cpp/backend/compute_gpu_storage.hpp
-    engine/abstraction/include/neuralnet.cpp/compute_engine.hpp
-    engine/abstraction/include/neuralnet.cpp/compute_tensor.hpp
     exstl/include/exstl/assert.hpp
     engine/abstraction/include/neuralnet.cpp/core_config.hpp
     engine/abstraction/include/neuralnet.cpp/core_domain.hpp
     engine/abstraction/include/neuralnet.cpp/core_env.hpp
     exstl/include/exstl/errors.hpp
     exstl/include/exstl/parallel.hpp
-    engine/abstraction/include/neuralnet.cpp/core_profile.hpp
     exstl/include/exstl/threadpool.hpp
     engine/abstraction/include/neuralnet.cpp/expr_graph.hpp
     engine/abstraction/include/neuralnet.cpp/expr_op_table.hpp
@@ -1052,7 +1059,9 @@ function(nn_add_module modname source)
         add_custom_command(
             OUTPUT ${_bmi}
             COMMAND ${CMAKE_CXX_COMPILER} ${_flags} --precompile
+                    -MD -MF "${_bmi}.d" -MT "${_bmi}"
                     -o ${_bmi} -x c++-module ${NN_LIB_SOURCE_DIR}/${source}
+            DEPFILE "${_bmi}.d"
             DEPENDS ${NN_LIB_SOURCE_DIR}/${source} ${_file_deps}
             COMMENT "[exstl] module BMI: ${_cpp}"
             VERBATIM
@@ -1448,6 +1457,9 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
 
     # -- P2a: TrainingSession (Model + Optimizer 同生共死, docs/internal/29) --
     nn_add_test_target(training_session_test)
+    if(NN_ENABLE_TESTS OR NN_ENABLE_PROBES)
+        nn_add_test_target(step_graph_test)
+    endif()
 
     # ── RL 公共基础：有序 tensor schema / 具名张量 / 梯度包（docs/internal/31 §3）
     nn_add_test_target(tensor_schema_test)
@@ -1612,6 +1624,11 @@ if(NN_ENABLE_TESTS)
     # 默认的纯 CPU cnn_test 测不出"只在 GPU 触发"的表达式结构回归
     # （如 MaxPool2D 裸视图根 → 空指令表）。无 Vulkan 构建下返回 77 = SKIP。
     nn_add_test_variant(cnn_test_gpu cnn_test --gpu)
+    nn_add_test_variant(step_graph_test_gpu step_graph_test --gpu)
+    # Exercise heap-backed trace paths in a modular consumer, including process exit.
+    nn_add_test_variant(training_session_profile_path_test training_session_test)
+    set_tests_properties(training_session_profile_path_test PROPERTIES
+        ENVIRONMENT "NN_PROFILE_TRACE=training_session_profile_path_test.json")
     # CNN / RAPT 的 f16 端到端变体（P2-3）：Conv2D 权重/梯度按 param、融合算子
     # 按 compute 走 f16 → 断言"loss 有限且下降 / 梯度无 NaN"。CPU 与 GPU
     # 各一条（GPU 才暴露精度边界 cast 与 f16/f32 槽位错配）。
@@ -1725,6 +1742,9 @@ endif()
 # 默认不并入本仓 ctest；审查与完整验收时可显式设置 NN_BUILD_TESTS=ON。
 option(NN_BUILD_TESTS "Build compute.neuralnet.cpp self-tests" OFF)
 add_subdirectory(engine)
+if(TARGET step_graph_test AND TARGET nn_gpu AND TARGET nn_kernelgen)
+    add_dependencies(step_graph_test nn_kernelgen)
+endif()
 
 # 门面携带引擎 .so：外部消费方只写 `target_link_libraries(app PRIVATE
 # neuralnet::nn)`（AGENTS §1 / docs/usage/05-consume-as-library）。少了这两行，

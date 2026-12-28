@@ -1,0 +1,184 @@
+stage,operation,policy,reads,writes_or_results,attributes
+update.B,from_matrix,outside,,t24#0:784x4:f32,
+update.B,from_matrix,outside,,t25#0:10x4:f32,
+update.B,begin_batch,outside,,,
+fwd.layer#0,import,outside,p.0#1:32x784:f32,,
+fwd.layer#0,import,outside,t24#0:784x4:f32,,
+fwd.layer#0,import,outside,p.1#1:32x1:f32,,
+fwd.layer#0,eval_expr,record,p.0#1:32x784:f32 t24#0:784x4:f32 p.1#1:32x1:f32,t26#0:32x4:f32,"key=c2aca8a29eb4617f view=0,0,0,0 view=0,0,0,0 view=7,0,0,0 mm=0,1,0,0,784,1 i=32 i=4"
+fwd.layer#1,import,outside,t26#0:32x4:f32,,
+fwd.layer#1,import,outside,t26#0:32x4:f32,,
+fwd.layer#1,eval_expr,record,t26#0:32x4:f32 t26#0:32x4:f32,t27#0:32x4:f32,"key=9edaf38dbf9a74ad view=0,0,0,0 view=3,0,0,0 rp=1023410176 rp=1023410176 rp=1023410176 rp=1023410176 rp=925353388 i=32 i=4"
+fwd.layer#1,import,outside,t27#0:32x4:f32,,
+fwd.layer#1,import,outside,p.2#1:32x1:f32,,
+fwd.layer#1,import,outside,p.3#1:32x1:f32,,
+fwd.layer#1,eval_expr,record,t27#0:32x4:f32 p.2#1:32x1:f32 p.3#1:32x1:f32,t28#0:32x4:f32,"key=c124f82751d9f81f view=0,0,0,0 view=7,0,0,0 view=7,0,0,0 i=32 i=4"
+fwd.layer#2,import,outside,t28#0:32x4:f32,,
+fwd.layer#2,eval_expr,record,t28#0:32x4:f32,t29#0:32x4:f32,"key=25d71a9492225d64 view=0,0,0,0 i=32 i=4"
+fwd.layer#3,import,outside,p.4#1:10x32:f32,,
+fwd.layer#3,import,outside,t29#0:32x4:f32,,
+fwd.layer#3,import,outside,p.5#1:10x1:f32,,
+fwd.layer#3,eval_expr,record,p.4#1:10x32:f32 t29#0:32x4:f32 p.5#1:10x1:f32,t30#0:10x4:f32,"key=c2aca8a29eb4617f view=0,0,0,0 view=0,0,0,0 view=7,0,0,0 mm=0,1,0,0,32,1 i=10 i=4"
+update.B,end_batch,outside,,,
+loss,import,outside,t30#0:10x4:f32,,
+loss,eval_expr_reduce,record,t30#0:10x4:f32,t31#0:1x4:f32,"key=990a6f3aa63211d8 view=0,0,0,0 i=10 i=4"
+loss,import,outside,t30#0:10x4:f32,,
+loss,import,outside,t31#0:1x4:f32,,
+loss,eval_expr_reduce,record,t30#0:10x4:f32 t31#0:1x4:f32,t32#0:1x4:f32,"key=06a6a33b7ea1b1e7 view=0,0,0,0 view=8,0,0,0 i=10 i=4"
+loss,import,outside,t30#0:10x4:f32,,
+loss,import,outside,t31#0:1x4:f32,,
+loss,eval_expr,record,t30#0:10x4:f32 t31#0:1x4:f32,t33#0:10x4:f32,"key=622d4de28e3eca80 view=0,0,0,0 view=8,0,0,0 i=10 i=4"
+loss,import,outside,t33#0:10x4:f32,,
+loss,import,outside,t32#0:1x4:f32,,
+loss,eval_expr,record,t33#0:10x4:f32 t32#0:1x4:f32,t34#0:10x4:f32,"key=99ac81b9f0308ab8 view=0,0,0,0 view=8,0,0,0 i=10 i=4"
+loss,import,outside,t32#0:1x4:f32,,
+loss,eval_expr,record,t32#0:1x4:f32,t35#0:1x4:f32,"key=da5612b3db2941a7 view=0,0,0,0 i=1 i=4"
+loss,import,outside,t33#0:10x4:f32,,
+loss,import,outside,t35#0:1x4:f32,,
+loss,eval_expr,record,t33#0:10x4:f32 t35#0:1x4:f32,t36#0:10x4:f32,"key=622d4de28e3eca80 view=0,0,0,0 view=8,0,0,0 i=10 i=4"
+loss,import,outside,t34#0:10x4:f32,,
+loss,import,outside,t25#0:10x4:f32,,
+loss,eval_expr,record,t34#0:10x4:f32 t25#0:10x4:f32,t37#0:10x4:f32,"key=ce452e6eba6316a2 view=0,0,0,0 view=0,0,0,0 rp=1048576000 i=10 i=4"
+loss,import,outside,t25#0:10x4:f32,,
+loss,import,outside,t36#0:10x4:f32,,
+loss,eval_expr_reduce,record,t25#0:10x4:f32 t36#0:10x4:f32,t38#0:1x4:f32,"key=a148db650d790c42 view=0,0,0,0 view=0,0,0,0 i=10 i=4"
+loss,import,outside,t38#0:1x4:f32,,
+loss,eval_expr_reduce,record,t38#0:1x4:f32,t39#0:1x1:f32,"key=907399e90fa111b3 view=0,0,0,0 i=1 i=4"
+loss,read,outside,t39#0:1x1:f32,,
+loss,to_matrix,outside,t39#0:1x1:f32,,
+update.B,begin_batch,outside,,,
+bwd.layer#3,import,outside,p.4#1:10x32:f32,,
+bwd.layer#3,import,outside,t37#0:10x4:f32,,
+bwd.layer#3,eval_expr,record,p.4#1:10x32:f32 t37#0:10x4:f32,t40#0:32x4:f32,"key=6996c1ccdb7656fc view=0,0,0,0 view=0,0,0,0 mm=0,1,1,0,10,1 i=32 i=4"
+bwd.layer#3,eval_expr_into,record,grad.4#2:10x32:f32 t37#0:10x4:f32 t29#0:32x4:f32,grad.4#3:10x32:f32,"key=71733007a831714a view=0,0,0,0 view=0,0,0,0 view=0,0,0,0 mm=1,2,0,1,4,1 i=10 i=32"
+bwd.layer#3,import,outside,grad.4#3:10x32:f32,,
+bwd.layer#3,import,outside,t37#0:10x4:f32,,
+bwd.layer#3,import,outside,t29#0:32x4:f32,,
+bwd.layer#3,import,outside,grad.4#3:10x32:f32,,
+bwd.layer#3,import,outside,t37#0:10x4:f32,,
+bwd.layer#3,eval_expr_reduce,record,t37#0:10x4:f32,t41#0:10x1:f32,"key=907399e90fa111b3 view=0,0,0,0 i=10 i=4"
+bwd.layer#3,eval_expr_into,record,grad.5#2:10x1:f32 t41#0:10x1:f32,grad.5#3:10x1:f32,"key=5dad3002b32d3687 view=0,0,0,0 view=0,0,0,0 i=10 i=1"
+bwd.layer#3,import,outside,grad.5#3:10x1:f32,,
+bwd.layer#3,import,outside,t41#0:10x1:f32,,
+bwd.layer#3,import,outside,grad.5#3:10x1:f32,,
+bwd.layer#2,import,outside,t40#0:32x4:f32,,
+bwd.layer#2,import,outside,t28#0:32x4:f32,,
+bwd.layer#2,eval_expr,record,t40#0:32x4:f32 t28#0:32x4:f32,t42#0:32x4:f32,"key=65601d899e6e7895 view=0,0,0,0 view=0,0,0,0 i=32 i=4"
+bwd.layer#1,import,outside,t42#0:32x4:f32,,
+bwd.layer#1,import,outside,p.2#1:32x1:f32,,
+bwd.layer#1,import,outside,t27#0:32x4:f32,,
+bwd.layer#1,import,outside,t26#0:32x4:f32,,
+bwd.layer#1,import,outside,t26#0:32x4:f32,,
+bwd.layer#1,eval_expr,record,t42#0:32x4:f32 p.2#1:32x1:f32 t27#0:32x4:f32 t26#0:32x4:f32 t26#0:32x4:f32,t43#0:32x4:f32,"key=ad430c53bbbd4899 view=0,0,0,0 view=7,0,0,0 view=0,0,0,0 view=0,0,0,0 view=3,0,0,0 rp=1023410176 rp=1023410176 rp=1023410176 rp=1023410176 rp=1023410176 rp=925353388 i=32 i=4"
+bwd.layer#1,import,outside,t42#0:32x4:f32,,
+bwd.layer#1,import,outside,t27#0:32x4:f32,,
+bwd.layer#1,eval_expr_reduce,record,t42#0:32x4:f32 t27#0:32x4:f32,t44#0:32x1:f32,"key=4eadfe359bfad4fc view=0,0,0,0 view=0,0,0,0 i=32 i=4"
+bwd.layer#1,eval_expr_into,record,grad.2#2:32x1:f32 t44#0:32x1:f32,grad.2#3:32x1:f32,"key=5dad3002b32d3687 view=0,0,0,0 view=0,0,0,0 i=32 i=1"
+bwd.layer#1,import,outside,grad.2#3:32x1:f32,,
+bwd.layer#1,import,outside,t44#0:32x1:f32,,
+bwd.layer#1,import,outside,grad.2#3:32x1:f32,,
+bwd.layer#1,import,outside,t42#0:32x4:f32,,
+bwd.layer#1,eval_expr_reduce,record,t42#0:32x4:f32,t45#0:32x1:f32,"key=907399e90fa111b3 view=0,0,0,0 i=32 i=4"
+bwd.layer#1,eval_expr_into,record,grad.3#2:32x1:f32 t45#0:32x1:f32,grad.3#3:32x1:f32,"key=5dad3002b32d3687 view=0,0,0,0 view=0,0,0,0 i=32 i=1"
+bwd.layer#1,import,outside,grad.3#3:32x1:f32,,
+bwd.layer#1,import,outside,t45#0:32x1:f32,,
+bwd.layer#1,import,outside,grad.3#3:32x1:f32,,
+bwd.layer#0,import,outside,p.0#1:32x784:f32,,
+bwd.layer#0,import,outside,t43#0:32x4:f32,,
+bwd.layer#0,eval_expr,record,p.0#1:32x784:f32 t43#0:32x4:f32,t46#0:784x4:f32,"key=6996c1ccdb7656fc view=0,0,0,0 view=0,0,0,0 mm=0,1,1,0,32,1 i=784 i=4"
+bwd.layer#0,eval_expr_into,record,grad.0#2:32x784:f32 t43#0:32x4:f32 t24#0:784x4:f32,grad.0#3:32x784:f32,"key=71733007a831714a view=0,0,0,0 view=0,0,0,0 view=0,0,0,0 mm=1,2,0,1,4,1 i=32 i=784"
+bwd.layer#0,import,outside,grad.0#3:32x784:f32,,
+bwd.layer#0,import,outside,t43#0:32x4:f32,,
+bwd.layer#0,import,outside,t24#0:784x4:f32,,
+bwd.layer#0,import,outside,grad.0#3:32x784:f32,,
+bwd.layer#0,import,outside,t43#0:32x4:f32,,
+bwd.layer#0,eval_expr_reduce,record,t43#0:32x4:f32,t47#0:32x1:f32,"key=907399e90fa111b3 view=0,0,0,0 i=32 i=4"
+bwd.layer#0,eval_expr_into,record,grad.1#2:32x1:f32 t47#0:32x1:f32,grad.1#3:32x1:f32,"key=5dad3002b32d3687 view=0,0,0,0 view=0,0,0,0 i=32 i=1"
+bwd.layer#0,import,outside,grad.1#3:32x1:f32,,
+bwd.layer#0,import,outside,t47#0:32x1:f32,,
+bwd.layer#0,import,outside,grad.1#3:32x1:f32,,
+update.B,end_batch,outside,,,
+update.B,end_batch,outside,,,
+update.B,begin_batch,outside,,,
+update.B,begin_expr,record,,,
+update.B,eval_expr_into,record,m.0#1:32x784:f32 grad.0#3:32x784:f32,m.0#2:32x784:f32,"key=fd3bd5767952c708 view=0,0,0,0 view=0,0,0,0 rp=1063675494 rp=1036831952 i=32 i=784"
+update.B,eval_expr_into,record,v.0#1:32x784:f32 grad.0#3:32x784:f32,v.0#2:32x784:f32,"key=c6ac31d73a1e1d3c view=0,0,0,0 view=0,0,0,0 rp=1065336439 rp=981668352 i=32 i=784"
+update.B,eval_expr_into,record,p.0#1:32x784:f32 m.0#2:32x784:f32 v.0#2:32x784:f32,p.0#2:32x784:f32,"key=22c982214821529b view=0,0,0,0 view=0,0,0,0 view=0,0,0,0 rp=964891247 rp=1084779463 rp=1140465988 rp=841731191 i=32 i=784"
+update.B,eval_expr_into,record,m.1#1:32x1:f32 grad.1#3:32x1:f32,m.1#2:32x1:f32,"key=fd3bd5767952c708 view=0,0,0,0 view=0,0,0,0 rp=1063675494 rp=1036831952 i=32 i=1"
+update.B,eval_expr_into,record,v.1#1:32x1:f32 grad.1#3:32x1:f32,v.1#2:32x1:f32,"key=c6ac31d73a1e1d3c view=0,0,0,0 view=0,0,0,0 rp=1065336439 rp=981668352 i=32 i=1"
+update.B,eval_expr_into,record,p.1#1:32x1:f32 m.1#2:32x1:f32 v.1#2:32x1:f32,p.1#2:32x1:f32,"key=22c982214821529b view=0,0,0,0 view=0,0,0,0 view=0,0,0,0 rp=964891247 rp=1084779463 rp=1140465988 rp=841731191 i=32 i=1"
+update.B,eval_expr_into,record,m.2#1:32x1:f32 grad.2#3:32x1:f32,m.2#2:32x1:f32,"key=fd3bd5767952c708 view=0,0,0,0 view=0,0,0,0 rp=1063675494 rp=1036831952 i=32 i=1"
+update.B,eval_expr_into,record,v.2#1:32x1:f32 grad.2#3:32x1:f32,v.2#2:32x1:f32,"key=c6ac31d73a1e1d3c view=0,0,0,0 view=0,0,0,0 rp=1065336439 rp=981668352 i=32 i=1"
+update.B,eval_expr_into,record,p.2#1:32x1:f32 m.2#2:32x1:f32 v.2#2:32x1:f32,p.2#2:32x1:f32,"key=22c982214821529b view=0,0,0,0 view=0,0,0,0 view=0,0,0,0 rp=964891247 rp=1084779463 rp=1140465988 rp=841731191 i=32 i=1"
+update.B,eval_expr_into,record,m.3#1:32x1:f32 grad.3#3:32x1:f32,m.3#2:32x1:f32,"key=fd3bd5767952c708 view=0,0,0,0 view=0,0,0,0 rp=1063675494 rp=1036831952 i=32 i=1"
+update.B,eval_expr_into,record,v.3#1:32x1:f32 grad.3#3:32x1:f32,v.3#2:32x1:f32,"key=c6ac31d73a1e1d3c view=0,0,0,0 view=0,0,0,0 rp=1065336439 rp=981668352 i=32 i=1"
+update.B,eval_expr_into,record,p.3#1:32x1:f32 m.3#2:32x1:f32 v.3#2:32x1:f32,p.3#2:32x1:f32,"key=22c982214821529b view=0,0,0,0 view=0,0,0,0 view=0,0,0,0 rp=964891247 rp=1084779463 rp=1140465988 rp=841731191 i=32 i=1"
+update.B,eval_expr_into,record,m.4#1:10x32:f32 grad.4#3:10x32:f32,m.4#2:10x32:f32,"key=fd3bd5767952c708 view=0,0,0,0 view=0,0,0,0 rp=1063675494 rp=1036831952 i=10 i=32"
+update.B,eval_expr_into,record,v.4#1:10x32:f32 grad.4#3:10x32:f32,v.4#2:10x32:f32,"key=c6ac31d73a1e1d3c view=0,0,0,0 view=0,0,0,0 rp=1065336439 rp=981668352 i=10 i=32"
+update.B,eval_expr_into,record,p.4#1:10x32:f32 m.4#2:10x32:f32 v.4#2:10x32:f32,p.4#2:10x32:f32,"key=22c982214821529b view=0,0,0,0 view=0,0,0,0 view=0,0,0,0 rp=964891247 rp=1084779463 rp=1140465988 rp=841731191 i=10 i=32"
+update.B,eval_expr_into,record,m.5#1:10x1:f32 grad.5#3:10x1:f32,m.5#2:10x1:f32,"key=fd3bd5767952c708 view=0,0,0,0 view=0,0,0,0 rp=1063675494 rp=1036831952 i=10 i=1"
+update.B,eval_expr_into,record,v.5#1:10x1:f32 grad.5#3:10x1:f32,v.5#2:10x1:f32,"key=c6ac31d73a1e1d3c view=0,0,0,0 view=0,0,0,0 rp=1065336439 rp=981668352 i=10 i=1"
+update.B,eval_expr_into,record,p.5#1:10x1:f32 m.5#2:10x1:f32 v.5#2:10x1:f32,p.5#2:10x1:f32,"key=22c982214821529b view=0,0,0,0 view=0,0,0,0 view=0,0,0,0 rp=964891247 rp=1084779463 rp=1140465988 rp=841731191 i=10 i=1"
+update.B,end_expr,record,,,
+update.B,import,outside,m.0#2:32x784:f32,,
+update.B,import,outside,grad.0#3:32x784:f32,,
+update.B,import,outside,v.0#2:32x784:f32,,
+update.B,import,outside,grad.0#3:32x784:f32,,
+update.B,import,outside,p.0#2:32x784:f32,,
+update.B,import,outside,p.0#2:32x784:f32,,
+update.B,import,outside,m.0#2:32x784:f32,,
+update.B,import,outside,v.0#2:32x784:f32,,
+update.B,import,outside,m.1#2:32x1:f32,,
+update.B,import,outside,grad.1#3:32x1:f32,,
+update.B,import,outside,v.1#2:32x1:f32,,
+update.B,import,outside,grad.1#3:32x1:f32,,
+update.B,import,outside,p.1#2:32x1:f32,,
+update.B,import,outside,p.1#2:32x1:f32,,
+update.B,import,outside,m.1#2:32x1:f32,,
+update.B,import,outside,v.1#2:32x1:f32,,
+update.B,import,outside,m.2#2:32x1:f32,,
+update.B,import,outside,grad.2#3:32x1:f32,,
+update.B,import,outside,v.2#2:32x1:f32,,
+update.B,import,outside,grad.2#3:32x1:f32,,
+update.B,import,outside,p.2#2:32x1:f32,,
+update.B,import,outside,p.2#2:32x1:f32,,
+update.B,import,outside,m.2#2:32x1:f32,,
+update.B,import,outside,v.2#2:32x1:f32,,
+update.B,import,outside,m.3#2:32x1:f32,,
+update.B,import,outside,grad.3#3:32x1:f32,,
+update.B,import,outside,v.3#2:32x1:f32,,
+update.B,import,outside,grad.3#3:32x1:f32,,
+update.B,import,outside,p.3#2:32x1:f32,,
+update.B,import,outside,p.3#2:32x1:f32,,
+update.B,import,outside,m.3#2:32x1:f32,,
+update.B,import,outside,v.3#2:32x1:f32,,
+update.B,import,outside,m.4#2:10x32:f32,,
+update.B,import,outside,grad.4#3:10x32:f32,,
+update.B,import,outside,v.4#2:10x32:f32,,
+update.B,import,outside,grad.4#3:10x32:f32,,
+update.B,import,outside,p.4#2:10x32:f32,,
+update.B,import,outside,p.4#2:10x32:f32,,
+update.B,import,outside,m.4#2:10x32:f32,,
+update.B,import,outside,v.4#2:10x32:f32,,
+update.B,import,outside,m.5#2:10x1:f32,,
+update.B,import,outside,grad.5#3:10x1:f32,,
+update.B,import,outside,v.5#2:10x1:f32,,
+update.B,import,outside,grad.5#3:10x1:f32,,
+update.B,import,outside,p.5#2:10x1:f32,,
+update.B,import,outside,p.5#2:10x1:f32,,
+update.B,import,outside,m.5#2:10x1:f32,,
+update.B,import,outside,v.5#2:10x1:f32,,
+update.B,zero,record,,grad.0#4:32x784:f32,
+update.B,import,outside,grad.0#4:32x784:f32,,
+update.B,zero,record,,grad.1#4:32x1:f32,
+update.B,import,outside,grad.1#4:32x1:f32,,
+update.B,zero,record,,grad.2#4:32x1:f32,
+update.B,import,outside,grad.2#4:32x1:f32,,
+update.B,zero,record,,grad.3#4:32x1:f32,
+update.B,import,outside,grad.3#4:32x1:f32,,
+update.B,zero,record,,grad.4#4:10x32:f32,
+update.B,import,outside,grad.4#4:10x32:f32,,
+update.B,zero,record,,grad.5#4:10x1:f32,
+update.B,import,outside,grad.5#4:10x1:f32,,
+update.B,end_batch,outside,,,
+update.B,release_idle_pool_blocks,outside,,,

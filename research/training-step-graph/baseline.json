@@ -1,0 +1,542 @@
+{
+  "platform": "Windows",
+  "build": {
+    "CMAKE_CXX_COMPILER_ID": "Clang",
+    "CMAKE_CXX_COMPILER_VERSION": "23.1.5",
+    "CMAKE_CXX_COMPILER": "clang++.exe",
+    "CMAKE_BUILD_TYPE": "Release",
+    "CMAKE_CXX_FLAGS": "",
+    "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG",
+    "NN_ENABLE_LTO": "OFF",
+    "NN_ENABLE_NATIVE": "ON",
+    "NN_ENABLE_GPU": "ON"
+  },
+  "policy": {
+    "record": [
+      "begin_expr",
+      "cast",
+      "clone",
+      "create_tensor",
+      "end_expr",
+      "eval_expr",
+      "eval_expr_into",
+      "eval_expr_reduce",
+      "gather_rows",
+      "rearrange_3d",
+      "reshape",
+      "scatter_add_rows",
+      "transpose",
+      "try_create_tensor",
+      "zero"
+    ],
+    "outside": [
+      "batch_active",
+      "begin_batch",
+      "copy_from",
+      "describe",
+      "device",
+      "domain",
+      "dump_temp_stats",
+      "end_batch",
+      "flush_batch",
+      "from_matrix",
+      "get_index",
+      "import",
+      "keepalive",
+      "poll_scalar_readback",
+      "pool_stats",
+      "read",
+      "release_idle_pool_blocks",
+      "reset_temp_stats",
+      "scalar_readback_slots",
+      "set_index",
+      "submit_scalar_readback",
+      "temp_stats",
+      "to_matrix",
+      "write"
+    ],
+    "reject": [
+      "accumulate",
+      "add_inplace",
+      "batched_matmul",
+      "cast_into",
+      "col2im",
+      "col_reduce_max",
+      "col_reduce_sum",
+      "copy_into",
+      "create_offload_buffer",
+      "eval_expr_multi_into",
+      "eval_expr_reduce_into",
+      "grouped_reduce_max",
+      "grouped_reduce_sum",
+      "im2col",
+      "insert_rows",
+      "matmul",
+      "matmul_q",
+      "matmul_q_i8",
+      "matmul_q_t",
+      "matmul_with_bias",
+      "offload_restore",
+      "offload_save",
+      "outer_col",
+      "quantize_i8",
+      "quantized_adamw_step",
+      "row_reduce_sum",
+      "scale_inplace",
+      "scan_prefix_outer",
+      "scan_suffix_outer",
+      "slice_rows",
+      "trit_pack",
+      "trit_pack_into",
+      "unpack_i8"
+    ]
+  },
+  "cases": {
+    "gpt": {
+      "cpu": {
+        "sha256": "3c07ffa0514ad74ed49b77e1845d7d5777351858e874455b32f973fa8f34441f",
+        "checks": {
+          "A": {
+            "loss": 4.181886672973633,
+            "units": 30,
+            "loss_error": 5.732547858627868e-08,
+            "gradient_error": 3.568173853607526e-09,
+            "sum_gradient_error": 1.070452155804702e-07,
+            "sum_gradient_sha256": "112b540f7fa355c5be46ab231efb016c169a149f7fc74eeb0cc938ca08b40df1",
+            "adam_error": {
+              "m": 8.045972776926646e-10,
+              "v": 1.2001314791129994e-12,
+              "p": 5.964501914590414e-08
+            }
+          },
+          "B": {
+            "loss": 4.177154541015625,
+            "units": 28,
+            "loss_error": 2.553700424456906e-07,
+            "gradient_error": 3.4574695537137323e-09,
+            "sum_gradient_error": 9.680914758725123e-08,
+            "sum_gradient_sha256": "770b475d513afd345f777b6d1eccf9e128c751f6a9d32251f5aa97dfcea69b0a",
+            "adam_error": {
+              "m": 1.2836899321300166e-09,
+              "v": 4.396366625782078e-12,
+              "p": 5.896228794100011e-08
+            }
+          }
+        }
+      },
+      "gpu": {
+        "sha256": "cedc4b24a57f18fc708e836e0a0fe7eabf3adab040a1c2f02450d255376a3a48",
+        "checks": {
+          "A": {
+            "loss": 4.181886672973633,
+            "units": 30,
+            "loss_error": 5.648709056060852e-08,
+            "gradient_error": 3.561571648713624e-09,
+            "sum_gradient_error": 1.0684714946140872e-07,
+            "sum_gradient_sha256": "b2ebce608c49ed65498dcaa3ed232e9f94d1caf4ef2bce77367fdbc71ef03bae",
+            "adam_error": {
+              "m": 4.5709480644973155e-10,
+              "v": 2.1191926252023263e-12,
+              "p": 5.964271854175252e-08
+            }
+          },
+          "B": {
+            "loss": 4.177154064178467,
+            "units": 28,
+            "loss_error": 2.1312544795648591e-07,
+            "gradient_error": 3.4537304335890973e-09,
+            "sum_gradient_error": 9.670445211273915e-08,
+            "sum_gradient_sha256": "6db784fcfa41979632d9fefafd5a31a8f3824f83c872a251eccc75aeedd33478",
+            "adam_error": {
+              "m": 1.0353096158155495e-09,
+              "v": 9.510549086547831e-12,
+              "p": 5.8956228121687104e-08
+            }
+          }
+        }
+      },
+      "cpu_gpu_max_abs": {
+        "step": 0.0,
+        "p": 2.0958887944289017e-05,
+        "m": 1.30385160446167e-08,
+        "v": 3.637978807091713e-11,
+        "cleared": 0.0,
+        "input": 0.0,
+        "mask": 0.0,
+        "labels": 0.0,
+        "docs": 0.0,
+        "lr": 0.0,
+        "units": 0.0,
+        "logits": 1.7881393432617188e-07,
+        "dlogits": 6.402842700481415e-10,
+        "grad": 8.940696716308594e-08,
+        "loss": 4.76837158203125e-07
+      },
+      "inventory": {
+        "parameter_tensors": 22,
+        "device_local_pool_peak_bytes": 8388608,
+        "A": {
+          "dispatches": 154,
+          "inventory_rows": 679,
+          "operations": {
+            "begin_batch": 3,
+            "begin_expr": 1,
+            "cast": 1,
+            "clone": 1,
+            "copy_from": 5,
+            "create_tensor": 6,
+            "end_batch": 4,
+            "end_expr": 1,
+            "eval_expr": 36,
+            "eval_expr_into": 90,
+            "eval_expr_reduce": 15,
+            "from_matrix": 1,
+            "gather_rows": 2,
+            "import": 453,
+            "rearrange_3d": 16,
+            "release_idle_pool_blocks": 1,
+            "reshape": 1,
+            "scatter_add_rows": 2,
+            "submit_scalar_readback": 1,
+            "transpose": 16,
+            "write": 5,
+            "zero": 23
+          },
+          "dsl": {
+            "dsl::compute": 30,
+            "dsl::compute_into": 90,
+            "dsl::compute_reduce": 15,
+            "dsl::compute_reduce_into": 0
+          },
+          "timestamp_pairs": 154,
+          "gpu_kernel_ms": 10.031181,
+          "readback_polls": 2
+        },
+        "B": {
+          "dispatches": 154,
+          "inventory_rows": 677,
+          "operations": {
+            "begin_batch": 3,
+            "begin_expr": 1,
+            "cast": 1,
+            "clone": 1,
+            "copy_from": 4,
+            "create_tensor": 5,
+            "end_batch": 4,
+            "end_expr": 1,
+            "eval_expr": 36,
+            "eval_expr_into": 90,
+            "eval_expr_reduce": 15,
+            "from_matrix": 1,
+            "gather_rows": 2,
+            "import": 453,
+            "rearrange_3d": 16,
+            "release_idle_pool_blocks": 1,
+            "reshape": 1,
+            "scatter_add_rows": 2,
+            "submit_scalar_readback": 1,
+            "transpose": 16,
+            "write": 4,
+            "zero": 23
+          },
+          "dsl": {
+            "dsl::compute": 30,
+            "dsl::compute_into": 90,
+            "dsl::compute_reduce": 15,
+            "dsl::compute_reduce_into": 0
+          },
+          "timestamp_pairs": 154,
+          "gpu_kernel_ms": 5.163329,
+          "readback_polls": 2
+        }
+      },
+      "benchmark": {
+        "warmup": 20,
+        "updates": 200,
+        "trials": [
+          {
+            "first_update_ms": 19462.6077,
+            "window_ms": 1117.12,
+            "ms_per_update": 5.5855999999999995,
+            "host_p50_ms": 5.5499,
+            "host_p95_ms": 5.8279,
+            "units_per_s": 5191.922085362361,
+            "final_loss": 0.656080842
+          },
+          {
+            "first_update_ms": 10058.4534,
+            "window_ms": 1207.7622,
+            "ms_per_update": 6.038810999999999,
+            "host_p50_ms": 5.69235,
+            "host_p95_ms": 7.4228,
+            "units_per_s": 4802.269850803412,
+            "final_loss": 0.656080842
+          },
+          {
+            "first_update_ms": 11386.5831,
+            "window_ms": 1268.7605,
+            "ms_per_update": 6.343802500000001,
+            "host_p50_ms": 6.05065,
+            "host_p95_ms": 7.6313,
+            "units_per_s": 4571.3907392293495,
+            "final_loss": 0.656080842
+          }
+        ],
+        "median": {
+          "first_update_ms": 11386.5831,
+          "window_ms": 1207.7622,
+          "ms_per_update": 6.038810999999999,
+          "host_p50_ms": 5.69235,
+          "host_p95_ms": 7.4228,
+          "units_per_s": 4802.269850803412,
+          "final_loss": 0.656080842
+        }
+      }
+    },
+    "mnist": {
+      "cpu": {
+        "sha256": "e05083f6ca0e216f8b24fddfef10ab001eac73defaaffedae7fe7d6707cca33b",
+        "checks": {
+          "A": {
+            "loss": 2.2619900703430176,
+            "units": 4,
+            "loss_error": 1.9004300177982714e-07,
+            "gradient_error": 7.4343844413959914e-09,
+            "sum_gradient_error": 2.9737537765583966e-08,
+            "sum_gradient_sha256": "e6547247c99dd52f3805d7586d4603a54f444328266ae60d7d4837c7efb63f6d",
+            "adam_error": {
+              "m": 1.669231863843379e-09,
+              "v": 6.965483338771186e-12,
+              "p": 5.83583885660488e-08
+            }
+          },
+          "B": {
+            "loss": 2.3964507579803467,
+            "units": 4,
+            "loss_error": 5.871373387478229e-08,
+            "gradient_error": 8.307787319195015e-09,
+            "sum_gradient_error": 3.323114927678006e-08,
+            "sum_gradient_sha256": "1cffa3cf1e70a8a46c2fa99a8b2cc89b3240fb6164f5798eb55214e7dbadab16",
+            "adam_error": {
+              "m": 2.3456757647366544e-09,
+              "v": 1.0127809940523036e-11,
+              "p": 5.73902982914376e-08
+            }
+          }
+        }
+      },
+      "gpu": {
+        "sha256": "4fc86ab439b57c28030a2544da240f37bb6d79bee2f60ae3a12b6dba4b79d0b0",
+        "checks": {
+          "A": {
+            "loss": 2.2619895935058594,
+            "units": 4,
+            "loss_error": 3.0412699558723943e-07,
+            "gradient_error": 8.810962570660053e-09,
+            "sum_gradient_error": 3.524385028264021e-08,
+            "sum_gradient_sha256": "64f25e5857dfe8b232cacbcb3be13f8c21a8bd5e19c0ee079336ede8b88d22f2",
+            "adam_error": {
+              "m": 1.669231863843379e-09,
+              "v": 6.2038393085911414e-12,
+              "p": 5.835838701173657e-08
+            }
+          },
+          "B": {
+            "loss": 2.3964505195617676,
+            "units": 4,
+            "loss_error": 1.620602469998289e-07,
+            "gradient_error": 9.164255659888099e-09,
+            "sum_gradient_error": 3.6657022639552395e-08,
+            "sum_gradient_sha256": "af95b83bc82da4ec8e06c610bf5644c918f9a0d33d1cc4391bd4e85b73bfcc9f",
+            "adam_error": {
+              "m": 2.9314759508736188e-09,
+              "v": 1.862000386775725e-11,
+              "p": 5.7397765429456626e-08
+            }
+          }
+        }
+      },
+      "cpu_gpu_max_abs": {
+        "step": 0.0,
+        "p": 1.1175870895385742e-08,
+        "m": 4.0512531995773315e-08,
+        "v": 2.1827872842550278e-10,
+        "cleared": 0.0,
+        "input": 0.0,
+        "mask": 0.0,
+        "labels": 0.0,
+        "lr": 0.0,
+        "units": 0.0,
+        "logits": 1.695007085800171e-07,
+        "dlogits": 1.4901161193847656e-08,
+        "grad": 4.023313522338867e-07,
+        "loss": 4.76837158203125e-07
+      },
+      "inventory": {
+        "parameter_tensors": 6,
+        "device_local_pool_peak_bytes": 20971520,
+        "A": {
+          "dispatches": 40,
+          "inventory_rows": 183,
+          "operations": {
+            "begin_batch": 3,
+            "begin_expr": 1,
+            "end_batch": 4,
+            "end_expr": 1,
+            "eval_expr": 14,
+            "eval_expr_into": 24,
+            "eval_expr_reduce": 8,
+            "from_matrix": 2,
+            "import": 117,
+            "read": 1,
+            "release_idle_pool_blocks": 1,
+            "to_matrix": 1,
+            "zero": 6
+          },
+          "dsl": {
+            "dsl::compute": 14,
+            "dsl::compute_into": 24,
+            "dsl::compute_reduce": 8,
+            "dsl::compute_reduce_into": 0
+          },
+          "timestamp_pairs": 40,
+          "gpu_kernel_ms": 1.493608,
+          "readback_polls": 0
+        },
+        "B": {
+          "dispatches": 40,
+          "inventory_rows": 183,
+          "operations": {
+            "begin_batch": 3,
+            "begin_expr": 1,
+            "end_batch": 4,
+            "end_expr": 1,
+            "eval_expr": 14,
+            "eval_expr_into": 24,
+            "eval_expr_reduce": 8,
+            "from_matrix": 2,
+            "import": 117,
+            "read": 1,
+            "release_idle_pool_blocks": 1,
+            "to_matrix": 1,
+            "zero": 6
+          },
+          "dsl": {
+            "dsl::compute": 14,
+            "dsl::compute_into": 24,
+            "dsl::compute_reduce": 8,
+            "dsl::compute_reduce_into": 0
+          },
+          "timestamp_pairs": 40,
+          "gpu_kernel_ms": 1.476126,
+          "readback_polls": 0
+        }
+      },
+      "benchmark": {
+        "warmup": 20,
+        "updates": 200,
+        "trials": [
+          {
+            "first_update_ms": 17508.2898,
+            "window_ms": 481.7769,
+            "ms_per_update": 2.4088845,
+            "host_p50_ms": 2.38785,
+            "host_p95_ms": 2.6815,
+            "units_per_s": 1660.51963055929,
+            "final_loss": 0.376912296
+          },
+          {
+            "first_update_ms": 17574.7661,
+            "window_ms": 514.2796,
+            "ms_per_update": 2.571398,
+            "host_p50_ms": 2.4849,
+            "host_p95_ms": 3.038,
+            "units_per_s": 1555.5740496025899,
+            "final_loss": 0.376912296
+          },
+          {
+            "first_update_ms": 6882.7976,
+            "window_ms": 497.6495,
+            "ms_per_update": 2.4882475,
+            "host_p50_ms": 2.43745,
+            "host_p95_ms": 2.8913,
+            "units_per_s": 1607.557126049559,
+            "final_loss": 0.376912296
+          }
+        ],
+        "median": {
+          "first_update_ms": 17508.2898,
+          "window_ms": 497.6495,
+          "ms_per_update": 2.4882475,
+          "host_p50_ms": 2.43745,
+          "host_p95_ms": 2.8913,
+          "units_per_s": 1607.557126049559,
+          "final_loss": 0.376912296
+        }
+      }
+    },
+    "expressions": {
+      "cpu": {
+        "sha256": "69dfd6ca94f0064ce1d540d8982f35c8be10f6d8a6a3f515c368f4a6f7919caf",
+        "checks": {
+          "projection": {
+            "loss": 3.6179773807525635,
+            "units": 29,
+            "loss_error": 2.8859756984189744e-07,
+            "gradient_error": 2.1970796848513885e-09,
+            "sum_gradient_error": 6.371531091620142e-08,
+            "sum_gradient_sha256": "d28b2b130b541a4dec5c8f2b5eea22aa96c0f6e499b107a287f7d0d1ee98d4f0",
+            "logits_error": 0.0,
+            "dx_error": 7.709439796624307e-10,
+            "dw_error": 5.169212013295121e-09
+          },
+          "attention": {
+            "y_error": 2.6089846949517437e-08,
+            "dq_error": 2.4769102990873648e-08,
+            "dk_error": 3.875819121201829e-08,
+            "dv_error": 1.909192394178305e-07
+          }
+        }
+      },
+      "gpu": {
+        "sha256": "cdd3964489e04de30970e44489e10a2d791d9aac58054a9f5bad11929a0fabc8",
+        "checks": {
+          "projection": {
+            "loss": 3.6179773807525635,
+            "units": 29,
+            "loss_error": 2.8859756984189744e-07,
+            "gradient_error": 2.1970796848513885e-09,
+            "sum_gradient_error": 6.371531091620142e-08,
+            "sum_gradient_sha256": "d28b2b130b541a4dec5c8f2b5eea22aa96c0f6e499b107a287f7d0d1ee98d4f0",
+            "logits_error": 0.0,
+            "dx_error": 4.910912813557711e-10,
+            "dw_error": 7.069946860588372e-09
+          },
+          "attention": {
+            "y_error": 3.283788205243887e-08,
+            "dq_error": 2.6871645138204503e-08,
+            "dk_error": 3.44338361157881e-08,
+            "dv_error": 1.0107391990032966e-07
+          }
+        }
+      },
+      "cpu_gpu_max_abs": {
+        "x": 0.0,
+        "w": 0.0,
+        "labels": 0.0,
+        "mask": 0.0,
+        "logits": 0.0,
+        "retained": 0.0,
+        "loss": 0.0,
+        "dx": 6.984919309616089e-10,
+        "dw": 7.450580596923828e-09,
+        "dlogits": 3.725290298461914e-09,
+        "qkv": 0.0,
+        "dy": 0.0,
+        "y": 3.725290298461914e-08,
+        "dqkv": 2.384185791015625e-07
+      }
+    }
+  },
+  "device": "device engine=vulkan device=AMD Radeon(TM) R5 240 native_f16_move=1 native_f16_reduce=1 fused_prec_variant=1 ternary_gemm=1 int8_dot=0 int8_dot_accelerated=0"
+}

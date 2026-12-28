@@ -133,6 +133,13 @@
   映射失败环境仅作设计约束记录。**落点**：[`../docs/internal/39-dataset-streaming.md`](../docs/internal/39-dataset-streaming.md)
   （流式后端 = `kvrec` 提供只读映射 + nn 侧反演索引）。
 
+### 2.8 [`training-step-graph/`](training-step-graph/REPORT.md) — 整步训练图 G0
+
+* **结论**　AMD Radeon R5 240 上，原路径 GPT 和 MNIST 每次更新分别派发 154、40 次，三轮同步窗口的中位数分别为 6.04、2.49 ms/步。
+* **证据**　两份任务共享训练会话测试。每份连续更新两步，同卡复跑逐字节一致。另用独立公式复核词表投影、稀疏交叉熵和因果注意力的前反向。[数据与方法分类](training-step-graph/baseline.json)
+* **重跑**　按[构建与复跑](training-step-graph/REPORT.md#5-从零复现)准备两个 Release 构建，再运行 `python research/training-step-graph/baseline.py`。
+* **边界**　固定样本用于回归。计时来自关闭探针的原路径，显存取设备本地内存池保留量峰值。跨设备收益、自动微分和整步重放均待验证。
+
 ## 3. 目录约定
 
 | 入库 | 不入库（可重跑，`.gitignore` 全域忽略） |

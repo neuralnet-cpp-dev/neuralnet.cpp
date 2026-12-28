@@ -33,6 +33,7 @@
 | [`18-roadmap.md`](18-roadmap.md) | **"某件事该不该做"的唯一入口**：未来 6–12 个月方向 + 未完成项**裁定**台账（做 / 条件触发 / 不做）+ 验收口径 + 现状实测；**§4.5 P4 = 持续优化方向**（性能利用率 / 算子性能 / 显存开销 + API 易用性与 Fold 自动化扫描）。**不含执行计划**（见下一行） |
 | [`27-execution-plan.md`](27-execution-plan.md) | **执行计划（优先级象限）**：把 18 号 §3/§4/§6 与 00 号 RV 台账里当前可动手的项排成"先做哪个"（重要×简单四象限 + 第一步动作 + 串行依赖）——**想知道"下一个先做哪个"读它** |
 | [`38-model-level-fusion.md`](38-model-level-fusion.md) | **Model 级融合试点设计（P4-5，状态 TODO）**：首跑/手动捕获一次 model forward/backward → 训练步只执行模型级融合计划；结构障碍草案（写穿建模 backward 缓存、录制内归约、分段预算）+ 四期计划 + 验收口径 |
+| [`40-training-step-graph.md`](40-training-step-graph.md) | **整步训练图实施方案**。G0 已有 [GPT、MNIST 和两组表达式基线](../../research/training-step-graph/REPORT.md)。G1～G5 规划模型捕获、反向、跨步重放、显存规划与自动切分 |
 | [`39-dataset-streaming.md`](39-dataset-streaming.md) | **流式数据集加载设计（P2-4 后半，状态 TODO）**：`doc_index` 零 IO 反演 token 前缀和 + `kvrec` 提供的只读映射（`MappedFile`）→ 启动 O(1)、内存交给页缓存；nn 侧 `TextCorpusMode` / `TextCorpusView` 两后端 + 单一装配实现 + **异步预取（P1.5）** + 逐位对拍门禁 |
 | [`32-trainer-skeleton-and-openspec.md`](32-trainer-skeleton-and-openspec.md) | **领域无关训练骨架（RunDriver）与开放模型规格（ModelSpecBase）RFC**（已实施）：TrainState/BatchSource/RunDriver 分层 + ModelSpecBase 多态规格（issue #39/#26） |
 | [`26-f16-speedup-plan.md`](26-f16-speedup-plan.md) | **f16 提速 + 两套 f16 计划**：F4 存储路径提速已收口；§8 分 A/B 两条路线——**A = 标准 `--f16`（参考 PyTorch AMP，补动态 loss scaling/master weights）**；**B = 全流程真 f16（B-Mem 无 f32 持久态；capable 设备的 B-Arith 零转换）**。**§8.B.7 汇总 SR / GradientStabilizer / ECO / Unit Scaling / Peri-LN / attention δ 修复的外部证据与 R2.5 落地顺序**。A 是推荐默认，B 是实验/性能目标 |
