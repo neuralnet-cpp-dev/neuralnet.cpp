@@ -195,6 +195,16 @@ public:
     [[nodiscard]] exstl::Result<Scalar> forward(ComputeEngine& engine, const Tensor& logits,
                                          const Tensor& target) override
     {
+        EX_TRY(total, dense_log_sum_(engine, logits, target));
+        EX_TRY(values, nn::download_vector(engine, *total));
+        return -(*values)[0] / static_cast<Scalar>(logits.cols());
+    }
+
+private:
+    friend class UpdateProgram;
+    [[nodiscard]] exstl::Result<Tensor> dense_log_sum_(ComputeEngine& engine, const Tensor& logits,
+                                                      const Tensor& target)
+    {
         const std::size_t classes = logits.rows();
         const std::size_t batch = logits.cols();
 
@@ -237,12 +247,10 @@ public:
         auto total_t = dsl::compute_reduce(engine, dsl::row_reduce_sum(dsl::leaf(*col_s)),
                                            col_s->rows(), col_s->cols(), Precision::F32);
         EX_TRY_CHECK(total_t);
-        // 6. loss = -total / batch — 下载标量
-        auto total_v = nn::download_vector(engine, *total_t);   // 宿主桥（17 §3 D11）
-        EX_TRY_CHECK(total_v);
-        return -(*total_v)[0] / static_cast<Scalar>(batch);
+        return std::move(*total_t);
     }
 
+public:
     [[nodiscard]] exstl::Result<Tensor> backward() override { return grad_input_; }
 
     // ── 稀疏标签版 forward：接受整数标签而非 one-hot 矩阵 ──────────
@@ -280,6 +288,7 @@ public:
         const std::size_t total = logits.cols();
 
         if (vocab_size == 0) vocab_size = classes;
+        if (vocab_size > classes) EX_FAIL("sparse CE: vocabulary exceeds logits rows");
         if (labels.size() != total) EX_FAIL("sparse CE: labels size mismatch");
         if (!loss_mask.empty() && loss_mask.size() != total)
             EX_FAIL("sparse CE: mask size mismatch");
@@ -324,9 +333,24 @@ public:
                                                        std::size_t& num_valid_out,
                                                        Tensor* grad_reuse = nullptr)
     {
-        const std::size_t classes = logits.rows();
-        const std::size_t total = logits.cols();
+        EX_TRY(batch, prepare_sparse_(engine, labels, loss_mask, vocab_size));
+        num_valid_out = batch->units;
+        const Scalar inv = batch->units ? Scalar{1} / static_cast<Scalar>(batch->units) : Scalar{0};
+        return sparse_log_sum_(engine, logits, batch->labels, batch->mask, inv, grad_reuse);
+    }
 
+    struct SparseBatch
+    {
+        Tensor labels, mask;
+        std::size_t units;
+    };
+
+    static exstl::Result<SparseBatch> prepare_sparse_(ComputeEngine& engine,
+        std::span<const std::size_t> labels, std::span<const Scalar> loss_mask, std::size_t vocab_size)
+    {
+        const auto total = labels.size();
+        if (!total || (!loss_mask.empty() && loss_mask.size() != total) || !vocab_size)
+            EX_FAIL("sparse CE: invalid label or mask layout");
         // 1. 上传 labels（(1, total) 浮点打包；vocab_size ≤ 2^24 时可精确表示）。
         //    越界 label 修正为 0（GPU RowGather 无越界守卫，靠 mask 置零无效）
         //    宿主桥（17 §3 D11）：L2 不出现 Matrix，标量缓冲直传引擎。
@@ -349,9 +373,14 @@ public:
         std::size_t num_valid = 0;
         for (std::size_t i = 0; i < total; ++i)
             if (mask_v[i] >= Scalar{0.5}) ++num_valid;
-        const Scalar inv_num_valid =
-            (num_valid > 0) ? Scalar{1} / static_cast<Scalar>(num_valid) : Scalar{0};
+        return SparseBatch{std::move(*labels_t), std::move(*mask_t), num_valid};
+    }
 
+    exstl::Result<Tensor> sparse_log_sum_(ComputeEngine& engine, const Tensor& logits,
+                                         const Tensor& labels_t, const Tensor& mask_t,
+                                         Scalar inv_num_valid, Tensor* grad_reuse)
+    {
+        const auto classes = logits.rows(), total = logits.cols();
         // 4. lse = logsumexp（online 双状态单趟 fold）：m/l 一并归约、单值
         //    s = m + log(l) 输出——省掉 col_max 与 denom 两趟 logits 扫描。
         //    输入经通用 Transpose 视图（trans(total)）转置直读：(total, classes)
@@ -387,9 +416,9 @@ public:
         {
             NN_PROF_SCOPE("ce.lossum");
             auto tr = dsl::compute_reduce(engine,
-                                          dsl::row_reduce_sum((dsl::row_gather(logits, *labels_t) -
+                                          dsl::row_reduce_sum((dsl::row_gather(logits, labels_t) -
                                                                dsl::col_broadcast(lse_rs)) *
-                                                              dsl::col_broadcast(*mask_t)),
+                                                              dsl::col_broadcast(mask_t)),
                                           1, total, Precision::F32);
             EX_TRY_CHECK(tr);
             total_t = std::move(*tr);
@@ -400,8 +429,8 @@ public:
         //    逐元素链融合为单 kernel
         auto grad_expr =
             (dsl::exp(dsl::leaf(logits) - dsl::col_broadcast(lse_rs)) -
-             dsl::select(dsl::row() == dsl::col_broadcast(*labels_t), Scalar{1}, Scalar{0})) *
-            dsl::col_broadcast(*mask_t) * dsl::rparam(inv_num_valid);
+             dsl::select(dsl::row() == dsl::col_broadcast(labels_t), Scalar{1}, Scalar{0})) *
+            dsl::col_broadcast(mask_t) * dsl::rparam(inv_num_valid);
 
         // 显存优化：grad_reuse 与 logits 同形同精度时把梯度**原地**写进该
         // 缓冲（典型用法：传 &logits）——省一份 (vocab×total) 显存，训练峰值
@@ -429,7 +458,6 @@ public:
         // 7. loss_sum 已于步骤 5 算出（(1,1)，未下载）——热路径经
         //    engine.submit_scalar_readback 异步取回；同步版 forward_sparse
         //    在此之后 to_matrix。
-        num_valid_out = num_valid;
         return total_t;
     }
 };

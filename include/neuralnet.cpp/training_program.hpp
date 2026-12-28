@@ -20,7 +20,8 @@ class TrainingProgram
 
     TrainingProgram() = default;
 
-    exstl::Result<void> check(Model& model) const
+public:
+    [[nodiscard]] exstl::Result<void> check(Model& model) const
     {
         if (model.num_layers() != layers_.size() ||
             (spec_ && (!model.spec() || !spec_matches(*spec_, *model.spec()))))
@@ -35,38 +36,34 @@ class TrainingProgram
         return {};
     }
 
-public:
-    const ModelProgram& graph() const { return *program_; }
-
-    template <class Factory>
-    static exstl::Result<TrainingProgram> capture(Factory&& factory, std::size_t rows,
-                                                  std::size_t cols, std::size_t doc_count)
+private:
+    friend class UpdateProgram;
+    static exstl::Result<TrainingProgram> record_(ModelRecorder& recorder, Model& shadow,
+                                                 std::size_t rows, std::size_t cols, std::size_t doc_count)
     {
         if (!rows || !cols || rows > std::numeric_limits<std::size_t>::max() / cols ||
             (doc_count && doc_count != rows * cols))
             EX_FAIL("training program: invalid input or document shape");
-        auto recorder = std::make_shared<ModelRecorder>();
-        EX_TRY(shadow, factory(*recorder));
-        if (!shadow->engine_bound() || &shadow->engine() != recorder.get())
+        if (!shadow.engine_bound() || &shadow.engine() != &recorder)
             EX_FAIL("training program: use the supplied engine to build a detached model");
         TrainingProgram result;
-        result.spec_ = shadow->spec();
-        for (std::size_t i = 0; i < shadow->num_layers(); ++i)
-            result.layers_.emplace_back(shadow->layer_at(i).layer_name());
-        EX_TRY_CHECK(result.check(*shadow));
+        result.spec_ = shadow.spec();
+        for (std::size_t i = 0; i < shadow.num_layers(); ++i)
+            result.layers_.emplace_back(shadow.layer_at(i).layer_name());
+        EX_TRY_CHECK(result.check(shadow));
         result.doc_count_ = doc_count;
         result.rows_ = rows;
         result.cols_ = cols;
         std::vector<std::size_t> docs(doc_count);
-        shadow->set_doc_ids(docs);
-        EX_TRY(x, recorder->try_create_tensor(rows, cols, Precision::F32));
-        EX_TRY_CHECK(recorder->begin(*x, shadow->parameters(), shadow->param_gradients()));
-        EX_TRY(y, shadow->forward(*x));
-        EX_TRY(dy, recorder->split(*y));
-        EX_TRY(dx, shadow->backward(*dy));
-        EX_TRY(plan, recorder->seal(*dx));
+        shadow.set_doc_ids(docs);
+        EX_TRY(x, recorder.try_create_tensor(rows, cols, Precision::F32));
+        EX_TRY_CHECK(recorder.begin(*x, shadow.parameters(), shadow.param_gradients()));
+        EX_TRY(y, shadow.forward(*x));
+        EX_TRY(dy, recorder.split(*y));
+        EX_TRY(dx, shadow.backward(*dy));
+        EX_TRY(plan, recorder.seal(*dx));
         result.program_ = std::move(*plan);
-        for (const auto& stream : recorder->streams())
+        for (const auto& stream : recorder.streams())
         {
             if (stream.rows * stream.cols != doc_count)
                 EX_FAIL("training program: document shape mismatch");
@@ -75,13 +72,29 @@ public:
         return result;
     }
 
+public:
+    const ModelProgram& graph() const { return *program_; }
+
+    template <class Factory>
+    static exstl::Result<TrainingProgram> capture(Factory&& factory, std::size_t rows,
+                                                  std::size_t cols, std::size_t doc_count)
+    {
+        auto recorder = std::make_shared<ModelRecorder>();
+        EX_TRY(shadow, factory(*recorder));
+        return record_(*recorder, *shadow, rows, cols, doc_count);
+    }
+
+    bool accepts_shape(const Tensor& input, std::size_t doc_count) const noexcept
+    {
+        return input.rows() == rows_ && input.cols() == cols_ && doc_count == doc_count_;
+    }
+
     exstl::Result<ModelFrame> bind(Model& model, const Tensor& input,
                                    std::span<const std::size_t> docs) const
     {
         EX_TRY_CHECK(check(model));
-        if (input.rows() != rows_ || input.cols() != cols_)
-            EX_FAIL("training program: input shape changed");
-        if (docs.size() != doc_count_) EX_FAIL("training program: document count changed");
+        if (!accepts_shape(input, docs.size()))
+            EX_FAIL("training program: input shape or document count changed");
         if (!model.engine_bound()) EX_FAIL("training program: model has no engine");
         auto& engine = model.engine();
         std::vector<Tensor> bindings{input};

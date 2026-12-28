@@ -40,6 +40,7 @@
 #include <exstl/errors.hpp>
 #include "model_container.hpp"
 #include "training_program.hpp"
+#include "update_program.hpp"
 #include "model_serialization.hpp"   // save_checkpoint/resume（issue #37）
 #include "train_state.hpp"           // TrainState / verify_resume（issue #37）
 #include <neuralnet.cpp/precision.hpp>
@@ -203,6 +204,38 @@ public:
             step, [&](const TrainingStepOutput& out) { return frame->backward(out.grad); });
     }
 
+    // Single normalized microbatch. Preflight failures leave the regular step
+    // available. Once execution begins, run_micro_step_ owns all failure state.
+    [[nodiscard]] exstl::Result<TrainingStepReport>
+    train_program_step(const UpdateProgram& plan, const UpdateProgram::Batch& batch,
+                       TrainingStepOptions options,
+                       std::function<void(const Tensor&, bool)> observe = {})
+    {
+        if (cfg_.optimizer != "adam" || !detail::capture_f32(cfg_.precision) ||
+            cfg_.precision.optimizer != Precision::F32 || cfg_.checkpoint_every ||
+            cfg_.activation_offload || cfg_.grad_accum_steps != 1 ||
+            cfg_.clip_grad_norm != 0 || options.clip_grad_norm != 0 ||
+            state_.microsteps_in_update || state_.accumulation_dirty ||
+            state_.optimizer_step != opt_->state_step())
+            EX_FAIL("train_program_step: expected a clean FP32 Adam update without clipping");
+        if (state_.pending_loss_sum.valid() || state_.pending_loss_units)
+            EX_FAIL("train_program_step: pending loss from an unfinished update");
+        const Scalar lr = options.lr.value_or(current_lr());
+        EX_TRY(frame, plan.bind(model_, *opt_, batch, lr, options.normalization_units));
+        auto step = [&](Model&, ComputeEngine& e, const Tensor&) -> exstl::Result<TrainingStepOutput>
+        {
+            EX_TRY(logits, frame->model.forward());
+            if (observe) observe(*logits, false);
+            EX_TRY(result, plan.loss(e, *frame, *logits));
+            if (observe) observe(result->second, true);
+            return TrainingStepOutput{std::move(result->second), frame->units,
+                                      std::move(result->first), frame->units};
+        };
+        return run_micro_step_<TrainingStepOutput>("train_program_step", batch.input,
+            std::move(options), step,
+            [&](const TrainingStepOutput& out) { return frame->model.backward(out.grad); }, &*frame);
+    }
+
     // 具名多输出版本：`step_fn` 返回 GradientBundle，走 Model::backward_named。
     template <class Batch, class StepFn>
     [[nodiscard]] exstl::Result<TrainingStepReport>
@@ -349,7 +382,7 @@ private:
     template <class GradOutput, class Batch, class StepFn, class Backward>
     [[nodiscard]] exstl::Result<TrainingStepReport>
     run_micro_step_(const char* entry, const Batch& batch, TrainingStepOptions options,
-                    StepFn&& step_fn, Backward&& backward)
+                    StepFn&& step_fn, Backward&& backward, UpdateProgram::Frame* frame = nullptr)
     {
         if (state_.accumulation_dirty)
             EX_FAIL(entry_error_(entry, "上一次失败留下了不完整梯度；请先 reset_accumulation()"));
@@ -466,7 +499,7 @@ private:
             }
         }
 
-        EX_TRY_CHECK(finish_update_(options));
+        EX_TRY_CHECK(finish_update_(options, frame));
 
         TrainingStepReport report;
         report.parameters_updated = true;
@@ -509,7 +542,8 @@ private:
         return {};
     }
 
-    [[nodiscard]] exstl::Result<void> finish_update_(const TrainingStepOptions& options)
+    [[nodiscard]] exstl::Result<void> finish_update_(const TrainingStepOptions& options,
+                                                     UpdateProgram::Frame* frame)
     {
         EX_TRY_CHECK(engine().begin_batch());
         RecordingGuard rec{engine()};
@@ -517,12 +551,14 @@ private:
         const Scalar max_norm = options.clip_grad_norm;
         if (max_norm > 0) EX_TRY_CHECK(opt_->clip_grad_norm(max_norm));
 
-        if (auto s = opt_->step(); !s)
+        if (auto s = frame ? UpdateProgram::Frame::submit(frame->adam, "program.adam")
+                           : opt_->step(); !s)
         {
             state_.accumulation_dirty = true;
             EX_FAIL(s.error());
         }
         ++state_.optimizer_step;
+        if (frame) opt_->set_state_step(state_.optimizer_step);
         state_.current_lr = state_.update_lr;
 
         if (options.after_update)
@@ -533,7 +569,8 @@ private:
                 EX_FAIL(h.error());
             }
         }
-        if (auto z = model_.zero_grad(); !z)
+        if (auto z = frame ? UpdateProgram::Frame::submit(frame->clear, "program.clear")
+                           : model_.zero_grad(); !z)
         {
             state_.accumulation_dirty = true;
             EX_FAIL(z.error());

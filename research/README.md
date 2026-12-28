@@ -147,6 +147,13 @@
 * **重跑**　运行 [model.py](training-step-graph/model.py)，设备、探针和计时参数见[复跑说明](training-step-graph/REPLAY.md#4-复跑)。
 * **边界**　固定形状 FP32。模型外的损失、归一化、优化器与回读由原会话管理。
 
+### 2.10 [交叉熵和 Adam 整步重放](training-step-graph/UPDATE.md)
+
+* **结论**　40HX 上 GPT 和 MNIST 各重放 100 步，关闭融合和可复现模式的两份完整状态流都与当前逐层路径逐字节相同。
+* **证据**　每步重绑输入与有效单位，分别比对参数、梯度和 Adam 两个矩。跟踪检查每步只提交一个 Adam 表达式段。[核对脚本](training-step-graph/update.py)
+* **重跑**　按[构建与复跑](training-step-graph/UPDATE.md#4-复跑)分别执行探针、普通 Release 和独立 CPU 构建。
+* **边界**　固定形状、FP32、单微批、Adam。文本训练器显式选择，尾批在执行前切回常规训练。
+
 ## 3. 目录约定
 
 | 入库 | 不入库（可重跑，`.gitignore` 全域忽略） |

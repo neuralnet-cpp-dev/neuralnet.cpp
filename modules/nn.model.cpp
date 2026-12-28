@@ -22,6 +22,7 @@ export namespace nn {
     using nn::ModelFrame;
     using nn::ModelProgram;
     using nn::TrainingProgram;
+    using nn::UpdateProgram;
     using nn::NamedTrainingStepOutput;
     using nn::ResumePolicy;
     using nn::TextTrainState;

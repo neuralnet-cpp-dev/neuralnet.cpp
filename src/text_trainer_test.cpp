@@ -153,9 +153,11 @@ struct Fixture
 }
 
 // ── [1][2] 数据集直接接入 + fit 端到端 ────────────────────────────────────
-void test_fit_end_to_end(const std::string& dir)
+void test_fit_end_to_end(const std::string& dir, std::shared_ptr<nn::ComputeEngine> device = {})
 {
     Fixture f = make_fixture(dir);
+    const bool replay = static_cast<bool>(device);
+    if (replay) f.engine = std::move(device);
     auto ds = nn::Dataset::open(f.dataset_path);
     CHECK(ds, "Dataset::open");
     if (!ds) return;
@@ -180,6 +182,19 @@ void test_fit_end_to_end(const std::string& dir)
     CHECK(trainer_r, "TextTrainer::create(session, dataset)");
     if (!trainer_r) return;
     nn::TextTrainer& trainer = *trainer_r;
+    std::size_t recorded = 0;
+    if (replay)
+    {
+        // Force a short last batch to exercise the boundary with the regular step.
+        auto plan_r = trainer.enable_update_graph([&](nn::ComputeEngine& engine)
+        {
+            ++recorded;
+            return nn::build_gpt_model_from_spec(engine, f.spec);
+        });
+        if (!plan_r) std::fprintf(stderr, "%s\n", plan_r.error().message.c_str());
+        CHECK(plan_r && recorded == 1, "one detached update capture");
+        if (!plan_r) return;
+    }
 
     const std::size_t samples = trainer.sample_count();
     const std::size_t steps = trainer.steps_per_epoch();
@@ -195,6 +210,10 @@ void test_fit_end_to_end(const std::string& dir)
     CHECK(trainer.test_samples() != nullptr, "test 子集被接进训练工厂");
 
     const auto report_r = trainer.fit();
+    if (!report_r) std::fprintf(stderr, "%s\n", report_r.error().message.c_str());
+    if (replay)
+        CHECK(recorded == 1 && trainer.replayed_updates() == samples / cfg.batch_size &&
+              trainer.replayed_updates() > 0, "one replay per full batch without recapture");
     CHECK(report_r, "TextTrainer::fit");
     if (!report_r) return;
     const nn::TextTrainReport& report = *report_r;
@@ -777,8 +796,21 @@ void test_preconditions(const std::string& dir)
 }
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--update-gpu")
+    {
+#if defined(NN_GPU_ENGINE)
+        auto engine = nn::create_gpu_engine("");
+        if (!engine) return 77;
+        auto dir = std::filesystem::temp_directory_path() / "nn_text_trainer_update_gpu_test";
+        std::filesystem::create_directories(dir);
+        test_fit_end_to_end(dir.string(), std::move(engine));
+        return g_failures ? 1 : 0;
+#else
+        return 77;
+#endif
+    }
     std::printf("text_trainer_test（训练工厂：数据集接入 / 样本 / 状态 / 断点）\n");
     const auto dir = std::filesystem::temp_directory_path() / "nn_text_trainer_test";
     std::filesystem::create_directories(dir);

@@ -699,6 +699,8 @@ set(NN_MOD_OPT_HEADERS
 set(NN_MOD_MODEL_HEADERS
     ${NN_ABST_INC}/model_program.hpp
     include/neuralnet.cpp/training_program.hpp
+    include/neuralnet.cpp/update_program.hpp
+    include/neuralnet.cpp/compute_loss.hpp
     ${NN_MOD_COMPUTE_HEADERS}
     exstl/include/exstl/assert.hpp
     engine/abstraction/include/neuralnet.cpp/core_config.hpp
@@ -1630,6 +1632,9 @@ if(NN_ENABLE_TESTS)
     nn_add_test_variant(step_graph_test_gpu step_graph_test --gpu)
     nn_add_test_variant(step_graph_model_cpu step_graph_test --model-graph)
     nn_add_test_variant(step_graph_model_gpu step_graph_test --model-graph --gpu)
+    nn_add_test_variant(step_graph_update_cpu step_graph_test --update-graph)
+    nn_add_test_variant(step_graph_update_gpu step_graph_test --update-graph --gpu)
+    nn_add_test_variant(text_trainer_update_gpu text_trainer_test --update-gpu)
     foreach(mode IN ITEMS repro fast)
         nn_add_test_variant(step_graph_${mode}_gpu step_graph_test --gpu)
         set_tests_properties(step_graph_${mode}_gpu PROPERTIES ENVIRONMENT "NN_CAPTURE_BLOCK=${mode}")

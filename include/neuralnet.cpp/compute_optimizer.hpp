@@ -381,7 +381,8 @@ protected:
     //     K1  m = β1*m + (1-β1)*g            （m_ owned，直接重赋值）
     //     K2  v = β2*v + (1-β2)*g²           （v_ owned，直接重赋值）
     //     K3  p -= lr * (inv_bc1*m) / (sqrt(inv_bc2*v)+eps)（p 为模型张量，目标传递原地更新）
-    [[nodiscard]] exstl::Result<void> adam_update_(std::size_t i, Scalar inv_bc1, Scalar inv_bc2)
+    [[nodiscard]] exstl::Result<void> adam_update_(std::size_t i, Scalar inv_bc1, Scalar inv_bc2,
+                                                  Scalar learning_rate)
     {
         const Scalar one_minus_beta1 = Scalar{1} - beta1_;
         const Scalar one_minus_beta2 = Scalar{1} - beta2_;
@@ -429,7 +430,7 @@ protected:
         auto up = dsl::leaf(m_[i]) * dsl::rparam(inv_bc1);
         auto den = dsl::sqrt(dsl::leaf(v_[i]) * dsl::rparam(inv_bc2)) + dsl::rparam(eps_scaled);
         auto r = dsl::compute_into(engine_,
-                                   dsl::leaf(params_[i]) - dsl::rparam(lr_) * (up / den),
+                                   dsl::leaf(params_[i]) - dsl::rparam(learning_rate) * (up / den),
                                    params_[i]);
         EX_TRY_CHECK(r);
         return {};
@@ -477,9 +478,19 @@ public:
         EX_TRY(r, check_ready_());
         EX_TRY(r2, validate_sizes_());
         // 偏差修正：每步只计算一次（而非每参数重复 pow）
-        const std::size_t t_next = t_ + 1;
-        const auto [inv_bc1, inv_bc2] = bias_correction_(t_next);
+        const auto next = t_ + 1;
+        const auto [inv_bc1, inv_bc2] = bias_correction_(next);
+        EX_TRY_CHECK(emit_update_(lr_, inv_bc1, inv_bc2));
+        t_ = next;
+        return {};
+    }
 
+private:
+    friend class UpdateProgram;
+    // Shared expression builder. Step ownership stays with the caller, so
+    // detached recording cannot advance a live optimizer's bias counter.
+    exstl::Result<void> emit_update_(Scalar lr, Scalar inv_bc1, Scalar inv_bc2)
+    {
         // IR-C（P2）：整个步进录制为一张图——每参数的 K1/K2 状态
         // 写穿 + K3 中间量 + K4 目标传递融合为**每张量一个多输出 kernel**（f32
         // 下 4 节点金刚石单 kernel 3 extras；混精度按门禁自动分裂），替代逐表达式
@@ -494,12 +505,13 @@ public:
         seg.emplace(engine_owner_);
         for (std::size_t i = 0; i < params_.size(); ++i)
         {
-            EX_TRY(ur, adam_update_(i, inv_bc1, inv_bc2));
+            EX_TRY(ur, adam_update_(i, inv_bc1, inv_bc2, lr));
         }
         EX_TRY_CHECK(seg->end());
-        t_ = t_next;  // 全部参数成功才推进步数（失败时不推进）
         return {};
     }
+
+public:
 
     // ── 断点状态（P1-2）：每参数 m_[i], v_[i]（交替）+ 偏置修正计数 t_ ─────
     [[nodiscard]] exstl::Result<void> save_state(std::vector<Tensor>& out) const override
@@ -589,7 +601,7 @@ public:
             }
 
             // Adam 更新
-            EX_TRY(ur, adam_update_(i, inv_bc1, inv_bc2));
+            EX_TRY(ur, adam_update_(i, inv_bc1, inv_bc2, lr_));
         }
         EX_TRY_CHECK(seg->end());
         t_ = t_next;  // 全部参数成功才推进步数（失败时不推进）

@@ -78,6 +78,7 @@ class Run
     std::array<Batch, 2> batches_;
     LossQueue losses_;
     std::optional<nn::TrainingProgram> program_;
+    std::optional<nn::UpdateProgram> update_plan_;
 
     static nn::TrainingSession create(const TrainingCase& fixture, nn::ComputeEngine& engine)
     {
@@ -94,6 +95,63 @@ public:
         : fixture_(fixture), session_(create(fixture, engine)),
           batches_{fixture.batch(false), fixture.batch(true)}, losses_(engine)
     {
+    }
+
+    void capture_update()
+    {
+        const auto& b = batches_[0];
+        using Targets = nn::UpdateProgram::Targets;
+        const auto targets = b.target.size() ? Targets::Dense : Targets::Sparse;
+        const auto& cfg = session_.config();
+        unsigned visits = 0;
+        update_plan_.emplace(EX_UNWRAP(nn::UpdateProgram::capture(
+            [&](nn::ComputeEngine& e) { ++visits; return fixture_.model(e); },
+            b.input.rows(), b.input.cols(), b.docs.size(), targets, cfg.beta1, cfg.beta2)));
+        // Reject an invalid batch before any LR change or gradient write.
+        const auto& next = batches_[1];
+        auto x = EX_UNWRAP(session_.engine().from_matrix(next.input));
+        nn::Tensor y;
+        if (next.target.size()) y = EX_UNWRAP(session_.engine().from_matrix(next.target));
+        const nn::UpdateProgram::Batch invalid{x, next.docs, {}, {}, y};
+        nn::TrainingStepOptions options;
+        options.lr = next.lr;
+        options.normalization_units = next.units + 1;
+        const auto lr0 = session_.current_lr();
+        EX_UNWRAP(!session_.train_program_step(*update_plan_, invalid, std::move(options)));
+        EX_UNWRAP(!session_.state().accumulation_dirty && session_.current_lr() == lr0 &&
+                  session_.step_count() == 0 && session_.optimizer().state_step() == 0);
+        EX_UNWRAP(visits == 1);
+        std::puts("captured update");
+    }
+
+    // A post-update error must block automatic retry even with a valid plan.
+    void check_failed_update()
+    {
+        const auto& b = batches_[session_.step_count() % 2];
+        auto& e = session_.engine();
+        auto x = EX_UNWRAP(e.from_matrix(b.input));
+        nn::Tensor y;
+        if (b.target.size()) y = EX_UNWRAP(e.from_matrix(b.target));
+        const nn::UpdateProgram::Batch batch{
+            x, b.docs, y.valid() ? std::span<const std::size_t>{} : std::span(b.labels),
+            y.valid() ? std::span<const float>{} : std::span(b.mask), y};
+        const auto before = session_.step_count();
+        unsigned hooks = 0;
+        nn::TrainingStepOptions opts;
+        opts.normalization_units = b.units;
+        opts.lr = b.lr;
+        opts.after_update = [&]() -> exstl::Result<void>
+        {
+            ++hooks;
+            EX_FAIL("injected post-update hook error");
+        };
+        EX_UNWRAP(!session_.train_program_step(*update_plan_, batch, opts));
+        EX_UNWRAP(session_.state().accumulation_dirty && session_.step_count() == before + 1);
+        EX_UNWRAP(!session_.train_program_step(*update_plan_, batch, opts));
+        EX_UNWRAP(hooks == 1 && session_.step_count() == before + 1 &&
+                  session_.optimizer().state_step() == before + 1);
+        EX_UNWRAP(session_.reset_accumulation());
+        EX_UNWRAP(!session_.state().accumulation_dirty);
     }
 
     void capture()
@@ -135,13 +193,19 @@ public:
             bind(i % 2 ? "bind.v" : "bind.m", state[i]);
     }
 
+    static std::string step_key(std::size_t index)
+    {
+        if (index < 2) return index ? "B" : "A";
+        return "step" + std::to_string(index + 1);
+    }
+
     void update(References* refs = nullptr)
     {
         const auto index = session_.step_count();
         const Batch& b = batches_[index % 2];
-        const std::string key = index % 2 ? "B" : "A";
+        const auto key = step_key(index);
         auto& engine = session_.engine();
-        if (!program_) session_.model().set_doc_ids(b.docs);
+        if (!program_ && !update_plan_) session_.model().set_doc_ids(b.docs);
         auto input = EX_UNWRAP(engine.from_matrix(b.input));
         nn::Tensor target, logits_copy, loss_grad;
         if (b.target.size()) target = EX_UNWRAP(engine.from_matrix(b.target));
@@ -176,9 +240,27 @@ public:
             EX_TRY(logits, model.forward(x));
             return loss(e, *logits);
         };
-        auto report = EX_UNWRAP(program_
-            ? session_.train_captured_step(*program_, input, b.docs, std::move(options), loss)
-            : session_.train_step(input, std::move(options), step));
+        auto execute = [&]() -> exstl::Result<nn::TrainingStepReport>
+        {
+            if (update_plan_)
+            {
+                const bool dense = target.valid();
+                const nn::UpdateProgram::Batch slots{input, b.docs,
+                    dense ? std::span<const std::size_t>{} : std::span<const std::size_t>(b.labels),
+                    dense ? std::span<const float>{} : std::span<const float>(b.mask), target};
+                auto observe = [&](const nn::Tensor& tensor, bool gradient)
+                {
+                    if (!refs) return;
+                    if (gradient) loss_grad = tensor;
+                    else logits_copy = EX_UNWRAP(engine.clone(tensor));
+                };
+                return session_.train_program_step(*update_plan_, slots, std::move(options), observe);
+            }
+            if (program_)
+                return session_.train_captured_step(*program_, input, b.docs, std::move(options), loss);
+            return session_.train_step(input, std::move(options), step);
+        };
+        auto report = EX_UNWRAP(execute());
         EX_UNWRAP(report.parameters_updated && !report.aborted &&
                   report.optimizer_step == index + 1);
         EX_UNWRAP(session_.optimizer().state_step() == index + 1 && session_.current_lr() == b.lr);
@@ -198,11 +280,12 @@ public:
         return loss;
     }
 
-    void reference(References& refs)
+    void reference(References& refs, std::size_t steps)
     {
         refs.state("initial", session_);
-        for (const std::string key : {"A", "B"})
+        for (std::size_t i = 0; i < steps; ++i)
         {
+            const auto key = step_key(i);
             update(&refs);
             const float loss = synchronize();
             refs.scalar(key + ".loss", loss);

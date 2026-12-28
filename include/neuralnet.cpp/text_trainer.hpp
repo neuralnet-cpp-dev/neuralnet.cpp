@@ -270,6 +270,31 @@ public:
     // 再依赖"捕获自身"的钩子。
     void set_hooks(TextTrainerHooks hooks) { hooks_ = std::move(hooks); }
 
+    // Opt in before fit. Only a full single-batch Adam step is eligible.
+    // A shorter final batch takes the regular path before starting any work.
+    template <class Factory>
+    [[nodiscard]] exstl::Result<void> enable_update_graph(Factory&& factory)
+    {
+        const auto& training = session_.config();
+        if (session_.engine().device() != Device::GPU)
+            EX_FAIL("TextTrainer: update graph requires a Vulkan training session");
+        if (training.optimizer != "adam" || training.grad_accum_steps != 1 ||
+            training.clip_grad_norm != 0 || training.checkpoint_every || training.activation_offload ||
+            !detail::capture_f32(training.precision) || training.precision.optimizer != Precision::F32)
+            EX_FAIL("TextTrainer: update graph needs FP32 Adam without clipping or accumulation");
+        const std::size_t seq = cfg_.seq_len, batch = micro_batch_size_;
+        if (!seq || !batch || seq > std::numeric_limits<std::size_t>::max() / batch)
+            EX_FAIL("TextTrainer: invalid capture grid");
+        EX_TRY(plan, UpdateProgram::capture(std::forward<Factory>(factory), seq, batch, seq * batch,
+                                           UpdateProgram::Targets::Sparse, training.beta1, training.beta2));
+        EX_TRY_CHECK(plan->model_program().check(session_.model()));
+        if (plan->model_program().graph().output_shape().first != tokenizer_->vocab_size())
+            EX_FAIL("TextTrainer: update graph vocabulary mismatch");
+        program_.emplace(std::move(*plan));
+        return {};
+    }
+    [[nodiscard]] std::size_t replayed_updates() const noexcept { return replayed_updates_; }
+
     [[nodiscard]] exstl::Result<TextTrainReport> fit();
 
     // ── 访问器（打印/门禁/测试）─────────────────────────────────────────
@@ -502,6 +527,8 @@ private:
     };
 
     TrainingSession session_;
+    std::optional<UpdateProgram> program_;
+    std::size_t replayed_updates_ = 0;
     TextSampleSet train_;
     std::optional<TextSampleSet> test_;
     std::unique_ptr<Tokenizer> tokenizer_;
@@ -631,35 +658,47 @@ inline exstl::Result<TextTrainer::FitState::MicroResult> TextTrainer::FitState::
 
     phase.start(micro_index == 0 ? "forward" : "micro");
     const std::size_t vocab = vocab_size;
-    EX_TRY_MSG(step_r, "TrainingSession::train_step 失败",
-               owner.session_.train_step(
-                   mb, std::move(options),
-                   [&](Model& step_model, ComputeEngine& step_engine,
-                       const TextSampleBatch& micro_batch) -> exstl::Result<TrainingStepOutput>
-                   {
-                       auto logits_r = step_model.forward(*x_tensor_r);
-                       EX_TRY_CHECK(logits_r);
-                       Tensor logits = std::move(*logits_r);
-                       if (logits.rows() != vocab)
-                           EX_FAIL("TextTrainer::fit: 模型 logits 行数（" +
-                                   std::to_string(logits.rows()) + "）≠ 数据集词表大小（" +
-                                   std::to_string(vocab) + "）；模型与数据集词表不匹配");
+    const bool replay = owner.program_ && micro_count == 1 &&
+        owner.program_->accepts_text_batch(*x_tensor_r, mb.doc_ids.size(), vocab);
+    auto run = [&]() -> exstl::Result<TrainingStepReport>
+    {
+        if (replay)
+        {
+            const Tensor no_dense_labels;
+            const UpdateProgram::Batch batch{*x_tensor_r, mb.doc_ids, mb.flat_targets, mb.flat_mask,
+                                             no_dense_labels};
+            return owner.session_.train_program_step(*owner.program_, batch, std::move(options));
+        }
+        auto eager = [&](Model& step_model, ComputeEngine& step_engine,
+                         const TextSampleBatch& micro_batch) -> exstl::Result<TrainingStepOutput>
+        {
+            auto logits_r = step_model.forward(*x_tensor_r);
+            EX_TRY_CHECK(logits_r);
+            Tensor logits = std::move(*logits_r);
+            if (logits.rows() != vocab)
+                EX_FAIL("TextTrainer::fit: 模型 logits 行数（" +
+                        std::to_string(logits.rows()) + "）≠ 数据集词表大小（" +
+                        std::to_string(vocab) + "）；模型与数据集词表不匹配");
 
-                       auto mask_span = std::span<const Scalar>(micro_batch.flat_mask);
-                       std::size_t loss_units = 0;
-                       EX_TRY_MSG(loss_sum_r, "损失前向（稀疏 CE）失败",
-                                  owner.ce_loss_.forward_sparse_sum(step_engine, logits,
-                                                                    micro_batch.flat_targets,
-                                                                    mask_span, vocab, loss_units,
-                                                                    /*grad_reuse=*/&logits));
-                       EX_TRY(grad_r, owner.ce_loss_.backward());
-                       TrainingStepOutput out;
-                       out.grad = std::move(*grad_r);
-                       out.gradient_units = loss_units;
-                       out.loss_sum = std::move(*loss_sum_r);
-                       out.loss_units = loss_units;
-                       return out;
-                   }));
+            auto mask_span = std::span<const Scalar>(micro_batch.flat_mask);
+            std::size_t loss_units = 0;
+            EX_TRY_MSG(loss_sum_r, "损失前向（稀疏 CE）失败",
+                       owner.ce_loss_.forward_sparse_sum(step_engine, logits,
+                                                         micro_batch.flat_targets,
+                                                         mask_span, vocab, loss_units,
+                                                         /*grad_reuse=*/&logits));
+            EX_TRY(grad_r, owner.ce_loss_.backward());
+            TrainingStepOutput out;
+            out.grad = std::move(*grad_r);
+            out.gradient_units = loss_units;
+            out.loss_sum = std::move(*loss_sum_r);
+            out.loss_units = loss_units;
+            return out;
+        };
+        return owner.session_.train_step(mb, std::move(options), eager);
+    };
+    EX_TRY_MSG(step_r, "TextTrainer: training step failed", run());
+    if (replay && step_r->parameters_updated) ++owner.replayed_updates_;
     owner.mem_mark("micro/backward");
     EX_TRY_MSG(rel_r, "\n显存回收失败", engine.release_idle_pool_blocks());
 
