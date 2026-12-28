@@ -819,6 +819,11 @@ public:
     virtual void set_checkpoint_mode(bool enabled) { checkpoint_mode_ = enabled; }
     [[nodiscard]] bool checkpoint_mode() const noexcept { return checkpoint_mode_; }
 
+    // Replay retains activations until their last backward read. Layers with
+    // alternative activation lifetimes declare them here before recording.
+    [[nodiscard]] virtual bool retains_training_activations() const noexcept
+    { return !checkpoint_mode_; }
+
     // 释放本层为 backward 保留的中间激活缓存（清空成员缓存 Tensor，归还显存）。
     // 由 GPTModel 在 checkpoint 块 backward 之后调用，避免重算的激活跨块累积
     // （否则所有块缓存会在 backward 末尾同时驻留，抵消检查点的显存收益）。

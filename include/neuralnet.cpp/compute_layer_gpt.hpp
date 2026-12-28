@@ -185,6 +185,8 @@ public:
     // ── activation offload（L1-offload）────────────────────────────────
     void set_offload_enabled(bool enabled) { offloader_.set_enabled(enabled); }
     [[nodiscard]] bool offload_enabled() const noexcept { return offloader_.enabled(); }
+    [[nodiscard]] bool retains_training_activations() const noexcept override
+    { return !checkpoint_mode() && !offload_enabled(); }
 
     // 导出/导入：委托给通用 ActivationOffloader（见 compute_layer_base.hpp）。
     // 参与 offload 的缓存集合 = 本块 activation_cache()。
@@ -797,6 +799,8 @@ public:
             b.set_offload_enabled(enabled);
     }
     [[nodiscard]] bool activation_offload() const noexcept { return activation_offload_; }
+    [[nodiscard]] bool retains_training_activations() const noexcept override
+    { return !checkpoint_mode() && !checkpoint_every_ && !activation_offload_; }
 
     // 实际 offload RAM 字节数：各块已创建 slab 大小之和（诊断用）
     [[nodiscard]] std::size_t offload_ram_bytes() override

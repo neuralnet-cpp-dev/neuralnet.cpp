@@ -39,6 +39,7 @@
 #include "compute_optimizer.hpp"
 #include <exstl/errors.hpp>
 #include "model_container.hpp"
+#include "training_program.hpp"
 #include "model_serialization.hpp"   // save_checkpoint/resume（issue #37）
 #include "train_state.hpp"           // TrainState / verify_resume（issue #37）
 #include <neuralnet.cpp/precision.hpp>
@@ -181,7 +182,25 @@ public:
     train_step(const Batch& batch, TrainingStepOptions options, StepFn&& step_fn)
     {
         return run_micro_step_<TrainingStepOutput>("train_step", batch, std::move(options),
-                                                   std::forward<StepFn>(step_fn));
+            std::forward<StepFn>(step_fn),
+            [this](const TrainingStepOutput& out) { return model_.backward(out.grad); });
+    }
+
+    // One frame per micro-step. The loss receives the captured logits and
+    // returns the same gradient and normalization contract as train_step.
+    template <class Loss>
+    [[nodiscard]] exstl::Result<TrainingStepReport>
+    train_captured_step(const TrainingProgram& program, const Tensor& input,
+                        std::span<const std::size_t> docs, TrainingStepOptions options, Loss&& loss)
+    {
+        EX_TRY(frame, program.bind(model_, input, docs));
+        auto step = [&](Model&, ComputeEngine& e, const Tensor&) -> exstl::Result<TrainingStepOutput>
+        {
+            EX_TRY(y, frame->forward());
+            return loss(e, *y);
+        };
+        return run_micro_step_<TrainingStepOutput>("train_captured_step", input, std::move(options),
+            step, [&](const TrainingStepOutput& out) { return frame->backward(out.grad); });
     }
 
     // 具名多输出版本：`step_fn` 返回 GradientBundle，走 Model::backward_named。
@@ -190,7 +209,8 @@ public:
     train_named_step(const Batch& batch, TrainingStepOptions options, StepFn&& step_fn)
     {
         return run_micro_step_<NamedTrainingStepOutput>(
-            "train_named_step", batch, std::move(options), std::forward<StepFn>(step_fn));
+            "train_named_step", batch, std::move(options), std::forward<StepFn>(step_fn),
+            [this](const NamedTrainingStepOutput& out) { return model_.backward_named(out.gradients); });
     }
 
     // 失败后显式丢弃不完整 update。正常情况下 train_step 在 update 边界自动清零。
@@ -326,10 +346,10 @@ private:
     // 按 global 单位归一化缩放 → backward → loss 累积 → update 边界 →
     // before_update / finish_update_。梯度形态相关部分（空梯度判据、缩放目标、
     // backward 入口、文案）经下方 GradOutput 重载分流，骨架本身逐位不变。
-    template <class GradOutput, class Batch, class StepFn>
+    template <class GradOutput, class Batch, class StepFn, class Backward>
     [[nodiscard]] exstl::Result<TrainingStepReport>
     run_micro_step_(const char* entry, const Batch& batch, TrainingStepOptions options,
-                    StepFn&& step_fn)
+                    StepFn&& step_fn, Backward&& backward)
     {
         if (state_.accumulation_dirty)
             EX_FAIL(entry_error_(entry, "上一次失败留下了不完整梯度；请先 reset_accumulation()"));
@@ -392,7 +412,7 @@ private:
             }
         }
 
-        if (auto bwd = backward_(out); !bwd)
+        if (auto bwd = backward(out); !bwd)
         {
             state_.accumulation_dirty = true;
             EX_FAIL(bwd.error());
@@ -486,17 +506,6 @@ private:
             if (*grad_r == nullptr) continue;
             EX_TRY_CHECK(engine().scale_inplace(**grad_r, scale));
         }
-        return {};
-    }
-
-    [[nodiscard]] exstl::Result<void> backward_(const TrainingStepOutput& out)
-    {
-        EX_TRY_CHECK(model_.backward(out.grad));   // 输入梯度不参与更新，丢弃
-        return {};
-    }
-    [[nodiscard]] exstl::Result<void> backward_(const NamedTrainingStepOutput& out)
-    {
-        EX_TRY_CHECK(model_.backward_named(out.gradients));
         return {};
     }
 

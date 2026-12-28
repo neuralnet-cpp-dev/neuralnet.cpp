@@ -5,6 +5,7 @@
 #include "compute_layer_softmax.hpp"
 #include "context_attention.hpp"
 #include "compute_position_encoding.hpp"
+#include "program_inputs.hpp"
 #include "expr_spec.hpp"
 
 #include <algorithm>
@@ -780,10 +781,12 @@ public:
             for (std::size_t h = 0; h < num_heads_; ++h)
                 for (std::size_t i = 0; i < seq; ++i)
                     d[(b * num_heads_ + h) * seq + i] = static_cast<Scalar>(doc_ids_[b * seq + i]);
-        auto t = nn::upload_span(engine, 1, BH * seq, Precision::F32, std::span(d));
+        auto* capture = dynamic_cast<ProgramInputs*>(&engine);
+        auto t = capture ? capture->stream(batch, num_heads_, seq)
+                         : nn::upload_span(engine, 1, BH * seq, Precision::F32, std::span(d));
         EX_TRY_CHECK(t);
         doc_ids_cache_ = std::move(*t);
-        if (doc_ids_cache_.is_gpu())
+        if (doc_ids_cache_.is_gpu() || capture)
         {
             // GPU：复用同一份上传数据，在设备内完成形状变换，避免第二次
             // staging upload 触发 batch drain。

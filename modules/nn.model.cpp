@@ -19,6 +19,9 @@ export namespace nn {
     using nn::MODEL_TAIL_BYTES;
     using nn::MODEL_TAIL_MAGIC;
     using nn::Model;
+    using nn::ModelFrame;
+    using nn::ModelProgram;
+    using nn::TrainingProgram;
     using nn::NamedTrainingStepOutput;
     using nn::ResumePolicy;
     using nn::TextTrainState;

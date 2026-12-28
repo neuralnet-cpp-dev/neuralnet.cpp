@@ -642,6 +642,7 @@ set(NN_MOD_ENGINE_HEADERS
     ${NN_KVREC_INC}/kvrecord.hpp
 )
 set(NN_MOD_LAYER_HEADERS
+    ${NN_ABST_INC}/program_inputs.hpp
     ${NN_MOD_COMPUTE_HEADERS}
     exstl/include/exstl/assert.hpp
     exstl/include/exstl/errors.hpp
@@ -696,6 +697,8 @@ set(NN_MOD_OPT_HEADERS
     include/neuralnet.cpp/tensor_schema.hpp
 )
 set(NN_MOD_MODEL_HEADERS
+    ${NN_ABST_INC}/model_program.hpp
+    include/neuralnet.cpp/training_program.hpp
     ${NN_MOD_COMPUTE_HEADERS}
     exstl/include/exstl/assert.hpp
     engine/abstraction/include/neuralnet.cpp/core_config.hpp
@@ -1625,6 +1628,8 @@ if(NN_ENABLE_TESTS)
     # （如 MaxPool2D 裸视图根 → 空指令表）。无 Vulkan 构建下返回 77 = SKIP。
     nn_add_test_variant(cnn_test_gpu cnn_test --gpu)
     nn_add_test_variant(step_graph_test_gpu step_graph_test --gpu)
+    nn_add_test_variant(step_graph_model_cpu step_graph_test --model-graph)
+    nn_add_test_variant(step_graph_model_gpu step_graph_test --model-graph --gpu)
     foreach(mode IN ITEMS repro fast)
         nn_add_test_variant(step_graph_${mode}_gpu step_graph_test --gpu)
         set_tests_properties(step_graph_${mode}_gpu PROPERTIES ENVIRONMENT "NN_CAPTURE_BLOCK=${mode}")

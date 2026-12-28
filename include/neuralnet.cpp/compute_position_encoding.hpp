@@ -30,6 +30,7 @@
 // ───────────────────────────────────────────────────────────────────────────
 
 #include "compute_layer_base.hpp"
+#include "program_inputs.hpp"
 #include "model_spec.hpp"   // PosEncodingType（两个工厂的分发词表，L3 纯数据规格）
 
 #include <cmath>
@@ -311,7 +312,9 @@ protected:
         for (std::size_t b = 0; b < batch; ++b)
             for (std::size_t t = 0; t < seq; ++t)
                 pidx[b * seq + t] = static_cast<Scalar>(t);
-        auto pidx_t = nn::upload_span(engine, batch * seq, 1, Precision::F32, std::span(pidx));
+        auto* capture = dynamic_cast<ProgramInputs*>(&engine);
+        auto pidx_t = capture ? capture->literal(batch * seq, 1, pidx)
+                              : nn::upload_span(engine, batch * seq, 1, Precision::F32, std::span(pidx));
         EX_TRY_CHECK(pidx_t);
         pos_indices_cache_ = std::move(*pidx_t);
         pos_indices_batch_ = batch;

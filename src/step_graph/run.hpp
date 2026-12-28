@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <deque>
 #include <limits>
+#include <optional>
 #include <thread>
 
 namespace g0
@@ -76,6 +77,7 @@ class Run
     nn::TrainingSession session_;
     std::array<Batch, 2> batches_;
     LossQueue losses_;
+    std::optional<nn::TrainingProgram> program_;
 
     static nn::TrainingSession create(const TrainingCase& fixture, nn::ComputeEngine& engine)
     {
@@ -92,6 +94,24 @@ public:
         : fixture_(fixture), session_(create(fixture, engine)),
           batches_{fixture.batch(false), fixture.batch(true)}, losses_(engine)
     {
+    }
+
+    void capture()
+    {
+        const auto& b = batches_[0];
+        program_.emplace(EX_UNWRAP(nn::TrainingProgram::capture(
+            [&](nn::ComputeEngine& e) { return fixture_.model(e); },
+            b.input.rows(), b.input.cols(), b.docs.size())));
+        const auto& plan = program_->graph();
+        auto& model = session_.model();
+        auto bad_input = session_.engine().create_tensor(1, 1);
+        EX_UNWRAP(!program_->bind(model, bad_input, b.docs));
+        fixture_.check_replay(*program_, model, b, batches_[1]);
+        EX_UNWRAP(plan.forward_count() > 0 && plan.backward_count() > 0 &&
+                  !plan.saved_slots().empty());
+        std::printf("captured forward=%zu backward=%zu saved=%zu scatter=%zu\n",
+                    plan.forward_count(), plan.backward_count(), plan.saved_slots().size(),
+                    plan.scatter_count());
     }
 
     // Separate markers outside the measured update identify persistent slots.
@@ -121,7 +141,7 @@ public:
         const Batch& b = batches_[index % 2];
         const std::string key = index % 2 ? "B" : "A";
         auto& engine = session_.engine();
-        session_.model().set_doc_ids(b.docs);
+        if (!program_) session_.model().set_doc_ids(b.docs);
         auto input = EX_UNWRAP(engine.from_matrix(b.input));
         nn::Tensor target, logits_copy, loss_grad;
         if (b.target.size()) target = EX_UNWRAP(engine.from_matrix(b.target));
@@ -142,17 +162,23 @@ public:
             };
         }
         float synchronous = std::numeric_limits<float>::quiet_NaN();
+        auto loss = [&](nn::ComputeEngine& e, nn::Tensor& logits) -> exstl::Result<nn::TrainingStepOutput>
+        {
+            if (refs) logits_copy = EX_UNWRAP(e.clone(logits));
+            nn::prof::Scope scope("loss");
+            EX_TRY(out, fixture_.loss(e, logits, b, target, synchronous));
+            if (refs) loss_grad = out->grad;
+            return std::move(*out);
+        };
         auto step = [&](nn::Model& model, nn::ComputeEngine& e,
                         const nn::Tensor& x) -> exstl::Result<nn::TrainingStepOutput>
         {
             EX_TRY(logits, model.forward(x));
-            if (refs) logits_copy = EX_UNWRAP(e.clone(*logits));
-            nn::prof::Scope scope("loss");
-            EX_TRY(out, fixture_.loss(e, *logits, b, target, synchronous));
-            if (refs) loss_grad = out->grad;
-            return std::move(*out);
+            return loss(e, *logits);
         };
-        auto report = EX_UNWRAP(session_.train_step(input, std::move(options), step));
+        auto report = EX_UNWRAP(program_
+            ? session_.train_captured_step(*program_, input, b.docs, std::move(options), loss)
+            : session_.train_step(input, std::move(options), step));
         EX_UNWRAP(report.parameters_updated && !report.aborted &&
                   report.optimizer_step == index + 1);
         EX_UNWRAP(session_.optimizer().state_step() == index + 1 && session_.current_lr() == b.lr);

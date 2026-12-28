@@ -9,18 +9,21 @@
 int main(int argc, char** argv)
 {
     bool gpu = false;
+    bool captured = false;
     std::string path;
     std::string_view mode = "reference", selected = "all";
     for (int i = 1; i < argc; ++i)
     {
         const std::string_view arg(argv[i]);
         if (arg == "--gpu") gpu = true;
+        else if (arg == "--model-graph") captured = true;
         else if (arg == "--trace") mode = "trace";
         else if (arg == "--bench") mode = "bench";
         else if (arg == "--output" && i + 1 < argc) path = argv[++i];
         else if (arg == "--case" && i + 1 < argc) selected = argv[++i];
         else return 2;
     }
+    if (captured && selected == "expressions") return 2;
     if (selected != "all" && selected != "gpt" && selected != "mnist" && selected != "expressions")
         return 2;
     if (mode != "reference" && (!path.empty() || selected == "all" || selected == "expressions"))
@@ -56,6 +59,7 @@ int main(int argc, char** argv)
     {
         if (selected != "all" && selected != name) return;
         g0::Run runner(fixture, *engine);
+        if (captured) runner.capture();
         if (mode == "trace") runner.trace();
         else if (mode == "bench") runner.benchmark();
         else
@@ -67,7 +71,7 @@ int main(int argc, char** argv)
     };
     run("gpt", g0::GptCase{});
     run("mnist", g0::MnistCase{});
-    if (selected == "all" || selected == "expressions")
+    if (!captured && (selected == "all" || selected == "expressions"))
     {
         g0::References refs(*engine, path);
         g0::projection(*engine, refs);

@@ -35,6 +35,8 @@ public:
     virtual ~TrainingCase() = default;
     virtual exstl::Result<nn::Model> model(nn::ComputeEngine&) const = 0;
     virtual Batch batch(bool second) const = 0;
+    virtual void check_replay(const nn::TrainingProgram&, nn::Model&, const Batch&,
+                              const Batch&) const {}
     virtual exstl::Result<nn::TrainingStepOutput> loss(nn::ComputeEngine&, nn::Tensor& logits,
                                                        const Batch&, const nn::Tensor& target,
                                                        float& synchronous_loss) const = 0;
@@ -45,6 +47,20 @@ class GptCase final : public TrainingCase
     static constexpr std::size_t vocab = 67, seq = 17, samples = 2;
 
 public:
+    void check_replay(const nn::TrainingProgram& plan, nn::Model& model, const Batch& first,
+                      const Batch& second) const override
+    {
+        EX_UNWRAP(first.docs != second.docs && plan.graph().scatter_count() == 2);
+        auto x = EX_UNWRAP(model.engine().from_matrix(first.input));
+        EX_UNWRAP(!plan.bind(model, x, {}));
+        model.set_checkpoint_every(1);
+        EX_UNWRAP(!plan.bind(model, x, first.docs));
+        model.set_checkpoint_every(0);
+        model.set_activation_offload(true);
+        EX_UNWRAP(!plan.bind(model, x, first.docs));
+        model.set_activation_offload(false);
+    }
+
     exstl::Result<nn::Model> model(nn::ComputeEngine& engine) const override
     {
         nn::GptConfig config{};

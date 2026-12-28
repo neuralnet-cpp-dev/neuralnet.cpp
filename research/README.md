@@ -140,6 +140,13 @@
 * **重跑**　按[构建与复跑](training-step-graph/REPORT.md#5-从零复现)准备两个 Release 构建，再运行 `python research/training-step-graph/baseline.py`。
 * **边界**　固定样本用于回归。计时来自关闭探针的原路径，显存取设备本地内存池保留量峰值。跨设备收益、自动微分和整步重放均待验证。
 
+### 2.9 [整模型前反向重放](training-step-graph/REPLAY.md)
+
+* **结论**　40HX 上，小型 GPT 仅重放时从 3.73 降至 3.46 ms/步，MNIST 大致持平。两种融合模式保留独立验收。
+* **证据**　同一计划在两批不同输入上复用，跟踪确认前反向各一次。可复现模式和原路径快照逐字节一致。
+* **重跑**　运行 [model.py](training-step-graph/model.py)，设备、探针和计时参数见[复跑说明](training-step-graph/REPLAY.md#4-复跑)。
+* **边界**　固定形状 FP32。模型外的损失、归一化、优化器与回读由原会话管理。
+
 ## 3. 目录约定
 
 | 入库 | 不入库（可重跑，`.gitignore` 全域忽略） |

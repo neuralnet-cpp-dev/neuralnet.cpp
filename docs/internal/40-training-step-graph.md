@@ -2,7 +2,7 @@
 
 > **读者**：维护训练会话、计算引擎和 Vulkan 后端的开发者。本分册定位见 [索引](README.md)，演进记录见 [历史归档](../history/history.md)。
 > **一句话结论**：开发者用几行数学表达式描述模型，编译器自动生成反向计算，并按设备和数据选择分块、融合、显存布局与执行方式。
-> **状态**：TODO（G0 已完成，G1 在前向区段上试验两种数值策略）。[原路径基线](../../research/training-step-graph/REPORT.md) · [可复现与加速模式](../../research/training-step-graph/MODES.md)
+> **状态**：TODO（G0 已完成，G1 已跑通 GPT 与 MNIST 的整模型前反向捕获。损失和优化器沿用训练会话，整步图在 G2 接入）。[原路径基线](../../research/training-step-graph/REPORT.md) · [两种数值策略](../../research/training-step-graph/MODES.md) · [整模型重放实测](../../research/training-step-graph/REPLAY.md)
 >
 > **项目优先级：错误修复优先。除此之外，声明式模型表达与自动优化是全项目第一目标，优先于其他功能开发和独立性能专项。** 目标与优先级已确定，以下实现方案和验收门槛仍为提案。
 
@@ -91,7 +91,7 @@
 | 阶段 | 最小交付 | 进入下一阶段的条件 |
 |---|---|---|
 | G0 操作清单（已完成） | 同一测试框架记录 GPT 和 MNIST 连续两步的原语、形状、别名、读写和宿主交互。固定初态和输入 | [72 个方法名的分类与两步摘要](../../research/training-step-graph/baseline.json)，[GPT 清单](../../research/training-step-graph/gpt.A.csv)，[MNIST 清单](../../research/training-step-graph/mnist.A.csv)，[计时与设备内存池峰值](../../research/training-step-graph/REPORT.md) |
-| G1 模型图 | 按 38 号先单 block，再完整前向和反向。显式绑定反向缓存 | 通过 38 号对应阶段门槛。加入嵌入散加、重复索引及未支持原语拒绝测试 |
+| G1 模型图（已跑通） | 捕获整模型前向与已有反向，显式保存跨段槽位。两批复用计划，分别重绑参数、梯度、输入和文档边界 | [CPU、Vulkan 及 40HX 对拍](../../research/training-step-graph/REPLAY.md)。覆盖嵌入散加、重复索引、未支持原语拒绝和两种数值策略。真实语料长训、跨卡性能与默认选路仍待验收 |
 | G2 整步图 | 接入稀疏 CE、归一化、Adam、清梯度及动态槽 | 通过 §3.3，连续 100 步对拍。相同结构仅捕获一次，重放无模型建图、无隐藏的逐层回退 |
 | G3 显存与重放 | 按生命周期复用临时区，稳定绑定后预录命令并复用 | 检查在途资源与断点恢复。对照 G2 验证无新增数值差异，报告峰值和宿主耗时 |
 | G4 训练覆盖 | 加入裁剪、AdamW、固定微批累积及尾批分桶，再分别扩展混精度、重算和卸载 | 每项独立开关对拍。未支持组合仍能在执行前回退 |
