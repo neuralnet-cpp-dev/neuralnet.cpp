@@ -1,0 +1,142 @@
+{
+  "vulkan_probes": {
+    "gpt": {
+      "sha256": {
+        "off": "cedc4b24a57f18fc708e836e0a0fe7eabf3adab040a1c2f02450d255376a3a48",
+        "repro": "cedc4b24a57f18fc708e836e0a0fe7eabf3adab040a1c2f02450d255376a3a48",
+        "fast": "bb863a136f985e968f769a6c0654ec40a31c6ab4ffe8037de3f74fec22fbe9ab"
+      },
+      "device": "device engine=vulkan device=AMD Radeon(TM) R5 240 native_f16_move=1 native_f16_reduce=1 fused_prec_variant=1 ternary_gemm=1 int8_dot=0 int8_dot_accelerated=0",
+      "dispatches": {
+        "off": [
+          154,
+          154
+        ],
+        "repro": [
+          152,
+          152
+        ],
+        "fast": [
+          150,
+          150
+        ]
+      },
+      "fast_max_abs": {
+        "logits": 1.341104507446289e-07,
+        "dlogits": 7.566995918750763e-10,
+        "grad": 4.470348358154297e-08,
+        "loss": 0.0,
+        "p": 1.8990460375789553e-05,
+        "m": 5.587935447692871e-09,
+        "v": 2.9103830456733704e-11
+      }
+    },
+    "mnist": {
+      "sha256": {
+        "off": "4fc86ab439b57c28030a2544da240f37bb6d79bee2f60ae3a12b6dba4b79d0b0",
+        "repro": "4fc86ab439b57c28030a2544da240f37bb6d79bee2f60ae3a12b6dba4b79d0b0",
+        "fast": "4fc86ab439b57c28030a2544da240f37bb6d79bee2f60ae3a12b6dba4b79d0b0"
+      },
+      "device": "device engine=vulkan device=AMD Radeon(TM) R5 240 native_f16_move=1 native_f16_reduce=1 fused_prec_variant=1 ternary_gemm=1 int8_dot=0 int8_dot_accelerated=0",
+      "dispatches": {
+        "off": [
+          40,
+          40
+        ],
+        "repro": [
+          39,
+          39
+        ],
+        "fast": [
+          39,
+          39
+        ]
+      },
+      "fast_max_abs": {
+        "logits": 0.0,
+        "dlogits": 0.0,
+        "grad": 0.0,
+        "loss": 0.0,
+        "p": 0.0,
+        "m": 0.0,
+        "v": 0.0
+      }
+    }
+  },
+  "vulkan_plain": {
+    "gpt": {
+      "sha256": {
+        "off": "cedc4b24a57f18fc708e836e0a0fe7eabf3adab040a1c2f02450d255376a3a48",
+        "repro": "cedc4b24a57f18fc708e836e0a0fe7eabf3adab040a1c2f02450d255376a3a48",
+        "fast": "bb863a136f985e968f769a6c0654ec40a31c6ab4ffe8037de3f74fec22fbe9ab"
+      },
+      "device": "device engine=vulkan device=AMD Radeon(TM) R5 240 native_f16_move=1 native_f16_reduce=1 fused_prec_variant=1 ternary_gemm=1 int8_dot=0 int8_dot_accelerated=0",
+      "dispatches": {},
+      "fast_max_abs": {
+        "logits": 1.341104507446289e-07,
+        "dlogits": 7.566995918750763e-10,
+        "grad": 4.470348358154297e-08,
+        "loss": 0.0,
+        "p": 1.8990460375789553e-05,
+        "m": 5.587935447692871e-09,
+        "v": 2.9103830456733704e-11
+      }
+    },
+    "mnist": {
+      "sha256": {
+        "off": "4fc86ab439b57c28030a2544da240f37bb6d79bee2f60ae3a12b6dba4b79d0b0",
+        "repro": "4fc86ab439b57c28030a2544da240f37bb6d79bee2f60ae3a12b6dba4b79d0b0",
+        "fast": "4fc86ab439b57c28030a2544da240f37bb6d79bee2f60ae3a12b6dba4b79d0b0"
+      },
+      "device": "device engine=vulkan device=AMD Radeon(TM) R5 240 native_f16_move=1 native_f16_reduce=1 fused_prec_variant=1 ternary_gemm=1 int8_dot=0 int8_dot_accelerated=0",
+      "dispatches": {},
+      "fast_max_abs": {
+        "logits": 0.0,
+        "dlogits": 0.0,
+        "grad": 0.0,
+        "loss": 0.0,
+        "p": 0.0,
+        "m": 0.0,
+        "v": 0.0
+      }
+    }
+  },
+  "cpu_only": {
+    "gpt": {
+      "sha256": {
+        "off": "3c07ffa0514ad74ed49b77e1845d7d5777351858e874455b32f973fa8f34441f",
+        "repro": "3c07ffa0514ad74ed49b77e1845d7d5777351858e874455b32f973fa8f34441f",
+        "fast": "3c07ffa0514ad74ed49b77e1845d7d5777351858e874455b32f973fa8f34441f"
+      },
+      "device": null,
+      "dispatches": {},
+      "fast_max_abs": {
+        "logits": 0.0,
+        "dlogits": 0.0,
+        "grad": 0.0,
+        "loss": 0.0,
+        "p": 0.0,
+        "m": 0.0,
+        "v": 0.0
+      }
+    },
+    "mnist": {
+      "sha256": {
+        "off": "e05083f6ca0e216f8b24fddfef10ab001eac73defaaffedae7fe7d6707cca33b",
+        "repro": "e05083f6ca0e216f8b24fddfef10ab001eac73defaaffedae7fe7d6707cca33b",
+        "fast": "e05083f6ca0e216f8b24fddfef10ab001eac73defaaffedae7fe7d6707cca33b"
+      },
+      "device": null,
+      "dispatches": {},
+      "fast_max_abs": {
+        "logits": 0.0,
+        "dlogits": 0.0,
+        "grad": 0.0,
+        "loss": 0.0,
+        "p": 0.0,
+        "m": 0.0,
+        "v": 0.0
+      }
+    }
+  }
+}

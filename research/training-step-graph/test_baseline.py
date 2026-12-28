@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from boundary import analyze, check_pair
+from capture import check_fast
 from inventory import ENGINE, Storage, audit_surface, logical_calls, update, validate_order
 from verify import Tensor, adam, cross_entropy
 
@@ -83,6 +84,12 @@ class InventoryTest(unittest.TestCase):
                 *(row("eval_expr_into", write=k + ".0#1:3x2:f32") for k in ("m", "v", "p")),
                 row("end_expr"), row("zero", write="grad.0#2:3x2:f32"), row("submit_scalar_readback")]
         validate_order(rows, 1)
+        captured = [row("begin_expr", "fwd.layer#0"), row("end_expr", "fwd.layer#0")]
+        validate_order(captured + rows, 1)
+        with self.assertRaisesRegex(ValueError, "unbalanced"):
+            validate_order([captured[0], row("end_expr", "loss"), *rows], 1)
+        with self.assertRaisesRegex(ValueError, "nested"):
+            validate_order([captured[0], *captured, *rows], 1)
         with self.assertRaisesRegex(ValueError, "overwrite"):
             validate_order([rows[1], rows[0], *rows[2:]], 1)
         with self.assertRaisesRegex(ValueError, "Adam"):
@@ -92,6 +99,21 @@ class InventoryTest(unittest.TestCase):
 
 
 class NumericTest(unittest.TestCase):
+    def test_fast_error_budget(self):
+        eager = {"A.p.0": Tensor(1, 1, (0.,)), "A.step": Tensor(1, 1, (1.,))}
+        actual = dict(eager)
+        actual["A.p.0"] = Tensor(1, 1, (1.9e-5,))
+        self.assertEqual(check_fast(eager, actual)["p"], 1.9e-5)
+        with self.assertRaisesRegex(ValueError, "initial"):
+            check_fast({"initial.p.0": eager["A.p.0"]}, {"initial.p.0": actual["A.p.0"]})
+        with self.assertRaisesRegex(ValueError, "shape"):
+            check_fast(eager, {**actual, "A.p.0": Tensor(2, 1, (0., 0.))})
+        with self.assertRaisesRegex(ValueError, "manifest"):
+            check_fast(eager, {"A.p.0": actual["A.p.0"]})
+        for key, value in (("A.p.0", 1e-3), ("A.step", 1.000001)):
+            with self.assertRaisesRegex(ValueError, key):
+                check_fast(eager, {**actual, key: Tensor(1, 1, (value,))})
+
     def test_masked_gradient_leak(self):
         s = {"head.logits": Tensor(2, 2, (0., 0., 0., 0.)),
              "head.mask": Tensor(1, 2, (1., 0.)), "head.labels": Tensor(1, 2, (1., 0.)),

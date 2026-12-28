@@ -39,6 +39,7 @@ export namespace nn {
     }
     using nn::create_cpu_engine;
     using nn::ExprSegment;
+    using nn::SavedExprMode;
     using nn::InferenceScope;
     using nn::InitSpec;
     using nn::create_gpu_engine;

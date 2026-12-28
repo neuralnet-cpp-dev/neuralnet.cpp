@@ -220,7 +220,8 @@ public:
         Tensor res2 = std::move(*r2);
         if (!checkpoint_mode_) residual2_cache_ = res2;
         // 残差分支 2（Pre-Norm + FFN）
-        return prenorm_residual_forward_(engine, res2, *norm2_, ff_, p_.compute);
+        return detail::saved_forward(engine, [&] { return !checkpoint_mode_ && detail::capture_f32(p_); },
+            [&] { return prenorm_residual_forward_(engine, res2, *norm2_, ff_, p_.compute); });
     }
 
     [[nodiscard]] exstl::Result<Tensor> backward(const Tensor& grad_output) override

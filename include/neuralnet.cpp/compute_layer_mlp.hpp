@@ -57,6 +57,7 @@ public:
     }
 
     [[nodiscard]] const char* layer_name() const noexcept override { return "Linear"; }
+    [[nodiscard]] bool expression_forward_only() const noexcept override { return true; }
 
     [[nodiscard]] exstl::Result<void> init_impl(ComputeEngine& engine) override
     {
@@ -170,6 +171,7 @@ private:
 
 public:
     [[nodiscard]] const char* layer_name() const noexcept override { return "ReLU"; }
+    [[nodiscard]] bool expression_forward_only() const noexcept override { return true; }
 
     ReLU() = default;
 
@@ -221,6 +223,7 @@ private:
 
 public:
     [[nodiscard]] const char* layer_name() const noexcept override { return "GeLU"; }
+    [[nodiscard]] bool expression_forward_only() const noexcept override { return true; }
 
     GeLU() = default;
 
@@ -479,6 +482,7 @@ private:
 
 public:
     [[nodiscard]] const char* layer_name() const noexcept override { return "LayerNorm"; }
+    [[nodiscard]] bool expression_forward_only() const noexcept override { return true; }
 
     explicit LayerNorm(std::size_t normalized_shape, Scalar epsilon = EPSILON)
         : normalized_shape_(normalized_shape), epsilon_(epsilon)
@@ -643,6 +647,7 @@ private:
 
 public:
     [[nodiscard]] const char* layer_name() const noexcept override { return "RMSNorm"; }
+    [[nodiscard]] bool expression_forward_only() const noexcept override { return true; }
 
     explicit RMSNorm(std::size_t normalized_shape, Scalar epsilon = EPSILON)
         : normalized_shape_(normalized_shape), epsilon_(epsilon)

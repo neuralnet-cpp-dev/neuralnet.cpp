@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <exstl/env.hpp>
 #include <cstdint>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +26,44 @@
 
 namespace nn
 {
+
+namespace detail
+{
+[[nodiscard]] inline SavedExprMode block_capture_mode()
+{
+    static const auto mode = []
+    {
+        const auto value = exstl::env::str("NN_CAPTURE_BLOCK");
+        if (value == "fast") return SavedExprMode::Fast;
+        if (value == "repro" || value == "1") return SavedExprMode::Reproducible;
+        if (!value.empty() && value != "0" && value != "off")
+            std::fprintf(stderr, "[NN_CAPTURE_BLOCK] expected off, repro or fast. Using off.\n");
+        return SavedExprMode::Off;
+    }();
+    return mode;
+}
+
+[[nodiscard]] inline bool capture_f32(const PrecisionProfile& profile) noexcept
+{
+    return profile.param == Precision::F32 && profile.compute == Precision::F32 &&
+           profile.stable == Precision::F32;
+}
+
+// 模型侧只声明安全范围。后端决定能否开启保存所有中间结果的录制。
+// 在任意前向调用前完成预检。进入后发生错误时收口并传播，禁止重跑该段。
+template <class Eligible, class Forward>
+[[nodiscard]] exstl::Result<Tensor> saved_forward(ComputeEngine& engine, Eligible eligible,
+                                                 Forward forward)
+{
+    const auto mode = block_capture_mode();
+    if (mode == SavedExprMode::Off || !eligible() || !engine.try_begin_saved_expr(mode))
+        return forward();
+    ExprSegment segment(engine.keepalive());
+    auto result = forward();
+    EX_TRY_CHECK(segment.end());
+    return result;
+}
+} // namespace detail
 
 // ── NN_F16_DEBUG：中间量扫描（CPU f16 发散定位诊断）─────────────────────
 // 探针门（core_config.hpp 的 NN_PROBES_ENABLED）：默认构建里本函数是**空内联**，
@@ -346,6 +385,10 @@ public:
     // 能力校验的错误信息必须能定位到"哪一层"（此前 Layer 无任何名称设施，
     // 诊断只能靠 file:line）。各层 override 返回自己的名字；复合层返回自身名。
     [[nodiscard]] virtual const char* layer_name() const noexcept { return "Layer"; }
+
+    // 仅允许新建结果的 DSL 前向。含宿主访问、视图重排、原地更新或其他
+    // 设备原语的层保持默认值。录制期间的激活允许保存在成员中供反向使用。
+    [[nodiscard]] virtual bool expression_forward_only() const noexcept { return false; }
 
     // ── §2 精度 profile 注入（D7，§9.2）──────────────────────────────
     // virtual：复合层/持有辅助对象（RoPE、位置编码器）的层需要把 profile 继续

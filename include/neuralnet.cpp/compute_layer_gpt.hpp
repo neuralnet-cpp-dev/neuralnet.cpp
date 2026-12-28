@@ -234,7 +234,11 @@ public:
         Tensor res2 = std::move(*r2);
         if (!checkpoint_mode_) residual2_cache_ = res2;
         // 残差分支 2（Pre-Norm + FFN）
-        return prenorm_residual_forward_(engine, res2, *norm2_, ff_, p_.compute);
+        // 注意力内部的重排和文档边界上传属于段外操作。
+        return detail::saved_forward(engine, [&] {
+            return !checkpoint_mode_ && !offload_enabled() && full_ &&
+                   weight_quant_ == WeightQuant::None && detail::capture_f32(p_);
+        }, [&] { return prenorm_residual_forward_(engine, res2, *norm2_, ff_, p_.compute); });
     }
 
     [[nodiscard]] exstl::Result<Tensor> backward(const Tensor& grad_output) override

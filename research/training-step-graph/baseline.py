@@ -47,6 +47,7 @@ class Runner:
         if device:
             self.env["NN_VULKAN_DEVICE"] = device
         self.env["NN_KERNEL_CACHE_DIR"] = str(out / "cache")
+        self.env["NN_CAPTURE_BLOCK"] = "off"
         self.device_info = None
 
     def run(self, case, *args, gpu=True, trace=None, cache=None):

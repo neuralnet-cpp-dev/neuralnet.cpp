@@ -24,6 +24,28 @@ GPT 训练需要一份文本语料（如 `datasets/llm_corpus.txt`，用 `script
 
 ---
 
+## 训练前向的数值模式
+
+在启动训练程序前设置 `NN_CAPTURE_BLOCK`，进程在首次前向时读取一次。适用范围为 Vulkan FP32 的前馈残差段，以及由 Linear、LayerNorm、RMSNorm、GeLU、ReLU 组成的顺序模型。CPU 和超出支持范围的段使用原执行路径。
+
+| 取值 | 如何选择 |
+|---|---|
+| `off`（默认） | 沿用当前执行顺序，作为对拍基准 |
+| `repro`（可复现） | 合并符合条件的操作并保持矩阵乘的分段累加顺序。在相同设备、驱动、构建、输入及初态下逐字节验收 |
+| `fast`（加速） | 允许矩阵乘改变求和次序，减少小矩阵的派发。接受浮点舍入差异，用实际步耗时和损失选择 |
+
+PowerShell 示例
+
+```powershell
+$env:NN_CAPTURE_BLOCK = "repro"
+./build/mnist_train --gpu --epochs 2
+$env:NN_CAPTURE_BLOCK = "fast"
+./build/mnist_train --gpu --epochs 2
+Remove-Item Env:NN_CAPTURE_BLOCK
+```
+
+在 Bash 中可用 `NN_CAPTURE_BLOCK=fast ./build/mnist_train --gpu --epochs 2`。同一个开关也适用于 `text_train`。比较两种模式时应复用同一初始权重和批次。固定样例、数值门槛与各轮读数见[两种模式对照](../../research/training-step-graph/MODES.md)。
+
 ## MNIST 手写数字识别
 
 ### 训练

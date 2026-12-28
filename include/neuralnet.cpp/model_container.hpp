@@ -17,6 +17,7 @@
 //   仅 evaluate 时 engine.to_matrix 下载到 CPU 做 argmax。
 // ─────────────────────────────────────────────────────────────────────────
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -235,15 +236,27 @@ public:
         // VK_ERROR_OUT_OF_DEVICE_MEMORY。外层训练循环已持有 batch → 透传。
         InferenceScope scope(*engine_);
         if (!scope.ok()) EX_FAIL("Model::forward: " + scope.error().message);
-        Tensor x = input;
-        for (std::size_t li = 0; li < layers_.size(); ++li)
+        auto eligible = [&]
         {
-            NN_PROF_SCOPE(nn::prof::interned("fwd.layer", li));
-            auto r = layers_[li]->forward(x);
-            EX_TRY_CHECK(r);
-            x = std::move(*r);
-        }
-        return x;
+            return layers_.size() > 1 && input.precision() == Precision::F32 &&
+                   std::ranges::all_of(layers_, [](const auto& layer)
+                   {
+                       return layer->expression_forward_only() && !layer->checkpoint_mode() &&
+                              detail::capture_f32(layer->precision_profile());
+                   });
+        };
+        NN_PROF_SCOPE("fwd.model");
+        return detail::saved_forward(*engine_, eligible, [&]() -> exstl::Result<Tensor>
+        {
+            Tensor x = input;
+            for (std::size_t li = 0; li < layers_.size(); ++li)
+            {
+                NN_PROF_SCOPE(nn::prof::interned("fwd.layer", li));
+                EX_TRY(r, layers_[li]->forward(x));
+                x = std::move(*r);
+            }
+            return x;
+        });
     }
 
     // ── 反向传播：Tensor → Tensor（从最后一层到第一层） ───────────────────

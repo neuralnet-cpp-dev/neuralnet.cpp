@@ -19,6 +19,7 @@ POLICY = {
         gather_rows scatter_add_rows rearrange_3d transpose zero eval_expr eval_expr_reduce
         eval_expr_into""",
     "outside": """domain keepalive device describe begin_batch end_batch batch_active flush_batch
+        try_begin_saved_expr
         release_idle_pool_blocks pool_stats submit_scalar_readback poll_scalar_readback
         scalar_readback_slots from_matrix to_matrix import read write copy_from get_index
         set_index temp_stats dump_temp_stats reset_temp_stats""",
@@ -115,8 +116,20 @@ class Storage:
 
 def validate_order(rows, params):
     ops = [r[1] for r in rows]
-    require(ops.count("begin_expr") == ops.count("end_expr") == 1, "expected one local Adam graph")
-    start, end = ops.index("begin_expr"), ops.index("end_expr")
+    # Forward regions close before the loss. Adam owns the update-stage region.
+    stack = None
+    adam_regions = []
+    for index, (stage, op, *_) in enumerate(rows):
+        if op == "begin_expr":
+            require(stack is None, "nested local graph")
+            stack = (stage, index)
+        elif op == "end_expr":
+            require(stack is not None and stage == stack[0], "unbalanced local graph")
+            if not stage.startswith("fwd."):
+                adam_regions.append((stack[1], index))
+            stack = None
+    require(stack is None and len(adam_regions) == 1, "expected one local Adam graph")
+    start, end = adam_regions[0]
     require(start < end, "unbalanced local graph")
     destinations = [r[4].split("#")[0] for r in rows[start+1:end] if r[4]]
     expected = [f"{kind}.{i}" for i in range(params) for kind in ("m", "v", "p")]

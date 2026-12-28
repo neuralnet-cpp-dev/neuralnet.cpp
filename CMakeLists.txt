@@ -1625,6 +1625,10 @@ if(NN_ENABLE_TESTS)
     # （如 MaxPool2D 裸视图根 → 空指令表）。无 Vulkan 构建下返回 77 = SKIP。
     nn_add_test_variant(cnn_test_gpu cnn_test --gpu)
     nn_add_test_variant(step_graph_test_gpu step_graph_test --gpu)
+    foreach(mode IN ITEMS repro fast)
+        nn_add_test_variant(step_graph_${mode}_gpu step_graph_test --gpu)
+        set_tests_properties(step_graph_${mode}_gpu PROPERTIES ENVIRONMENT "NN_CAPTURE_BLOCK=${mode}")
+    endforeach()
     # Exercise heap-backed trace paths in a modular consumer, including process exit.
     nn_add_test_variant(training_session_profile_path_test training_session_test)
     set_tests_properties(training_session_profile_path_test PROPERTIES
