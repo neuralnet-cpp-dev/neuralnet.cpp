@@ -93,6 +93,25 @@
 3. **资源和集成审查**。将设备输入的释放放到空闲池回收之前。核查 CPU 与 Vulkan 的会话、恢复、累积和回放。命令行脚本在构建目录创建临时工作区，避免本机系统临时目录拒绝模型写入。通过 [产品训练入口回归](../../research/training-step-graph/cli_updates.py) 检查每次提交位于最后一个微批。用开启 `NN_ENABLE_PROBES` 的构建运行 `python research/training-step-graph/cli_updates.py BUILD MNIST_CSV_DIR TEXT_DATASET`，Vulkan 追加 `--gpu 40HX`。本机 CMP 40HX 与 CPU 上，MLP 和 CNN 各两轮每轮 11 个样本、批宽 5，均为 4 微批 4 次更新。GPT 序长 8、批宽 4、累积 2，计 4 微批 2 次更新。
 4. **全仓审查**。核对产品调用点、模块导出、训练状态所有权、数据源默认行为、测试注册与 32 号说明。独立低层接口仍可供库调用。上述验收覆盖公共更新入口，CLI 轨迹仅检验边界。本轮相关 CTest 20/20 通过。关闭探针构建后，运行 `python research/training-step-graph/update.py --build BUILD --accumulate --adamw --clip`，分两次追加 `--cpu` 或 `--device 40HX`。G4 组合验证中，GPT 和 MNIST 的 off、repro 均与各自同设备常规路径逐字节相同。fast 在 Vulkan GPT 上最大参数绝对差为 3.36e-7 以内，梯度为 5.97e-8 以内，损失差为零，通过已有误差判据。跨帧命令复用、声明式自动微分、通用损失及优化器图生成仍待验收。
 
+### 3.5 张量表达与一阶自动微分原型
+
+通过 `import nn.expr;` 和 `import nn.loss;` 或聚合头创建 [TensorTape](../../include/neuralnet.cpp/tensor_tape.hpp)。下例在返回 `exstl::Result<nn::TensorTape::Objective>` 的函数中使用，`W` 为词表×隐藏宽度，`H` 为隐藏宽度×位置。传入引擎、张量、标签和掩码后，损失绑定负责提供反向起点。
+
+```cpp
+nn::TensorTape tape(engine);
+EX_TRY(w, tape.input(W));
+EX_TRY(h, tape.input(H));
+EX_TRY(scores, tape.matmul(*w, *h));
+return tape.sparse_cross_entropy(*scores, labels, mask, {*h, *w});
+```
+
+- **表达与状态**。当前支持单设备非空二维 F32。矩阵乘可分别转置两端，另有同形相加、标量缩放、下三角保留及逐行 softmax。前向立即执行，记录输入和运算依赖。共享参数在一次记录中应复用同一 Value。张量句柄共享存储，求导结束前应保持输入和保存的输出只读，引擎须覆盖记录的生命周期。
+- **求导**。`vjp` 接收输出、同形上游梯度以及所需导数目标。反向拓扑遍历按节点累加贡献，每次求导重新建立累积区。单目标时可跳过无关矩乘梯度。跨记录、未连接、形状不合法的请求返回错误。稀疏交叉熵复用既有稳定归约与梯度，返回设备上的正平均损失、有效单位数及按请求排列的均值梯度。全掩码时三者为零损失、零单位和零梯度。
+- **第一轮审查**核对四种收缩转置组合。独立 double 标量参考用中心差分逐元素验梯度，步长 1e-5，绝对误差小于 2e-5。首次独立测试缺少 `nn.expr` 导入，已通过模块消费构建复核。
+- **第二轮审查**对拍投影、掩码交叉熵、显式读取 logits 及缩放因果注意力。逐行 softmax 与既有层共用前向和反向公式。矩形输入 Q 为 3×2、K 和 V 为 4×2，检查 Q、K、V 及被屏蔽列的梯度。
+- **第三轮审查**用共享输入表达式 `Y = X Xᵀ + X Xᵀ` 复用同一中间值。覆盖两次反传、梯度种子保持、零缩放、非法标签布局、外部记录和仅请求权重梯度。复查仅按操作语义分派求导。
+- **仓库复验**。Release 探针构建中运行 `ctest --test-dir BUILD -R tensor_tape_test --output-on-failure`，CPU 与 CMP 40HX Vulkan 均通过，注意力、GPT、会话、驱动和训练图在内合计 20/20。验证源码见 [梯度对拍](../../src/tensor_tape_test.cpp)。现阶段仍物化完整 logits 和分数矩阵。连接整步参数更新、生成可重放反向图、按显存分块及在线归约待实施。以上小形状结果仅证明当前算子组合。
+
 ## 4. 交付顺序
 
 每阶段单独提交和验收。引擎侧先用抽象接口消费测试证明行为，再接主仓。新增公开符号同步检查模块导出和下游消费。

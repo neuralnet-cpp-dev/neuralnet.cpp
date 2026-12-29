@@ -660,6 +660,7 @@ set(NN_MOD_LAYER_HEADERS
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
     include/neuralnet.cpp/compute_layer_rla.hpp
+    include/neuralnet.cpp/tensor_math.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_position_encoding.hpp
@@ -675,6 +676,8 @@ set(NN_MOD_LOSS_HEADERS
     engine/abstraction/include/neuralnet.cpp/precision.hpp
     exstl/include/exstl/error_macros.hpp
     include/neuralnet.cpp/compute_layer_base.hpp
+    include/neuralnet.cpp/tensor_math.hpp
+    include/neuralnet.cpp/tensor_tape.hpp
     include/neuralnet.cpp/compute_loss.hpp
     ${NN_KVREC_INC}/kvrecord.hpp
     include/neuralnet.cpp/model_spec.hpp
@@ -719,6 +722,7 @@ set(NN_MOD_MODEL_HEADERS
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
     include/neuralnet.cpp/compute_layer_rla.hpp
+    include/neuralnet.cpp/tensor_math.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_optimizer.hpp
@@ -757,6 +761,7 @@ set(NN_MOD_TRAIN_HEADERS
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
     include/neuralnet.cpp/compute_layer_rla.hpp
+    include/neuralnet.cpp/tensor_math.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_loss.hpp
@@ -805,6 +810,7 @@ set(NN_MOD_DOMAIN_HEADERS
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
     include/neuralnet.cpp/compute_layer_rla.hpp
+    include/neuralnet.cpp/tensor_math.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_position_encoding.hpp
@@ -863,6 +869,7 @@ set(NN_MOD_CLI_HEADERS
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
     include/neuralnet.cpp/compute_layer_rla.hpp
+    include/neuralnet.cpp/tensor_math.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_loss.hpp
@@ -1521,6 +1528,7 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
     nn_add_test_target(batch_source_test)
 
     # ── issue #39 RFC 32 阶段 C：RunDriver 领域无关训练骨架 ────────────────
+    nn_add_test_target(tensor_tape_test)
     nn_add_test_target(run_driver_test)
 
     # ── issue #31：epoch/step 学习率调度（multistep / step_cosine / 统一 warmup）─
@@ -1637,6 +1645,7 @@ if(NN_ENABLE_TESTS)
     nn_add_test_variant(step_graph_accum_cpu step_graph_test --update-graph --adamw --clip --accumulate)
     nn_add_test_variant(step_graph_accum_gpu step_graph_test --update-graph --adamw --clip --accumulate --gpu)
     nn_add_test_variant(session_checkpoint_update_gpu session_checkpoint_test --update-gpu)
+    nn_add_test_variant(tensor_tape_test_gpu tensor_tape_test --gpu)
     nn_add_test_variant(run_driver_test_gpu run_driver_test --gpu)
     nn_add_test_variant(text_trainer_update_gpu text_trainer_test --update-gpu)
     # Keep checkpoint files and mapped training fixtures local to this build.

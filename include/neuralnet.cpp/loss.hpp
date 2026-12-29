@@ -16,3 +16,4 @@
 //     Loss 无天然绑定时机，见 AGENTS.md §8）。
 
 #include "compute_loss.hpp"
+#include "tensor_tape.hpp"

@@ -37,6 +37,7 @@
 // 多精度适配层（f16 边界 cast：把引擎包装成支持 f16 存储的引擎）
 #include "compute_layer.hpp"
 #include "compute_loss.hpp"
+#include "tensor_tape.hpp"
 #include "compute_optimizer.hpp"
 #include "rl_experience.hpp"
 #include "rl_policy.hpp"
