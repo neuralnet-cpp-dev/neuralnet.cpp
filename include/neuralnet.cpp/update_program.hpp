@@ -51,7 +51,7 @@ private:
 
     exstl::Result<Region> record_loss_() const
     {
-        auto rec = std::make_shared<ModelRecorder>();
+        auto rec = std::make_shared<ModelRecorder>(model_.graph().scratch_policy());
         const auto [classes, count] = model_.graph().output_shape();
         if (kind_ == Targets::Sparse && classes > (std::size_t{1} << 24))
             EX_FAIL("update program: vocabulary exceeds FP32 label range");
@@ -81,7 +81,7 @@ private:
     {
         // Reuse only FP32 shape witnesses from the model visit. A fresh
         // recorder gives Adam its own region and independent slot namespace.
-        auto rec = std::make_shared<ModelRecorder>();
+        auto rec = std::make_shared<ModelRecorder>(model_.graph().scratch_policy());
         auto& engine = *rec;
         auto params = shadow.parameters();
         auto grads = shadow.param_gradients();
@@ -95,7 +95,7 @@ private:
         EX_TRY(plan, rec->seal_kernel({}));
         update_ = std::move(*plan);
 
-        auto zero = std::make_shared<ModelRecorder>();
+        auto zero = std::make_shared<ModelRecorder>(model_.graph().scratch_policy());
         std::vector<Tensor> slots;
         for (const auto& g : sources)
         {
@@ -120,9 +120,10 @@ public:
     template <class Factory>
     static exstl::Result<UpdateProgram> capture(Factory&& factory, std::size_t rows,
         std::size_t cols, std::size_t doc_count, Targets targets,
-        Scalar beta1 = 0.9f, Scalar beta2 = 0.999f)
+        Scalar beta1 = 0.9f, Scalar beta2 = 0.999f,
+        ModelProgram::Scratch scratch = ModelProgram::Scratch::Reuse)
     {
-        auto rec = std::make_shared<ModelRecorder>();
+        auto rec = std::make_shared<ModelRecorder>(scratch);
         EX_TRY(shadow, factory(*rec));
         EX_TRY(program, TrainingProgram::record_(*rec, *shadow, rows, cols, doc_count));
         UpdateProgram result(std::move(*program), targets, beta1, beta2);

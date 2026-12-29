@@ -2,7 +2,7 @@
 
 > **读者**：维护训练会话、计算引擎和 Vulkan 后端的开发者。本分册定位见 [索引](README.md)，演进记录见 [历史归档](../history/history.md)。
 > **一句话结论**：开发者用几行数学表达式描述模型，编译器自动生成反向计算，并按设备和数据选择分块、融合、显存布局与执行方式。
-> **状态**：TODO（G2 已跑通固定形状的 FP32 单微批 Adam 整步图）。[原路径基线](../../research/training-step-graph/REPORT.md) · [两种数值策略](../../research/training-step-graph/MODES.md) · [整模型重放](../../research/training-step-graph/REPLAY.md) · [整步跟踪与百步对拍](../../research/training-step-graph/UPDATE.md)
+> **状态**：TODO（G2 已跑通固定形状的 FP32 单微批 Adam 整步图，G3 已接入单帧临时缓冲区复用）。[原路径基线](../../research/training-step-graph/REPORT.md) · [两种数值策略](../../research/training-step-graph/MODES.md) · [整模型重放](../../research/training-step-graph/REPLAY.md) · [整步跟踪与百步对拍](../../research/training-step-graph/UPDATE.md) · [临时显存对照](../../research/training-step-graph/WORKSPACE.md)
 >
 > **项目优先级：错误修复优先。除此之外，声明式模型表达与自动优化是全项目第一目标，优先于其他功能开发和独立性能专项。** 目标与优先级已确定，以下实现方案和验收门槛仍为提案。
 
@@ -93,7 +93,7 @@
 | G0 操作清单（已完成） | 同一测试框架记录 GPT 和 MNIST 连续两步的原语、形状、别名、读写和宿主交互。固定初态和输入 | [72 个方法名的分类与两步摘要](../../research/training-step-graph/baseline.json)，[GPT 清单](../../research/training-step-graph/gpt.A.csv)，[MNIST 清单](../../research/training-step-graph/mnist.A.csv)，[计时与设备内存池峰值](../../research/training-step-graph/REPORT.md) |
 | G1 模型图（已跑通） | 捕获整模型前向与已有反向，显式保存跨段槽位。两批复用计划，分别重绑参数、梯度、输入和文档边界 | [CPU、Vulkan 及 40HX 对拍](../../research/training-step-graph/REPLAY.md)。覆盖嵌入散加、重复索引、未支持原语拒绝和两种数值策略。真实语料长训、跨卡性能与默认选路仍待验收 |
 | G2 整步图（固定形状已跑通） | 同一计划接入稀疏与稠密 CE、归一化、Adam、清梯度及动态槽。文本训练器提供显式入口 | [GPT 和 MNIST 百步实测](../../research/training-step-graph/UPDATE.md)。两步核对独立公式及更新顺序，连续 100 步逐字节比较完整快照。探针核对每段重放一次及 Adam 局部录制边界 |
-| G3 显存与重放 | 按生命周期复用临时区，稳定绑定后预录命令并复用 | 检查在途资源与断点恢复。对照 G2 验证无新增数值差异，报告峰值和宿主耗时 |
+| G3 显存与重放（部分完成） | [单帧临时缓冲区复用实测](../../research/training-step-graph/WORKSPACE.md)。稳定绑定后预录命令并复用 | 检查在途资源与断点恢复。对照 G2 验证无新增数值差异，报告峰值和宿主耗时 |
 | G4 训练覆盖 | 加入裁剪、AdamW、固定微批累积及尾批分桶，再分别扩展混精度、重算和卸载 | 每项独立开关对拍。未支持组合仍能在执行前回退 |
 | G5 融合与调优 | 全图分区、分块词表头、矩阵硬件路径及设备调优 | 按 §5、§6 分项测量。未胜出的候选不替换基线 |
 
@@ -134,7 +134,8 @@
 
 ### 3. 显存分配与命令复用（G3，依赖 G2）
 
-- [ ] 根据最后一次读取规划临时缓冲区，处理别名、对齐、持久状态和在途槽。输出峰值活跃字节、实际分配量和每步分配次数。
+- [x] 固定形状 FP32 计划按最后读写规划帧内临时区。按完整形状匹配，沿用引擎的对齐和在途释放策略。固定视图的源、持久状态及对外结果。输出[逻辑峰值、池内峰值、实际申请字节与每步次数](../../research/training-step-graph/WORKSPACE.md)。
+- [ ] 为稳定绑定准备可持久保留的在途槽，按完成信号回收。测试同形状换地址、恢复检查点和计划失效。
 - [ ] 稳定绑定后复用命令缓冲。验证换批、断点恢复与地址变化，分别测量显存复用和命令复用的收益。
 
 ### 4. Vulkan Cooperative Matrix（G0 后可启动）

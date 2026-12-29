@@ -1634,7 +1634,18 @@ if(NN_ENABLE_TESTS)
     nn_add_test_variant(step_graph_model_gpu step_graph_test --model-graph --gpu)
     nn_add_test_variant(step_graph_update_cpu step_graph_test --update-graph)
     nn_add_test_variant(step_graph_update_gpu step_graph_test --update-graph --gpu)
+    nn_add_test_variant(session_checkpoint_update_gpu session_checkpoint_test --update-gpu)
     nn_add_test_variant(text_trainer_update_gpu text_trainer_test --update-gpu)
+    # Keep checkpoint files and mapped training fixtures local to this build.
+    if(WIN32)
+        foreach(case IN ITEMS text_trainer_test text_trainer_update_gpu
+                              session_checkpoint_test session_checkpoint_update_gpu)
+            if(TEST ${case})
+                set_property(TEST ${case} APPEND PROPERTY ENVIRONMENT
+                    "TMP=${CMAKE_CURRENT_BINARY_DIR}")
+            endif()
+        endforeach()
+    endif()
     foreach(mode IN ITEMS repro fast)
         nn_add_test_variant(step_graph_${mode}_gpu step_graph_test --gpu)
         set_tests_properties(step_graph_${mode}_gpu PROPERTIES ENVIRONMENT "NN_CAPTURE_BLOCK=${mode}")

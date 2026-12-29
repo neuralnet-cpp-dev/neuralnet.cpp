@@ -13,11 +13,14 @@
 // ─────────────────────────────────────────────────────────────────────────
 
 #include <exstl/error_macros.hpp>
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "test_common.hpp"
@@ -99,6 +102,71 @@ nn::TextTrainState sample_domain_state()
     st.dataset.steps_per_epoch = 25;
     st.dataset.loss_scope = "all";
     return st;
+}
+
+// Keep the original session alive. A stale binding would write the first
+// session again when the same sealed program runs against the restored one.
+void test_program_resume(nn::ComputeEngine& engine, const std::string& filename)
+{
+    auto build = [](nn::ComputeEngine& e)
+    {
+        return nn::build_gpt_model_from_spec(e, tiny_spec(), nn::PrecisionProfile{});
+    };
+    nn::TrainingConfig cfg;
+    cfg.optimizer = "adam";
+    cfg.weight_decay = 0;
+    cfg.clip_grad_norm = 0;
+    cfg.grad_accum_steps = 1;
+    const auto program = EX_UNWRAP(nn::UpdateProgram::capture(
+        build, SEQ_LEN, 1, 0, nn::UpdateProgram::Targets::Sparse, cfg.beta1, cfg.beta2));
+
+    auto step = [&](nn::TrainingSession& session, std::size_t index)
+    {
+        auto input = make_tensor(engine, SEQ_LEN, 1, static_cast<float>(index), 1.0f);
+        std::array<std::size_t, SEQ_LEN> labels{};
+        std::array<nn::Scalar, SEQ_LEN> mask{};
+        for (std::size_t i = 0; i < SEQ_LEN; ++i)
+        {
+            labels[i] = (index + i + 1) % VOCAB;
+            mask[i] = i == index ? 0.f : 1.f;
+        }
+        nn::TrainingStepOptions options;
+        options.lr = 0.001f / static_cast<float>(index + 1);
+        options.normalization_units = SEQ_LEN - 1;
+        options.force_update = true;
+        const nn::UpdateProgram::Batch batch{input, {}, labels, mask, {}};
+        auto result = EX_UNWRAP(session.train_program_step(program, batch, options));
+        CHECK(result.parameters_updated && session.step_count() == index + 1 &&
+              session.optimizer().state_step() == index + 1, "update after rebind advances Adam once");
+    };
+
+    const auto path = (scratch_dir() / filename).string();
+    auto running = EX_UNWRAP(nn::TrainingSession::create(EX_UNWRAP(build(engine)), cfg));
+    step(running, 0);
+    auto state = sample_domain_state();
+    EX_UNWRAP(running.save_checkpoint(path, tiny_spec(), state));
+    step(running, 1);
+    const auto expected = snapshot(engine, running.model());
+
+    auto restored = EX_UNWRAP(nn::TrainingSession::create(EX_UNWRAP(build(engine)), cfg));
+    auto saved = EX_UNWRAP(restored.resume(path, &state, nn::ResumePolicy::Strict));
+    CHECK(saved->optimizer_step == 1 && restored.step_count() == 1 &&
+          restored.optimizer().state_step() == 1,
+          "program resume restores Adam step");
+    step(restored, 1);
+    CHECK(snapshot(engine, restored.model()) == expected, "resumed replay matches continuous weights");
+    CHECK(snapshot(engine, running.model()) == expected, "old bindings remain independent");
+
+    std::vector<nn::Tensor> original, loaded;
+    EX_UNWRAP(running.optimizer().save_state(original));
+    EX_UNWRAP(restored.optimizer().save_state(loaded));
+    CHECK(!original.empty() && original.size() == loaded.size(), "Adam moment count after rebind");
+    for (std::size_t i = 0; i < std::min(original.size(), loaded.size()); ++i)
+    {
+        CHECK(!original[i].same_storage(loaded[i]), "Adam bindings have distinct allocations");
+        CHECK(EX_UNWRAP(nn::download_vector(engine, original[i])) ==
+              EX_UNWRAP(nn::download_vector(engine, loaded[i])), "Adam moments match after replay");
+    }
 }
 
 // ── [1][2][4][5] 保存 → 恢复 → 续训 ──────────────────────────────────────
@@ -305,8 +373,21 @@ void test_recipe_mismatch()
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--update-gpu")
+    {
+#ifdef NN_GPU_ENGINE
+        auto engine = nn::create_gpu_engine("");
+        if (!engine) return 77;
+        test_program_resume(*engine, "update-gpu.nnckpt");
+        return g_fail ? 1 : 0;
+#else
+        return 77;
+#endif
+    }
+    auto engine = nn::create_cpu_engine();
+    test_program_resume(*engine, "update-cpu.nnckpt");
     test_roundtrip();
     test_recipe_mismatch();
     if (g_fail == 0) std::printf("session_checkpoint_test: ALL PASS\n");
