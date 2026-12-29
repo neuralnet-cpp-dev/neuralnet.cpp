@@ -118,7 +118,8 @@ void test_program_resume(nn::ComputeEngine& engine, const std::string& filename)
     cfg.clip_grad_norm = 0;
     cfg.grad_accum_steps = 1;
     const auto program = EX_UNWRAP(nn::UpdateProgram::capture(
-        build, SEQ_LEN, 1, 0, nn::UpdateProgram::Targets::Sparse, cfg.beta1, cfg.beta2));
+        build, SEQ_LEN, 1, 0, nn::UpdateProgram::Targets::Sparse, cfg.beta1, cfg.beta2,
+        nn::ModelProgram::Scratch::FrameLocal));
 
     auto step = [&](nn::TrainingSession& session, std::size_t index)
     {
@@ -142,18 +143,21 @@ void test_program_resume(nn::ComputeEngine& engine, const std::string& filename)
 
     const auto path = (scratch_dir() / filename).string();
     auto running = EX_UNWRAP(nn::TrainingSession::create(EX_UNWRAP(build(engine)), cfg));
-    step(running, 0);
+    // Warm the frame ring before saving. Both sessions replay the final
+    // batch with new bindings while the plan and its cached slots stay live.
+    constexpr auto prefix = SEQ_LEN - 1;
+    for (std::size_t i = 0; i < prefix; ++i) step(running, i);
     auto state = sample_domain_state();
     EX_UNWRAP(running.save_checkpoint(path, tiny_spec(), state));
-    step(running, 1);
+    step(running, prefix);
     const auto expected = snapshot(engine, running.model());
 
     auto restored = EX_UNWRAP(nn::TrainingSession::create(EX_UNWRAP(build(engine)), cfg));
     auto saved = EX_UNWRAP(restored.resume(path, &state, nn::ResumePolicy::Strict));
-    CHECK(saved->optimizer_step == 1 && restored.step_count() == 1 &&
-          restored.optimizer().state_step() == 1,
+    CHECK(saved->optimizer_step == prefix && restored.step_count() == prefix &&
+          restored.optimizer().state_step() == prefix,
           "program resume restores Adam step");
-    step(restored, 1);
+    step(restored, prefix);
     CHECK(snapshot(engine, restored.model()) == expected, "resumed replay matches continuous weights");
     CHECK(snapshot(engine, running.model()) == expected, "old bindings remain independent");
 

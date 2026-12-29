@@ -11,7 +11,8 @@ int main(int argc, char** argv)
     bool gpu = false;
     bool captured = false;
     bool full_update = false;
-    bool reuse = true;
+    using Scratch = nn::ModelProgram::Scratch;
+    auto scratch = Scratch::Reuse;
     std::size_t steps = 2;
     std::string path;
     std::string_view mode = "reference", selected = "all";
@@ -21,7 +22,8 @@ int main(int argc, char** argv)
         if (arg == "--gpu") gpu = true;
         else if (arg == "--model-graph") captured = true;
         else if (arg == "--update-graph") full_update = true;
-        else if (arg == "--separate-buffers") reuse = false;
+        else if (arg == "--separate-buffers" && scratch == Scratch::Reuse) scratch = Scratch::Separate;
+        else if (arg == "--frame-buffers" && scratch == Scratch::Reuse) scratch = Scratch::FrameLocal;
         else if (arg == "--hundred") steps = 100;
         else if (arg == "--trace") mode = "trace";
         else if (arg == "--bench") mode = "bench";
@@ -29,7 +31,7 @@ int main(int argc, char** argv)
         else if (arg == "--case" && i + 1 < argc) selected = argv[++i];
         else return 2;
     }
-    if (!reuse && !full_update) return 2;
+    if (scratch != Scratch::Reuse && !full_update) return 2;
     if ((captured || full_update) && selected == "expressions") return 2;
     if ((captured && full_update) || (steps > 2 && (mode != "reference" || path.empty())))
         return 2;
@@ -69,7 +71,7 @@ int main(int argc, char** argv)
         if (selected != "all" && selected != name) return;
         g0::Run runner(fixture, *engine);
         if (captured) runner.capture();
-        if (full_update) runner.capture_update(reuse);
+        if (full_update) runner.capture_update(scratch);
         if (mode == "trace") runner.trace();
         else if (mode == "bench") runner.benchmark();
         else

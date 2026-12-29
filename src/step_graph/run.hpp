@@ -97,7 +97,7 @@ public:
     {
     }
 
-    void capture_update(bool reuse)
+    void capture_update(nn::ModelProgram::Scratch scratch)
     {
         const auto& b = batches_[0];
         using Targets = nn::UpdateProgram::Targets;
@@ -106,11 +106,12 @@ public:
         unsigned visits = 0;
         update_plan_.emplace(EX_UNWRAP(nn::UpdateProgram::capture(
             [&](nn::ComputeEngine& e) { ++visits; return fixture_.model(e); },
-            b.input.rows(), b.input.cols(), b.docs.size(), targets, cfg.beta1, cfg.beta2,
-            reuse ? nn::ModelProgram::Scratch::Reuse : nn::ModelProgram::Scratch::Separate)));
+            b.input.rows(), b.input.cols(), b.docs.size(), targets, cfg.beta1, cfg.beta2, scratch)));
         const auto& memory = update_plan_->model_program().graph().workspace();
-        std::printf("workspace peak_bytes=%zu reuses=%zu reused_bytes=%zu\n",
-                    memory.peak_live_bytes, memory.reuses, memory.reused_bytes);
+        std::printf("workspace peak_bytes=%zu reuses=%zu reused_bytes=%zu "
+                    "frame_slots=%zu frame_bytes=%zu\n",
+                    memory.peak_live_bytes, memory.reuses, memory.reused_bytes,
+                    memory.frame_slots, memory.frame_bytes);
         // Reject an invalid batch before any LR change or gradient write.
         const auto& next = batches_[1];
         auto x = EX_UNWRAP(session_.engine().from_matrix(next.input));

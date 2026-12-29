@@ -158,7 +158,7 @@
 
 * **结论**　40HX 上每步瞬态池子分配从 GPT 的 109 次降到 86 次，从 MNIST 的 28 次降到 23 次。
 * **证据**　同一构建开关复用，交替运行六轮，每个进程预热 20 步再测 200 步。对比临时池累计申请字节、活跃峰值及同步步耗时。
-* **重跑**　[整步核对脚本](training-step-graph/update.py)提供 `--memory` 对照，构建和设备参数见[复跑说明](training-step-graph/WORKSPACE.md#4-复跑)。
+* **重跑**　[整步核对脚本](training-step-graph/update.py)用 `--memory` 测量帧内复用，追加 `--frames` [单测跨帧缓存](training-step-graph/WORKSPACE.md#5-vulkan-跨帧临时区)。GPT 和 MNIST 每步申请进一步降至 80 和 15 次，两者临时池峰值均有上升。
 * **边界**　固定形状 FP32、小型合成样例。峰值受在途帧数量影响，命令录制成本仍在每步计时内。
 
 ## 3. 目录约定
