@@ -195,14 +195,13 @@ public:
     [[nodiscard]] exstl::Result<Scalar> forward(ComputeEngine& engine, const Tensor& logits,
                                          const Tensor& target) override
     {
-        EX_TRY(total, dense_log_sum_(engine, logits, target));
+        EX_TRY(total, forward_dense_sum(engine, logits, target));
         EX_TRY(values, nn::download_vector(engine, *total));
         return -(*values)[0] / static_cast<Scalar>(logits.cols());
     }
 
-private:
-    friend class UpdateProgram;
-    [[nodiscard]] exstl::Result<Tensor> dense_log_sum_(ComputeEngine& engine, const Tensor& logits,
+    // Device-side sum of target log probabilities, like forward_sparse_sum.
+    [[nodiscard]] exstl::Result<Tensor> forward_dense_sum(ComputeEngine& engine, const Tensor& logits,
                                                       const Tensor& target)
     {
         const std::size_t classes = logits.rows();

@@ -69,10 +69,8 @@ public:
 
 // ── 预置适配器：样本表 + 每 epoch shuffle + 按下标装配（文本/视觉复用）────
 //
-// 语义与 TextTrainer::fit 的取样顺序一致（docs/internal/30 可观测行为锚）：
-//   · 步网格 = ceil(sample_count / batch_size)；
-//   · 每 epoch 重排样本顺序（epoch 作种子 ⇒ 同 seed 跨续训可复现）；
-//   · 末批不满（samples < batch_size）；
+//   · 默认保留尾批，步数向上取整。drop_last 时只提供完整批次，拒绝空 epoch。
+//   · 默认按 (seed, epoch) 确定性洗牌。关闭 shuffle 时保持原始下标顺序。
 //   · 归一化单位由域装配回调给出（文本 = 有效 token 总数）。
 class IndexedBatchSource : public BatchSource
 {
@@ -85,13 +83,16 @@ public:
     // 工厂（参数校验；构造函数私有 —— 与 TrainingSession/TextTrainer 同口径）
     [[nodiscard]] static exstl::Result<IndexedBatchSource> create(std::size_t sample_count,
                                                            std::size_t batch_size,
-                                                           std::uint64_t seed, AssembleFn assemble)
+                                                           std::uint64_t seed, AssembleFn assemble,
+                                                           bool shuffle = true, bool drop_last = false)
     {
         if (batch_size == 0) EX_FAIL("IndexedBatchSource::create: batch_size 必须 > 0");
         if (sample_count == 0)
             EX_FAIL("IndexedBatchSource::create: sample_count 必须 > 0（训练集为空）");
         if (!assemble) EX_FAIL("IndexedBatchSource::create: 装配回调不能为空");
-        return IndexedBatchSource(sample_count, batch_size, seed, std::move(assemble));
+        if (drop_last && sample_count < batch_size)
+            EX_FAIL("IndexedBatchSource: 训练样本数小于 batch_size，无法生成完整批次");
+        return IndexedBatchSource(sample_count, batch_size, seed, std::move(assemble), shuffle, drop_last);
     }
 
     // ── BatchSource ────────────────────────────────────────────────────
@@ -116,7 +117,7 @@ public:
     }
 
     [[nodiscard]] std::optional<std::size_t> steps_per_epoch() const override
-    { return (sample_count_ + batch_size_ - 1) / batch_size_; }
+    { return sample_count_ / batch_size_ + (!drop_last_ && sample_count_ % batch_size_ != 0); }
 
     [[nodiscard]] exstl::Result<void> rewind(std::size_t epoch, std::size_t start_step) override
     {
@@ -125,7 +126,7 @@ public:
             EX_FAIL("IndexedBatchSource::rewind: start_step " + std::to_string(start_step) +
                     " 超出每 epoch 步数 " + std::to_string(steps));
         // 版本化确定性乱序：(seed, epoch) 独立定位，无需重放此前 epoch。
-        reset_sample_order(order_, seed_, epoch);
+        if (shuffle_) reset_sample_order(order_, seed_, epoch);
         epoch_ = epoch;
         return {};
     }
@@ -139,9 +140,9 @@ public:
 
 private:
     IndexedBatchSource(std::size_t sample_count, std::size_t batch_size, std::uint64_t seed,
-                       AssembleFn assemble)
+                       AssembleFn assemble, bool shuffle, bool drop_last)
         : sample_count_(sample_count), batch_size_(batch_size), seed_(seed),
-          assemble_(std::move(assemble))
+          assemble_(std::move(assemble)), shuffle_(shuffle), drop_last_(drop_last)
     {
         order_.resize(sample_count_);
         for (std::size_t i = 0; i < sample_count_; ++i)
@@ -152,6 +153,8 @@ private:
     std::size_t batch_size_ = 0;
     std::uint64_t seed_ = 0;
     AssembleFn assemble_;
+    bool shuffle_;
+    bool drop_last_;
     std::vector<std::size_t> order_;   // 当前 epoch 的样本顺序
     std::size_t epoch_ = 0;
 };

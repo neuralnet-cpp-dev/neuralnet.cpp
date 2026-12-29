@@ -237,8 +237,8 @@ using AnyBatch = std::shared_ptr<void>;   // 或 std::any；域 StepFn 自行 st
 | **必选核心** | epoch/step 计数、断点时机（epoch 边界归一化）、lr 调度接线（`compute_epoch_lr`/`compute_step_lr`）、`train_step` 调用、报告聚合 | 否（保证库口径统一） |
 | **可选能力** | checkpoint 节奏、指标落盘、评估循环 | **是**（每个可关/可换/默认开） |
 
-非阻塞 loss 回读槽**归域**（`do_update` 内：域拥有 batch 与 `train_step`，自然拥有
-loss 产出与回读时机），driver 不内置——这是实现与 §5.2 草案的差异，以本条为准。
+产品入口通过 `RunHooks::do_update` 装配数据和损失绑定，委托 `RunDriver::train_update` 管理微批组。
+`TrainingSession` 持有累积梯度和更新状态。域负责指标回读，文本使用异步槽，图像在展示时读取。
 
 ### 5.2 接口草案
 
@@ -321,7 +321,7 @@ private:
 `RunDriver::fit` 内层对每个 global batch：
 
 1. `source_.next(step_hint)` → `BatchAt`（含 units）；
-2. 按 `recipe.accum_steps` 切 micro-batch，逐个 `session_.train_step(...)`，
+2. 按 `recipe.accum_steps` 切 micro-batch，交给 `RunDriver::train_update`，
    `normalization_units = BatchAt::units`；
 3. 非阻塞 loss 回读槽（可选能力）收割 + 日志；
 4. epoch 边界：lr 接线、评估（可选）、断点（可选）、指标（可选）、状态归一化。

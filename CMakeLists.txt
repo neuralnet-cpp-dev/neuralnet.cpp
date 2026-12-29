@@ -1637,6 +1637,7 @@ if(NN_ENABLE_TESTS)
     nn_add_test_variant(step_graph_accum_cpu step_graph_test --update-graph --adamw --clip --accumulate)
     nn_add_test_variant(step_graph_accum_gpu step_graph_test --update-graph --adamw --clip --accumulate --gpu)
     nn_add_test_variant(session_checkpoint_update_gpu session_checkpoint_test --update-gpu)
+    nn_add_test_variant(run_driver_test_gpu run_driver_test --gpu)
     nn_add_test_variant(text_trainer_update_gpu text_trainer_test --update-gpu)
     # Keep checkpoint files and mapped training fixtures local to this build.
     if(WIN32)

@@ -108,7 +108,7 @@ private:
         EX_TRY(target, rec->try_create_tensor(classes, count, Precision::F32));
         const Tensor inputs[]{*target, *y};
         EX_TRY_CHECK(rec->begin_kernel(inputs, {}, 0));
-        EX_TRY(sum, ce.dense_log_sum_(*rec, *y, *target));
+        EX_TRY(sum, ce.forward_dense_sum(*rec, *y, *target));
         EX_TRY(grad, ce.backward());
         const Tensor outputs[]{*sum, *grad};
         return rec->seal_kernel(outputs);

@@ -2,12 +2,7 @@
 //
 // 数据流：
 //   CSV → Matrix(feat_dim, N) + Matrix(10, N)
-//   每 batch：Matrix → engine.from_matrix → Tensor[device]
-//     → model.forward(Tensor) → Tensor
-//     → ce_loss.forward(engine, out, target) → Scalar
-//     → ce_loss.backward() → Tensor
-//     → model.backward(Tensor) → (丢弃)
-//     → optimizer.step() / model.zero_grad()
+//   每批装配输入与稠密标签，RunDriver::train_update 通过 TrainingSession 执行更新。
 //   evaluate：forward → engine.to_matrix → CPU argmax
 //
 // 引擎选择：--gpu 启用 GpuEngine（需要 Vulkan），否则 CpuEngine。
@@ -17,6 +12,9 @@
 #include <exstl/error_macros.hpp>
 
 #include <algorithm>
+#include <any>
+#include <cstdio>
+#include <span>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -905,35 +903,53 @@ static exstl::Result<EpochAccuracy> evaluate_epoch(nn::Model& model, nn::Compute
 static int run_training_loop(nn::TrainingSession& session, nn::ComputeEngine& engine,
                              const TrainConfig& cfg, const MnistData& data)
 {
-    Scalar optimizer_current_lr = cfg.lr;
-
-    // ── 学习率调度配置（委托给 nn::cli::compute_epoch_lr） ──
-    nn::cli::LrScheduleConfig lr_sched_cfg;
-    lr_sched_cfg.base_lr = cfg.lr;
-    lr_sched_cfg.min_lr = cfg.min_lr;
-    lr_sched_cfg.warmup_epochs = cfg.warmup_epochs;
-    lr_sched_cfg.total_epochs = cfg.epochs;
-    lr_sched_cfg.schedule = cfg.lr_schedule;
-    lr_sched_cfg.lr_per_epoch = cfg.lr_per_epoch;
+    nn::RunDriverConfig run;
+    run.lr = cfg.lr;
+    run.min_lr = cfg.min_lr;
+    run.warmup_epochs = cfg.warmup_epochs;
+    run.epochs = cfg.epochs;
+    run.lr_schedule = cfg.lr_schedule;
+    run.lr_per_epoch = cfg.lr_per_epoch;
+    run.enable_checkpoint = false;
 
     nn::CrossEntropyLoss ce_loss;
     ce_loss.set_precision_profile(cfg.precision);   // loss 链 = profile.stable（§9.1）
-    const std::size_t num_batches = data.train_x.cols() / cfg.batch_size;
-    if (num_batches == 0)
-    {
-        std::cerr << "训练样本数 (" << data.train_x.cols() << ") 小于 batch_size ("
-                  << cfg.batch_size << ")，请减小 --batch-size 或增大 --max-samples\n";
-        return 1;
-    }
-
     // ── 预分配 batch 缓冲区 ──────────────────────────────────
     nn::Matrix x_batch(data.train_x.rows(), cfg.batch_size);
     nn::Matrix y_batch(data.train_y.rows(), cfg.batch_size);
 
-    std::vector<std::size_t> sample_indices(data.train_x.cols());
-    for (std::size_t i = 0; i < sample_indices.size(); ++i)
-        sample_indices[i] = i;
-    std::mt19937_64 shuffle_rng{std::random_device{}()};
+    auto assemble = [&](std::span<const std::size_t> indices)
+        -> exstl::Result<std::pair<std::any, std::size_t>>
+    {
+        const std::size_t R_x = data.train_x.rows();
+        const std::size_t R_y = data.train_y.rows();
+        const std::size_t C_train = data.train_x.cols();
+        const auto x_src = data.train_x.span().data();
+        const auto y_src = data.train_y.span().data();
+        auto x_dst = x_batch.span().data();
+        auto y_dst = y_batch.span().data();
+        for (std::size_t b = 0; b < cfg.batch_size; ++b)
+        {
+            const std::size_t src_col = indices[b];
+            for (std::size_t r = 0; r < R_x; ++r)
+                x_dst[r * cfg.batch_size + b] = x_src[r * C_train + src_col];
+            for (std::size_t r = 0; r < R_y; ++r)
+                y_dst[r * cfg.batch_size + b] = y_src[r * C_train + src_col];
+        }
+
+        return std::pair{std::any{}, indices.size()};
+    };
+    auto source = nn::IndexedBatchSource::create(data.train_x.cols(), cfg.batch_size,
+        std::random_device{}(), assemble, cfg.shuffle_steps, /*drop_last=*/true);
+    EX_EXIT(source, 1, "训练数据错误: ");
+    struct EpochState final : nn::TrainState
+    {
+        const char* state_kind() const noexcept override { return "mnist"; }
+        std::unique_ptr<nn::TrainState> clone() const override
+        { return std::make_unique<EpochState>(*this); }
+    };
+    auto driver = nn::RunDriver::create(session, *source, std::make_unique<EpochState>(), run);
+    EX_EXIT(driver, 1, "训练配置错误: ");
 
     // ── JIT 预热（P3/D5）：GPU 上跑一遍代表性 forward（(784, batch) 全零）──
     {
@@ -943,133 +959,74 @@ static int run_training_loop(nn::TrainingSession& session, nn::ComputeEngine& en
                 "预热失败: ");
     }
 
-    for (int epoch = 0; epoch < cfg.epochs; ++epoch)
+    nn::RunHooks hooks;
+    std::chrono::steady_clock::time_point ep_start;
+    Scalar total_loss = 0;
+    hooks.do_update = [&](nn::TrainingSession& active, const nn::UpdateRequest& req)
+        -> exstl::Result<nn::UpdateOutcome>
     {
-        // ── 学习率调度：每 epoch 开始时调整 ──
-        Scalar epoch_lr = nn::cli::compute_epoch_lr(lr_sched_cfg, epoch);
-        if (epoch_lr != optimizer_current_lr)
+        const auto batch = req.step;
+        const auto epoch = req.epoch;
+        const auto num_batches = req.steps_per_epoch;
+        if (batch == 0)
         {
-            session.set_lr(epoch_lr);
-            optimizer_current_lr = epoch_lr;
+            ep_start = std::chrono::steady_clock::now();
+            total_loss = 0;
         }
-
-        auto ep_start = std::chrono::steady_clock::now();
-        Scalar total_loss = 0.0;
-
-        if (cfg.shuffle_steps)
-            std::shuffle(sample_indices.begin(), sample_indices.end(), shuffle_rng);
-
-        for (std::size_t batch = 0; batch < num_batches; ++batch)
+        EX_TRY(at, source->next(batch));
+        nn::TrainingStepOptions options;
+        options.lr = req.lr;
+        options.normalization_units = at->units;
+        auto prepare = [&](std::size_t) -> exstl::Result<nn::CrossEntropyBatch>
         {
-            const std::size_t start = batch * cfg.batch_size;
+            EX_TRY(input, engine.from_matrix(x_batch));
+            EX_TRY(target, engine.from_matrix(y_batch));
+            return nn::CrossEntropyBatch{ce_loss, std::move(*input), std::move(*target),
+                                         {}, {}, {}, y_batch.rows()};
+        };
+        EX_TRY(step, nn::RunDriver::train_update(active, 1, options, prepare));
+        if (step->aborted) return nn::UpdateOutcome{false, true, at->samples};
+        EX_TRY(values, nn::download_vector(engine, step->loss_sum));
+        const Scalar loss = -(*values)[0] / static_cast<Scalar>(step->loss_units);
+        total_loss += loss;
 
-            // ── 提取 batch（按 shuffle 顺序逐列拷贝） ──
-            const std::size_t R_x = data.train_x.rows();
-            const std::size_t R_y = data.train_y.rows();
-            const std::size_t C_train = data.train_x.cols();
-            const auto x_src = data.train_x.span().data();
-            const auto y_src = data.train_y.span().data();
-            auto x_dst = x_batch.span().data();
-            auto y_dst = y_batch.span().data();
-            for (std::size_t b = 0; b < cfg.batch_size; ++b)
-            {
-                const std::size_t src_col = sample_indices[start + b];
-                for (std::size_t r = 0; r < R_x; ++r)
-                    x_dst[r * cfg.batch_size + b] = x_src[r * C_train + src_col];
-                for (std::size_t r = 0; r < R_y; ++r)
-                    y_dst[r * cfg.batch_size + b] = y_src[r * C_train + src_col];
-            }
-
-            // ── Matrix → Tensor（上传到引擎设备） ──
-            auto x_tensor_r = engine.from_matrix(x_batch);
-            EX_EXIT(x_tensor_r, 1, "\nfrom_matrix(x_batch) failed: ");
-            auto y_tensor_r = engine.from_matrix(y_batch);
-            EX_EXIT(y_tensor_r, 1, "\nfrom_matrix(y_batch) failed: ");
-
-            // ── 批量录制：forward + loss + backward 录制到单一 command buffer ──
-            auto bb = engine.begin_batch();
-            EX_EXIT(bb, 1, "\nbegin_batch failed: ");
-
-            // ── 前向 ──
-            auto out_r = session.model().forward(*x_tensor_r);
-            EX_EXIT(out_r, 1, "\nForward pass failed: ");
-
-            // ── 计算损失 ──
-            auto loss_result = ce_loss.forward(engine, *out_r, *y_tensor_r);
-            EX_EXIT(loss_result, 1, "\nLoss computation failed: ");
-            Scalar loss = *loss_result;
-            total_loss += loss;
-
-            // ── 反向 ──
-            auto grad_r = ce_loss.backward();
-            EX_EXIT(grad_r, 1, "\nLoss backward failed: ");
-
-            auto bwd_r = session.model().backward(*grad_r);
-            EX_EXIT(bwd_r, 1, "\nModel backward failed: ");
-
-            // ── 提交并等待所有录制的命令 ──
-            auto eb = engine.end_batch();
-            EX_EXIT(eb, 1, "\nend_batch failed: ");
-
-            // ── 优化器 step + 梯度清零（整段包进单次 begin/end_batch，
-            //    与 text_train 一致；否则 GPU 下逐原语同步提交，铁律 6）──
-            auto obb = engine.begin_batch();
-            EX_EXIT(obb, 1, "\nbegin_batch (optimizer) failed: ");
-
-            auto step_result = session.step();
-            if (!step_result)
-            {
-                std::cerr << "\n优化器 step 失败: " << step_result.error().message << '\n';
-                (void)engine.end_batch();
-                return 1;
-            }
-
-            auto zero_result = session.zero_grad();
-            if (!zero_result)
-            {
-                std::cerr << "\n优化器 zero_grad 失败: " << zero_result.error().message << '\n';
-                (void)engine.end_batch();
-                return 1;
-            }
-
-            auto oeb = engine.end_batch();
-            EX_EXIT(oeb, 1, "\nend_batch (optimizer) failed: ");
-
-            // ── 进度显示 ──
-            if ((batch + 1) % 10 == 0 || batch + 1 == num_batches)
-            {
-                auto batch_now = std::chrono::steady_clock::now();
-                Scalar batch_ms =
-                    std::chrono::duration<Scalar, std::milli>(batch_now - ep_start).count();
-                std::cout << "\r  Epoch " << epoch + 1 << "/" << cfg.epochs << "  batch "
-                          << batch + 1 << "/" << num_batches << "  loss: " << std::fixed
-                          << std::setprecision(4) << loss << "  time: " << std::setprecision(0)
-                          << batch_ms << "ms"
-                          << "   " << std::flush;
-            }
+        // ── 进度显示 ──
+        if ((batch + 1) % 10 == 0 || batch + 1 == num_batches)
+        {
+            auto batch_now = std::chrono::steady_clock::now();
+            Scalar batch_ms =
+                std::chrono::duration<Scalar, std::milli>(batch_now - ep_start).count();
+            std::cout << "\r  Epoch " << epoch + 1 << "/" << cfg.epochs << "  batch "
+                      << batch + 1 << "/" << num_batches << "  loss: " << std::fixed
+                      << std::setprecision(4) << loss << "  time: " << std::setprecision(0)
+                      << batch_ms << "ms"
+                      << "   " << std::flush;
         }
-
+        return nn::UpdateOutcome{step->parameters_updated, false, at->samples, loss, true};
+    };
+    hooks.on_epoch_end = [&](const nn::RunReport&, std::size_t epoch) -> exstl::Result<void>
+    {
         auto ep_end = std::chrono::steady_clock::now();
         Scalar ep_sec = std::chrono::duration<Scalar>(ep_end - ep_start).count();
 
-        Scalar avg_loss = total_loss / num_batches;
-        auto eval_r = evaluate_epoch(session.model(), engine, cfg, data);
-        if (!eval_r)
-        {
-            std::cerr << "\n  评估失败: " << eval_r.error().message << std::endl;
-            return 1;
-        }
+        const Scalar avg_loss = total_loss / *source->steps_per_epoch();
+        EX_TRY_MSG(eval_r, "评估失败", evaluate_epoch(session.model(), engine, cfg, data));
         const Scalar train_acc = eval_r->train_acc;
         const Scalar test_acc = eval_r->test_acc;
 
         std::cout << "\r  Epoch " << epoch + 1 << "/" << cfg.epochs << "  lr=" << std::scientific
-                  << std::setprecision(4) << optimizer_current_lr << "  loss=" << std::fixed
+                  << std::setprecision(4) << session.current_lr() << "  loss=" << std::fixed
                   << std::setprecision(4) << avg_loss << "  train_acc=" << std::setprecision(2)
                   << train_acc * 100.0 << "%"
                   << "  test_acc=" << test_acc * 100.0 << "%"
                   << "  time=" << std::setprecision(1) << ep_sec << "s" << std::endl;
-    }
-    return 0;
+        return {};
+    };
+    driver->set_hooks(std::move(hooks));
+    auto report = driver->fit();
+    EX_EXIT(report, 1, "训练失败: ");
+    if (nn::prof::enabled()) nn::prof::dump(stderr);
+    return report->abort_code;
 }
 
 // ==================== 保存 ====================

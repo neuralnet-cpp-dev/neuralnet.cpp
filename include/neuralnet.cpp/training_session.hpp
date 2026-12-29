@@ -250,9 +250,16 @@ public:
             [this](const NamedTrainingStepOutput& out) { return model_.backward_named(out.gradients); });
     }
 
+    // A failed data upload can interrupt an update between two train_step calls.
+    void invalidate_pending_update() noexcept
+    {
+        if (state_.microsteps_in_update) state_.accumulation_dirty = true;
+    }
+
     // 失败后显式丢弃不完整 update。正常情况下 train_step 在 update 边界自动清零。
     [[nodiscard]] exstl::Result<void> reset_accumulation()
     {
+        state_.accumulation_dirty = true;
         clear_accumulation_state_();
         EX_TRY_CHECK(engine().begin_batch());
         RecordingGuard rec{engine()};
@@ -416,6 +423,8 @@ private:
         // accumulation_dirty 拦截到 reset。begin_and_zero_ 每步多打一轮
         // ~N 次 fill（forward 内 140 次/步的来源之一），成功路径恒冗余。
 
+        NN_PROF_SCOPE("train.micro");
+        EX_TRY_CHECK(engine().begin_batch());
         RecordingGuard rec{engine()};
         auto out_r = step_fn(model_, engine(), batch);
         if (!out_r)
@@ -549,7 +558,13 @@ private:
     [[nodiscard]] exstl::Result<void> finish_update_(const TrainingStepOptions& options,
                                                      UpdateProgram::Finish* frame)
     {
-        EX_TRY_CHECK(engine().begin_batch());
+        NN_PROF_SCOPE("train.update");
+        auto begin = engine().begin_batch();
+        if (!begin)
+        {
+            state_.accumulation_dirty = true;
+            EX_FAIL(begin.error());
+        }
         RecordingGuard rec{engine()};
 
         const Scalar max_norm = options.clip_grad_norm;
