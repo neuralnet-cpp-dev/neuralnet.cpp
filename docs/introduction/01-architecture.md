@@ -372,6 +372,21 @@ sequenceDiagram
 
 ---
 
+### 实验性整步训练图（显式开启）
+
+常规逐层训练与下图的实验入口共存，后者不改变 L0–L5 依赖方向。它捕获已有 Layer 前反向而非从数学表达式自动求导。
+
+```mermaid
+flowchart LR
+    A["模型工厂 / 离线捕获"] --> B["前向与反向计划"]
+    B --> C["整步计划：前向 → 损失 → 反向 → Adam → 清梯度"]
+    D["会话：批次/参数/梯度/矩/动态标量"] --> C
+    C --> E["生命周期规划与 ComputeEngine 执行"]
+    E --> F["CPU / Vulkan"]
+```
+
+实施边界为固定形状 FP32、单微批 Adam。计划是规格和逻辑槽，真实张量及优化器状态仍归会话；绑定不兼容时在执行前拒绝或回退。默认帧内临时缓冲复用；可选跨帧 Vulkan 缓存须等待相应围栏完成，不缓存逃逸值。Vulkan 仍逐步录制命令。常规路线上已有的混合精度、累积、重算和卸载不意味着整步图也支持。自动微分与全图融合属于目标，未完成。验收与实测见 [G2](../../research/training-step-graph/UPDATE.md)、[G3](../../research/training-step-graph/WORKSPACE.md) 与 [实施台账](../internal/40-training-step-graph.md)。
+
 ## 构建与编译
 
 **环境要求：**

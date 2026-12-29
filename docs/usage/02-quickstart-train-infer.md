@@ -78,7 +78,7 @@ Remove-Item Env:NN_CAPTURE_BLOCK
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `--arch` | `mlp` | 架构：`mlp` / `transformer` / `cnn` |
-| `--resume <path>` | 无 | 从已有模型恢复训练 |
+| `--resume <path>` | 无 | 从已有模型恢复训练；显式指定的文件缺失或无效时直接报错，不自动新训 |
 | `--save <path>` | `mnist_model.nnmodel` | 模型保存路径 |
 | `--dataset <path>` | `datasets/mnist_data` | 数据集目录 |
 | `--epochs <n>` | `10` | 训练轮数 |
@@ -152,7 +152,7 @@ Remove-Item Env:NN_CAPTURE_BLOCK
 |------|--------|------|
 | `<dataset.nndataset>` | 必需 | 数据集文件路径（dataset_gen 生成；词表/loss 掩码/test 子集随数据集） |
 | `--save <path>` | `gpt_model.nnmodel` | 推理模型保存路径（`.nnmodel`，不含训练参数） |
-| `--resume <path>` | 无 | 从模型文件恢复训练：`.nnckpt` = 断点续训（形状/配方/计数器由断点决定）；`.nnmodel` = warm start |
+| `--resume <path>` | 无 | 从模型文件恢复训练：`.nnckpt` = 断点续训（形状/配方/计数器由断点决定）；`.nnmodel` = warm start；显式文件缺失或无效直接报错，不静默新训 |
 | `--epochs <n>` | `10` | 训练轮数 |
 | `--lr <lr>` | `0.001` | 学习率 |
 | `--batch-size <n>` | `32` | 批大小 |
@@ -183,7 +183,7 @@ Remove-Item Env:NN_CAPTURE_BLOCK
 `own:N` 让 Full 使用 N 个 KV 头（N 必须整除注意力头数），`share` 沿用上一层的 Full KV 组。
 `rla` 使用独立的线性注意力状态，要求 RoPE、偶数每头维度和非三值权重。
 首层和 RLA 后一层不能是 `share`。含 `share` 时关闭梯度检查点。自定义排布和
-`--cla-group` 分组互斥。模型和断点会保存排布字符串（含 `@` 上下文后缀），推理及断点续训无需重填。
+`--cla-group` 分组互斥。CLA 或逐层排布 share 的共享 K/V 与激活卸载不兼容，开启会报错；模型和断点会保存排布字符串（含 `@` 上下文后缀），推理及断点续训无需重填。
 新训练统一用逐层排布。为兼容旧脚本，`--model rapt` 会展开成全 RLA 排布并启用 RoPE。
 
 每层条目还可以追加 `@` 后缀指定**上下文策略**：`own:N@window`（纯滑窗）或

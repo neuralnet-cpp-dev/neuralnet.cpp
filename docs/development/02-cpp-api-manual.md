@@ -418,7 +418,7 @@ EX_UNWRAP(model.zero_grad());                           // 每步开头
 | `set_precision_profile(p)` | 给已有顶层层注入 profile（复合层会下传子层） |
 | `set_flush_interval(n)` | GPU：每 n 个块 flush 一次（防 TDR；GPTModel 生效） |
 | `set_checkpoint_every(n)` | 梯度检查点（激活重计算）间隔 |
-| `set_activation_offload(bool)` | 激活卸载到 host 可见内存 |
+| `set_activation_offload(bool)` | 激活卸载到 host 可见内存；GPT 共享 K/V（CLA 或逐层排布 share）不兼容并明确拒绝 |
 | `offload_ram_bytes()` | 理论 offload 字节数（诊断） |
 | `set_training(bool)` | 训练 / 推理模式（BatchNorm 等用） |
 | `set_doc_ids(ids)` | 文档边界（掩码注意力用） |
@@ -727,6 +727,12 @@ std::printf("steps=%zu samples=%zu final_lr=%.3e\n",
   `batch_size` = 一次 update 的理论 global batch，`micro_batch_size = batch_size / accum_steps`；
   `step = ceil(样本数 / batch_size)` 按 optimizer update 计。
 - `TextTrainer` 目前内置文本 sparse-CE，只服务文本/GPT 任务；MNIST/自定义任务用下面的低层模板。
+
+#### 实验性整步训练图（显式启用）
+
+Vulkan 文本训练使用 `TextTrainer::enable_update_graph(factory)`（在 `fit()` 之前），工厂接受引擎并构造与会话规格一致的模型；捕获时只调用一次。返回错误要检查。 `replayed_updates()` 为实际完成重放的更新数。支持固定形状、FP32、单微批 Adam，短尾批执行前切回常规训练；裁剪、AdamW、多微批、重算、卸载及混合精度暂不支持该实验路径。普通训练入口仍可按其原有支持范围使用。
+
+自定义任务可使用 `UpdateProgram::capture` / `UpdateProgram::Batch` 和 `TrainingSession::train_program_step`。默认 `ModelProgram::Scratch::Reuse` 规划帧内临时缓冲；Vulkan 可显式选择 `ModelProgram::Scratch::FrameLocal`，不保证性能或峰值显存更优。具体参数及工厂样例以 [整步图实测及接口说明](../../research/training-step-graph/UPDATE.md) 和 [临时区说明](../../research/training-step-graph/WORKSPACE.md) 为准。
 
 ### 11.2 低层手写循环（自定义任务 / 非文本）
 

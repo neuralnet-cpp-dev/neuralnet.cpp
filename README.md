@@ -13,7 +13,7 @@
 [![CMake (Clang, C++26)](https://github.com/neuralnet-cpp-dev/neuralnet.cpp/actions/workflows/cmake-single-platform.yml/badge.svg)](https://github.com/neuralnet-cpp-dev/neuralnet.cpp/actions/workflows/cmake-single-platform.yml)
 [![C++26](https://img.shields.io/badge/C%2B%2B-26-00599C?logo=c%2B%2B&logoColor=white)](https://en.cppreference.com/w/cpp/26)
 [![Vulkan](https://img.shields.io/badge/GPU-Vulkan%20Compute-AC162C?logo=vulkan&logoColor=white)](https://www.khronos.org/vulkan/)
-[![License: LGPL v3](https://img.shields.io/badge/license-LGPL--3.0-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [快速开始](#-快速-start) · [为什么选它](#为什么选它) · [它不做什么](#它不做什么) · [文档](#文档) · [参与](#参与)
 
@@ -80,17 +80,32 @@ if (!pred) return 1;                                    // 失败即 Result 错�
 | **RL 与可组合训练** | GAE、REINFORCE/PPO/GRPO、具名多输出、多模型 Session 与可替换 rollout pipeline |
 | **严谨的工程口径** | 数值梯度自检、CPU/GPU 位级一致门禁、可引用的研究档案（每个结论带证据 + 重跑命令 + 边界，见 [`research/`](research/README.md)） |
 
+## 开发分支现状
+
+训练包仅复用通过清单及数据校验的已有目录，不清空不匹配目录；显式恢复失败直接报错，不静默新训。模型保存采用原子替换。GPT 共享 K/V 与激活卸载不兼容，明确拒绝。详见 [训练包使用](docs/usage/04-train-package.md) 和 [训练/恢复指南](docs/usage/02-quickstart-train-infer.md)。
+
+默认训练入口仍采用常规逐层路径；开发分支提供显式启用的整步训练图实验。
+
+| 能力 | 当前边界 |
+|---|---|
+| 整模型捕获与重放 | 固定形状 FP32；记录现有前向及反向，换批重绑参数、梯度与输入；暂非通用自动微分。 |
+| 整步训练图 | 前向、稀疏/稠密交叉熵、归一化、反向、Adam、清梯度；单微批。文本训练器显式开启，形状不匹配的尾批在执行前回退。 |
+| 临时显存规划 | 帧内按生存期复用；可选 Vulkan 跨帧缓存，围栏完成后才复用。参数、优化器状态和逃逸值独立。 |
+| 尚待完成 | 通用自动微分、全图自动分块/融合、Vulkan 命令缓冲重放、整步图的混合精度、多微批、梯度裁剪、AdamW、重算与卸载覆盖。常规训练路径不因此受限。 |
+
+CPU 与 Vulkan 的 GPT、MNIST 小型 FP32 样例已做百步状态对拍；可复现策略与同设备逐层路径逐字节一致。40HX 的 G2 同构建小样本逐层/整步耗时中位数为 GPT 3.694/3.066 ms、MNIST 2.835/1.413 ms（含异步损失回读收益、排除首次捕获编译）。G3 是独立计时，不将不同轮次的收益直接叠加。见 [G2 实测](research/training-step-graph/UPDATE.md)、[G3 显存实验](research/training-step-graph/WORKSPACE.md) 与 [实施台账](docs/internal/40-training-step-graph.md)。这里描述开发分支能力，不代表新发行版或任意模型/设备的性能承诺。
+
 ## 它不做什么
 
 诚实设定边界，避免不匹配的预期：
 
-- **不做分布式训练**——单机单卡/CPU 为主，没有多机多卡、模型并行或流水线并行；
-- **不追吞吐排名**——与 PyTorch 的 f32 训练吞吐差距约 **1.2×**（同卡同配置 GPT d64 复测
+- **当前单机训练**：以单机单卡/CPU 为主，尚无多机多卡、模型并行或流水线并行；
+- **性能按同机同配置实测**：历史发布基准中的 GPT f32 步耗时差距约 **1.2×**（同卡同配置 GPT d64 复测
   ≈65–67 ms/step vs torch 53.5，见 [v1.18.0 release notes](docs/release-notes/v1.18.0.md) §1.3；
   [基准报告](docs/benchmarks/2026-11-12-vulkan-vs-torch.md) 采集时为 2.03×），
   本项目的价值在**可读、自研、可嵌入**，不是 benchmark 榜单；
-- **不是 Python 生态替代品**——没有 autograd 图、没有 pip 包、不兼容 ONNX/checkpoint 格式生态；
-- **GPU 只走 Vulkan**——不做 CUDA/Metal 后端；部分精度路径（全 f16 训练）有已知数值限制，
+- **尚非 Python 生态替代品**：实验性训练图捕获的是现有反向，不是通用 autograd；当前没有 pip 包，不承诺 ONNX 或第三方 checkpoint 兼容；
+- **当前 GPU 后端为 Vulkan**：没有 CUDA/Metal 后端；部分精度路径（全 f16 训练）有已知数值限制，
   现状见 [`research/`](research/README.md) 与 [多精度文档](docs/development/05-mixed-precision.md)。
 
 ## 文档
@@ -104,6 +119,7 @@ if (!pred) return 1;                                    // 失败即 Result 错�
 | 用 C++ API 写自己的模型 | [docs/development/02-cpp-api-manual.md](docs/development/02-cpp-api-manual.md) |
 | 把库嵌进自己的工程 | [docs/development/01-cmake-integration.md](docs/development/01-cmake-integration.md) |
 | 了解架构与数据流 | [docs/introduction/01-architecture.md](docs/introduction/01-architecture.md) |
+| 整步训练图的当前边界与验收 | [docs/internal/40-training-step-graph.md](docs/internal/40-training-step-graph.md) · [research/](research/README.md) |
 | 引用本仓的实测结论 | [research/README.md](research/README.md) |
 
 ## 依赖
@@ -149,14 +165,12 @@ neuralnet.cpp/
 
 ## 许可证
 
-[GNU Lesser General Public License v3.0](LICENSE)（LGPL-3.0，含 GPL-3.0 条款），
-© 2026 EthanPeng-2048。闭源应用可以链接本库；对**本库本身**的修改须以本许可证继续开源。
+主仓 [LICENSE](LICENSE) 为 MIT License；引擎子模块分别保留 [MIT 抽象层许可](https://github.com/neuralnet-cpp-dev/compute.neuralnet.cpp/blob/dev/LICENSE.MIT) 与 [LGPLv3 实现许可](https://github.com/neuralnet-cpp-dev/compute.neuralnet.cpp/blob/dev/LICENSE.LGPLv3)，以各自文件及源码声明为准。主仓许可证不替代引擎或其他依赖的许可证。
 
-> **数据集说明**：`scripts/` 的下载脚本仅从第三方拉取数据（TinyStories、OpenWebText、中文 wiki 等），
-> 数据集各自持有独立许可证，不随本项目 LGPL 分发，请自行遵守其条款。
+> **数据集说明**：`scripts/` 的下载脚本从第三方获取数据（TinyStories、OpenWebText、中文 wiki 等），数据集各自持有独立许可证，请自行遵守其条款。
 
 ## 🤖 AI 工具致谢
 
 本项目的部分代码由 AI 辅助生成，当前使用：DeepSeek V4 / V4.1、Mi Mimo v2.5 / v2.6、
 Qwen3.8、VS Code Copilot、ChatGPT Codex。AI 仅作为辅助工具，代码所有权与最终版权
-归 EthanPeng-2048，不影响 LGPL 许可证效力。
+归 EthanPeng-2048，适用许可证以各仓库与源码声明为准。

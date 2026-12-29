@@ -342,7 +342,7 @@ auto report = EX_UNWRAP(session.train_step(
 - **推荐容器**：`nn::TrainingSession`（`training_session.hpp`）拥有 `Model` + `Optimizer`，结构性避免"优化器晚于参数所有者析构"的 UAF；任务 Step 回调负责 forward/loss/backward，Session 内置累积/裁剪/update。
 - **样本/数据集**：存储单位 = **doc**（`Dataset`）；训练单位 = **样本**（`TextSampleSet`，文本 = 滑动窗口）；`batch_size` 是理论 global batch，`micro = batch_size / accum_steps`，step 按 update 计。`mnist_train` 仍是 CSV 自读 + Session 循环（tabular 数据集为阶段四预留）。
 - 序列化：`save_model` / `load_model` / `peek_model_spec`（`model_serialization.hpp`，v4 自描述格式）；`.nnpkg` 训练包见 `docs/usage/04-train-package.md`。
-- GPT/RAPT 高级特性（`GPTModel` / `RAPTModel`，`compute_layer.hpp` 尾部）：梯度检查点（`checkpoint_every_`）、activation offload、文档感知掩码（`set_doc_ids`）、batch flush 粒度。RAPT 与 GPT 同档支持前三者（`RAPTModel::set_checkpoint_every/set_activation_offload/set_flush_interval`），offload 走共用实现 `ActivationOffloader`（`compute_layer_base.hpp`）。
+- GPT/RAPT 高级特性（`GPTModel` / `RAPTModel`，`compute_layer.hpp` 尾部）：梯度检查点（`checkpoint_every_`）、activation offload、文档感知掩码（`set_doc_ids`）、batch flush 粒度。RAPT 与 GPT 同档支持前三者（`RAPTModel::set_checkpoint_every/set_activation_offload/set_flush_interval`），offload 走共用实现 `ActivationOffloader`（`compute_layer_base.hpp`）；GPT 共享 K/V（CLA / 逐层排布 share）不兼容 activation offload，明确拒绝该组合。
 
 ## 9. 关键常量与配置（`core_config.hpp`）
 
@@ -369,6 +369,7 @@ auto report = EX_UNWRAP(session.train_step(
 > **长期规范与治理**（C++ 规范 / 踩坑 / 文档规范 / 发布规则）在 **`docs/contributors/`**。
 > 写文档前必读 `docs/contributors/documentation-standard.md`（头部模板 / 状态词 / 编号制度 /
 > 历史性记载禁令）；改文档后必跑 `python scripts/doc_audit.py`。
+> 每次代码阶段验收同步核对 README、相关调用指南、API、索引、设计台账和实测证据；公开口径必须与当前分支及默认行为一致，遵守文档规范 §4 的语义验收门禁。
 > 文档结构的历次整理记录统一在 `docs/history/history.md`。
 
 ### 总档
@@ -437,7 +438,7 @@ auto report = EX_UNWRAP(session.train_step(
 | `internal/36-compromise-ledger.md` | **模块迁移妥协式设计台账**：为解锁验收门引入的绕行逐条登记（C1–C6），**门 G 前必须逐条消灭、不得转正**；根因级修复不入表 |
 | `internal/37-review-remaining-items.md` | **11-02/11-09 两轮全库审查的剩余项台账**：**四项已全部处置完毕（2026-11-10）**——#P13 否决（A/B 负收益）、#P10-③ fold 后收尾落地、注释项修正、Linux `.so` 消费方录制 WSL 实机复验（P10-④ 10/10，留证 36 号 C1；2 项 WSL 环境差异记边界观察）；两份审查报告已移除（原文 git `0cef8d8`/`048bd75`） |
 | `internal/38-model-level-fusion.md` | **Model 级融合试点设计（P4-5，TODO 未实施）**：首跑/手动捕获一次 model forward/backward → 训练步只执行模型级融合计划；结构障碍草案（backward 缓存显式写穿、录制内归约、分段预算）+ 四期计划 + 验收；裁定与评估归因见 history「Model 级融合撤销否决并裁定试点」 |
-| `internal/40-training-step-graph.md` | 整步训练图 G0 已建立 GPT、MNIST 与表达式基线，见 `research/training-step-graph/REPORT.md`。仅探针构建可用 `NN_STEP_TRACE=1` 配合 `NN_PROFILE_TRACE` 导出逐步清单。G1～G5 待实施 |
+| `internal/40-training-step-graph.md` | 整步训练图：G0 基线、G1 前反向重放、G2 固定形状 FP32 单微批 Adam、G3 帧内/可选跨帧缓冲复用已验证；Vulkan 命令缓冲复用、G4/G5 与通用自动微分待实现。证据见 `research/training-step-graph/`。 |
 | `internal/39-dataset-streaming.md` | **流式数据集加载设计（P2-4 后半，TODO 未实施）**：`.nndataset` 的 `doc_index` 零 IO 反演每 doc token 前缀和（2.1M docs / 9 ms）+ **只读内存映射由 `kvrec` 提供**（`kvrec::MappedFile`，nn 只消费）⇒ 启动 O(1)、内存交给页缓存；nn 侧 `TextCorpusMode`/`TextCorpusView` 两后端 + 单一装配实现 + **异步预取环形（P1.5，`data/wait` p99≈0 验收）** + 逐位对拍门禁。实测依据 `research/dataset_load/`。改数据集加载/`TextSampleSet` 前读本文 |
 | `internal/19-unified-dataset.md` | **统一数据集格式与加载（`.nndataset`/`.nnvocab`/KVRecord v2，2026-10-05 设计定稿、阶段一~三已实施）：裁决记录、KVRecord v2 规范、文件布局、`nn::Dataset`/`dataset_gen`/`dataset_convert`/模型 v6 分期落地与兼容迁移。接数据集相关任务前读本文** |
 | `internal/21-quantized-weights.md` | **三值（1.58-bit）量化权重与 BitLinear（2026-10-09 设计定稿 → 2026-10-10 **P1 已实施**，分支 `dev/t1_58`）：`Precision::T1_58` + `Layer::precision_support()`（按槽声明、`init` 期校验）+ `BitLinear`（量化 forward / STE backward）；含 Lumina-Engine `TQ1_0` 参考实现拆解、`§4.9` 实现与设计的差异、`§8` 架构图、`§10` 提交清单。**已裁定**：尺度 = absmean + per-row（absmax 只剩 0.13~1.29 bit 信息，实测见 `research/ternary_scale/`）、打包 = `TQ1_0` 编码 + 行级块、命名 `T1_58` / CLI 无别名 / 层名 `BitLinear`、D3 = (a)+(b)、D5 = ③（P1 只覆盖 MLP；GPT 侧由 P1.5 补齐，RAPT/ViT 仍拒绝）；**仍待定** D6（P2 行步长/对齐）。前置证据 `research/ternary_ste/`**；验收 `src/t1_58_test.cpp`（+`--gpu` 变体） |

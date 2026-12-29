@@ -9,6 +9,8 @@
 > “Session 只提供 zero_grad/clip/step 低层原语、Loss 全留训练工厂”的旧边界。
 > `Model` 所有权、Optimizer 非拥有引用的生命周期修复不变。
 
+> **实验扩展**：常规单步协议不变。固定形状 FP32 单微批 Adam 的可选整步重放入口由 [40 号实施台账](40-training-step-graph.md) 管理，状态所有权仍归会话；适用条件、动态槽与不兼容回退见 [G2 验收](../../research/training-step-graph/UPDATE.md)。不得用常规路径支持矩阵推断图路径能力。
+
 ## 1. 定位
 
 `TrainingSession` 是**模型与优化器的训练生命周期容器**，也是**一次参数更新**的执行器；
