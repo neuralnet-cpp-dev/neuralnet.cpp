@@ -93,7 +93,7 @@
 | G0 操作清单（已完成） | 同一测试框架记录 GPT 和 MNIST 连续两步的原语、形状、别名、读写和宿主交互。固定初态和输入 | [72 个方法名的分类与两步摘要](../../research/training-step-graph/baseline.json)，[GPT 清单](../../research/training-step-graph/gpt.A.csv)，[MNIST 清单](../../research/training-step-graph/mnist.A.csv)，[计时与设备内存池峰值](../../research/training-step-graph/REPORT.md) |
 | G1 模型图（已跑通） | 捕获整模型前向与已有反向，显式保存跨段槽位。两批复用计划，分别重绑参数、梯度、输入和文档边界 | [CPU、Vulkan 及 40HX 对拍](../../research/training-step-graph/REPLAY.md)。覆盖嵌入散加、重复索引、未支持原语拒绝和两种数值策略。真实语料长训、跨卡性能与默认选路仍待验收 |
 | G2 整步图（固定形状已跑通） | 同一计划接入稀疏与稠密 CE、归一化、Adam、清梯度及动态槽。文本训练器提供显式入口 | [GPT 和 MNIST 百步实测](../../research/training-step-graph/UPDATE.md)。两步核对独立公式及更新顺序，连续 100 步逐字节比较完整快照。探针核对每段重放一次及 Adam 局部录制边界 |
-| G3 显存与重放（部分完成） | [帧内复用及跨帧临时区对照](../../research/training-step-graph/WORKSPACE.md)。命令缓冲复用待验收 | 已覆盖围栏回收、同形状重绑、计划释放及断点恢复。跨帧模式减少池内申请，增加瞬态池峰值，保留显式选择 |
+| G3 显存与重放（部分完成） | [帧内复用及跨帧临时区对照](../../research/training-step-graph/WORKSPACE.md)。命令缓冲复用待验收 | 已覆盖围栏回收、同形状重绑、计划释放及断点恢复。跨帧按围栏回收记录复用单个槽，忙时回退。两个样例的瞬态池活跃峰值中位数均回到帧内基线，仍显式启用 |
 | G4 训练覆盖 | 加入裁剪、AdamW、固定微批累积及尾批分桶，再分别扩展混精度、重算和卸载 | 每项独立开关对拍。未支持组合仍能在执行前回退 |
 | G5 融合与调优 | 全图分区、分块词表头、矩阵硬件路径及设备调优 | 按 §5、§6 分项测量。未胜出的候选不替换基线 |
 

@@ -101,7 +101,8 @@ def timing(runner, case):
 
 def transient_stats(log, marker):
     row = next(row for row in log.splitlines() if row.startswith(marker))
-    match = re.search(r"transient\{[^}]*calls a/f=(\d+)/[^}]*peak_bytes=(\d+) total_bytes=(\d+)", row)
+    match = re.search(r"transient\{[^}]*calls a/f=(\d+)/[^}]* reg=(\d+)[^}]*"
+                      r"peak_bytes=(\d+) total_bytes=(\d+)", row)
     require(match is not None, f"{marker}missing transient counters")
     return tuple(map(int, match.groups()))
 
@@ -113,26 +114,32 @@ def frame_counts(log, marker):
     return tuple(map(int, match.groups()))
 
 
-def workspace(runner, case, frames):
+def workspace(runner, case, frames, previous=None):
     # Each process has an independent pool high-water mark. Warm the shader
     # cache for both policies before alternating their launch order.
-    flags = ({"reuse": (), "frames": ("--frame-buffers",)} if frames else
-             {"separate": ("--separate-buffers",), "reuse": ()})
-    measurements = {name: [] for name in flags}
-    runner.env["NN_CAPTURE_BLOCK"] = "off"
-    for args in flags.values():
-        runner.run(case, "--update-graph", *args)
+    cached = ("--frame-buffers",)
+    if previous:
+        modes = {"previous": (previous, cached), "frames": (runner, cached)}
+    elif frames:
+        modes = {"reuse": (runner, ()), "frames": (runner, cached)}
+    else:
+        modes = {"separate": (runner, ("--separate-buffers",)), "reuse": (runner, ())}
+    measurements = {name: [] for name in modes}
+    for process, args in modes.values():
+        process.env["NN_CAPTURE_BLOCK"] = "off"
+        process.run(case, "--update-graph", *args)
     reference = None
     for trial in range(6):
-        order = list(flags) if trial % 2 == 0 else list(reversed(flags))
+        order = list(modes) if trial % 2 == 0 else list(reversed(modes))
         for name in order:
-            log = runner.run(case, "--update-graph", *flags[name], "--bench")
+            process, args = modes[name]
+            log = process.run(case, "--update-graph", *args, "--bench")
             plan = next(line for line in log.splitlines() if line.startswith("workspace "))
-            start, _, start_bytes = transient_stats(log, "pool.start ")
-            end, peak, end_bytes = transient_stats(log, "pool.end ")
+            start, start_scans, _, start_bytes = transient_stats(log, "pool.start ")
+            end, end_scans, peak, end_bytes = transient_stats(log, "pool.end ")
             row = next(line for line in log.splitlines() if line.startswith("bench "))
             cold, wall, host, p95, _, loss = map(float, row.split()[1:])
-            if name == "frames":
+            if args == cached:
                 plans, allocated, hits = frame_counts(log, "pool.start ")
                 final, total, count = frame_counts(log, "pool.end ")
                 require(plans == final and plans > 0 and total == allocated > 0 and count > hits,
@@ -140,20 +147,25 @@ def workspace(runner, case, frames):
                 print(case, name, "warm slots", total, "hits/step", (count - hits) / 200, flush=True)
             if reference is None:
                 reference = loss
-            require(wall > 0 and loss == reference and end > start and peak > 0
-                    and end_bytes > start_bytes,
+            require(wall > 0 and loss == reference and end > start and end_scans >= start_scans
+                    and peak > 0 and end_bytes > start_bytes,
                     f"{case}/{name}: invalid measurement")
             sample = (wall / 200, (end - start) / 200, (end_bytes - start_bytes) / 200, peak,
-                      cold, host, p95)
+                      cold, host, p95, (end_scans - start_scans) / 200)
             measurements[name].append(sample)
-            print(case, name, trial + 1, plan, "ms,calls,bytes,peak,cold,host_p50,host_p95",
+            print(case, name, trial + 1, plan, "ms,calls,bytes,peak,cold,host_p50,host_p95,scans",
                   sample, "loss_220", loss, flush=True)
     before, after = measurements.values()
-    for original, optimized in zip(before, after, strict=True):
-        require(optimized[1] < original[1] and optimized[2] < original[2],
-                f"{case}: scratch reuse did not reduce transient allocations")
+    if previous:
+        for trial, (original, optimized) in enumerate(zip(before, after, strict=True), 1):
+            print(case, "paired", trial, "step %, peak %",
+                  [round((optimized[i] / original[i] - 1) * 100, 2) for i in (0, 3)], flush=True)
+    else:
+        for original, optimized in zip(before, after, strict=True):
+            require(optimized[1] < original[1] and optimized[2] < original[2],
+                    f"{case}: scratch reuse did not reduce transient allocations")
     for name, samples in measurements.items():
-        print(case, name, "median ms,calls,bytes,peak,cold,host_p50,host_p95",
+        print(case, name, "median ms,calls,bytes,peak,cold,host_p50,host_p95,scans",
               list(map(statistics.median, zip(*samples))), flush=True)
 
 
@@ -167,7 +179,13 @@ def main():
     p.add_argument("--timing", action="store_true")
     p.add_argument("--memory", action="store_true")
     p.add_argument("--frames", action="store_true", help="test fence-scoped Vulkan slots")
+    p.add_argument("--compare-frames", type=Path, help="previous Release tree for --memory --frames")
     args = p.parse_args()
+    require(not args.compare_frames or (args.memory and args.frames),
+            "--compare-frames requires --memory --frames")
+    if args.compare_frames:
+        require(args.compare_frames.resolve() != args.build.resolve(),
+                "use distinct builds for the two frame policies")
     config(args.build, args.trace)
     require(not (args.frames and args.timing), "use --memory --frames for frame timing")
     require(not (args.memory and args.timing), "choose one benchmark")
@@ -176,9 +194,14 @@ def main():
     require(not args.trace or not args.cpu, "trace requires Vulkan")
     with tempfile.TemporaryDirectory(dir=args.build) as folder:
         runner = Runner(args.build.resolve(), args.device, Path(folder).resolve())
+        previous = None
+        if args.compare_frames:
+            previous = Runner(args.compare_frames.resolve(), args.device, Path(folder).resolve())
         for case in ("gpt", "mnist"):
             if args.memory:
-                workspace(runner, case, args.frames)
+                workspace(runner, case, args.frames, previous)
+                if previous:
+                    require(previous.device_info == runner.device_info, "device changed across builds")
             elif args.timing:
                 timing(runner, case)
             else:
