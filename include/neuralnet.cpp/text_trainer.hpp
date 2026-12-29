@@ -270,27 +270,37 @@ public:
     // 再依赖"捕获自身"的钩子。
     void set_hooks(TextTrainerHooks hooks) { hooks_ = std::move(hooks); }
 
-    // Opt in before fit. Only a full single-batch Adam step is eligible.
-    // A shorter final batch takes the regular path before starting any work.
+    // Opt in before fit. Capture each distinct microbatch width once.
+    // Publish the plans together only after every shape has been checked.
     template <class Factory>
     [[nodiscard]] exstl::Result<void> enable_update_graph(Factory&& factory)
     {
         const auto& training = session_.config();
         if (session_.engine().device() != Device::GPU)
             EX_FAIL("TextTrainer: update graph requires a Vulkan training session");
-        if (training.optimizer != "adam" || training.grad_accum_steps != 1 ||
-            training.clip_grad_norm != 0 || training.checkpoint_every || training.activation_offload ||
+        if ((training.optimizer != "adam" && training.optimizer != "adamw") ||
+            training.checkpoint_every || training.activation_offload ||
             !detail::capture_f32(training.precision) || training.precision.optimizer != Precision::F32)
-            EX_FAIL("TextTrainer: update graph needs FP32 Adam without clipping or accumulation");
+            EX_FAIL("TextTrainer: update graph needs FP32 Adam/AdamW without recompute or offload");
         const std::size_t seq = cfg_.seq_len, batch = micro_batch_size_;
         if (!seq || !batch || seq > std::numeric_limits<std::size_t>::max() / batch)
             EX_FAIL("TextTrainer: invalid capture grid");
-        EX_TRY(plan, UpdateProgram::capture(std::forward<Factory>(factory), seq, batch, seq * batch,
-                                           UpdateProgram::Targets::Sparse, training.beta1, training.beta2));
-        EX_TRY_CHECK(plan->model_program().check(session_.model()));
-        if (plan->model_program().graph().output_shape().first != tokenizer_->vocab_size())
-            EX_FAIL("TextTrainer: update graph vocabulary mismatch");
-        program_.emplace(std::move(*plan));
+        UpdateProgram::OptimizerSpec spec{std::nullopt, training.clip_grad_norm > 0};
+        if (training.optimizer == "adamw") spec.adamw_decay = training.weight_decay;
+        std::vector<Bucket> plans;
+        const auto tail = sample_count() % batch;
+        for (auto width : {batch, tail})
+        {
+            if (!width || width > sample_count()) continue;
+            EX_TRY(plan, UpdateProgram::capture(factory, seq, width, seq * width,
+                                               UpdateProgram::Targets::Sparse, training.beta1, training.beta2,
+                                               ModelProgram::Scratch::Reuse, spec));
+            EX_TRY_CHECK(plan->model_program().check(session_.model()));
+            if (plan->model_program().graph().output_shape().first != tokenizer_->vocab_size())
+                EX_FAIL("TextTrainer: update graph vocabulary mismatch");
+            plans.push_back({width, std::move(*plan)});
+        }
+        programs_ = std::move(plans);
         return {};
     }
     [[nodiscard]] std::size_t replayed_updates() const noexcept { return replayed_updates_; }
@@ -515,7 +525,8 @@ private:
         // micro_index/micro_count 决定 force_update 与剖析相位。
         [[nodiscard]] exstl::Result<MicroResult>
         run_micro(const UpdateRequest& req, const TextSampleBatch& mb, std::size_t micro_index,
-                  std::size_t micro_count, std::size_t normalization_units, prof::Phase& phase);
+                  std::size_t micro_count, const UpdateProgram* plan,
+                  std::size_t normalization_units, prof::Phase& phase);
 
     private:
         void reset_epoch(std::size_t epoch);
@@ -527,7 +538,21 @@ private:
     };
 
     TrainingSession session_;
-    std::optional<UpdateProgram> program_;
+    struct Bucket
+    {
+        std::size_t width;
+        UpdateProgram plan;
+    };
+    std::vector<Bucket> programs_;
+    const UpdateProgram* program_for_(const TextSampleBatch& mb) const
+    {
+        if (mb.seq_len != cfg_.seq_len || mb.doc_ids.size() != mb.batch * mb.seq_len)
+            return nullptr;
+        for (const auto& bucket : programs_)
+            if (bucket.width == mb.batch) return &bucket.plan;
+        return nullptr;
+    }
+
     std::size_t replayed_updates_ = 0;
     TextSampleSet train_;
     std::optional<TextSampleSet> test_;
@@ -626,7 +651,8 @@ inline exstl::Result<void> TextTrainer::FitState::record_loss(const TrainingStep
 // 只有完成参数更新的那个 micro 才提交 loss 回读（其余 micro 仍在累积梯度）。
 inline exstl::Result<TextTrainer::FitState::MicroResult> TextTrainer::FitState::run_micro(
     const UpdateRequest& req, const TextSampleBatch& mb, std::size_t micro_index,
-    std::size_t micro_count, std::size_t normalization_units, prof::Phase& phase)
+    std::size_t micro_count, const UpdateProgram* plan,
+    std::size_t normalization_units, prof::Phase& phase)
 {
     model.set_doc_ids(mb.doc_ids);
     if (owner.hooks_.on_batch_ready) owner.hooks_.on_batch_ready(owner.session_, mb, req.step);
@@ -658,8 +684,7 @@ inline exstl::Result<TextTrainer::FitState::MicroResult> TextTrainer::FitState::
 
     phase.start(micro_index == 0 ? "forward" : "micro");
     const std::size_t vocab = vocab_size;
-    const bool replay = owner.program_ && micro_count == 1 &&
-        owner.program_->accepts_text_batch(*x_tensor_r, mb.doc_ids.size(), vocab);
+    const bool replay = plan && plan->accepts_text_batch(*x_tensor_r, mb.doc_ids.size(), vocab);
     auto run = [&]() -> exstl::Result<TrainingStepReport>
     {
         if (replay)
@@ -667,7 +692,7 @@ inline exstl::Result<TextTrainer::FitState::MicroResult> TextTrainer::FitState::
             const Tensor no_dense_labels;
             const UpdateProgram::Batch batch{*x_tensor_r, mb.doc_ids, mb.flat_targets, mb.flat_mask,
                                              no_dense_labels};
-            return owner.session_.train_program_step(*owner.program_, batch, std::move(options));
+            return owner.session_.train_program_step(*plan, batch, std::move(options));
         }
         auto eager = [&](Model& step_model, ComputeEngine& step_engine,
                          const TextSampleBatch& micro_batch) -> exstl::Result<TrainingStepOutput>
@@ -745,10 +770,16 @@ inline exstl::Result<UpdateOutcome> TextTrainer::FitState::do_update(const Updat
     prof::Phase phase;
     phase.start("data");
 
+    // Decide before the first gradient write, including a mixed full/short tail.
+    const bool replay = !owner.programs_.empty() &&
+        std::all_of(ps.micros.begin(), ps.micros.end(),
+                    [&](const auto& mb) { return owner.program_for_(mb) != nullptr; });
     bool updated = false;
     for (std::size_t micro = 0; micro < micro_count; ++micro)
     {
-        EX_TRY(mr, run_micro(req, ps.micros[micro], micro, micro_count, normalization_units, phase));
+        EX_TRY(mr, run_micro(req, ps.micros[micro], micro, micro_count,
+                             replay ? owner.program_for_(ps.micros[micro]) : nullptr,
+                             normalization_units, phase));
         if (mr->aborted)
         {
             outcome.aborted = true;

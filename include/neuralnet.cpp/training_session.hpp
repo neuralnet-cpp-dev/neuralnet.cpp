@@ -204,24 +204,27 @@ public:
             step, [&](const TrainingStepOutput& out) { return frame->backward(out.grad); });
     }
 
-    // Single normalized microbatch. Preflight failures leave the regular step
-    // available. Once execution begins, run_micro_step_ owns all failure state.
+    // First and middle microbatches accumulate gradients and loss only.
+    // The last one also binds the clip, optimizer and clear regions.
     [[nodiscard]] exstl::Result<TrainingStepReport>
     train_program_step(const UpdateProgram& plan, const UpdateProgram::Batch& batch,
                        TrainingStepOptions options,
                        std::function<void(const Tensor&, bool)> observe = {})
     {
-        if (cfg_.optimizer != "adam" || !detail::capture_f32(cfg_.precision) ||
-            cfg_.precision.optimizer != Precision::F32 || cfg_.checkpoint_every ||
-            cfg_.activation_offload || cfg_.grad_accum_steps != 1 ||
-            cfg_.clip_grad_norm != 0 || options.clip_grad_norm != 0 ||
-            state_.microsteps_in_update || state_.accumulation_dirty ||
+        if ((cfg_.optimizer != "adam" && cfg_.optimizer != "adamw") ||
+            !detail::capture_f32(cfg_.precision) || cfg_.precision.optimizer != Precision::F32 ||
+            cfg_.checkpoint_every || cfg_.activation_offload || state_.accumulation_dirty ||
+            (options.clip_grad_norm > 0 && !plan.supports_clipping()) ||
             state_.optimizer_step != opt_->state_step())
-            EX_FAIL("train_program_step: expected a clean FP32 Adam update without clipping");
-        if (state_.pending_loss_sum.valid() || state_.pending_loss_units)
-            EX_FAIL("train_program_step: pending loss from an unfinished update");
+            EX_FAIL("train_program_step: incompatible FP32 Adam/AdamW plan or session state");
+        const auto pending = state_.microsteps_in_update;
+        if (state_.pending_loss_sum.valid() != (pending != 0) ||
+            (!pending && state_.pending_loss_units))
+            EX_FAIL("train_program_step: inconsistent pending loss");
+        const bool final = options.force_update || pending + 1 >= cfg_.grad_accum_steps;
         const Scalar lr = options.lr.value_or(current_lr());
-        EX_TRY(frame, plan.bind(model_, *opt_, batch, lr, options.normalization_units));
+        EX_TRY(frame, plan.bind(model_, *opt_, batch, lr, options.normalization_units,
+                                state_.pending_loss_units, final));
         auto step = [&](Model&, ComputeEngine& e, const Tensor&) -> exstl::Result<TrainingStepOutput>
         {
             EX_TRY(logits, frame->model.forward());
@@ -233,7 +236,8 @@ public:
         };
         return run_micro_step_<TrainingStepOutput>("train_program_step", batch.input,
             std::move(options), step,
-            [&](const TrainingStepOutput& out) { return frame->model.backward(out.grad); }, &*frame);
+            [&](const TrainingStepOutput& out) { return frame->model.backward(out.grad); },
+            frame->finish ? &*frame->finish : nullptr);
     }
 
     // 具名多输出版本：`step_fn` 返回 GradientBundle，走 Model::backward_named。
@@ -382,7 +386,7 @@ private:
     template <class GradOutput, class Batch, class StepFn, class Backward>
     [[nodiscard]] exstl::Result<TrainingStepReport>
     run_micro_step_(const char* entry, const Batch& batch, TrainingStepOptions options,
-                    StepFn&& step_fn, Backward&& backward, UpdateProgram::Frame* frame = nullptr)
+                    StepFn&& step_fn, Backward&& backward, UpdateProgram::Finish* frame = nullptr)
     {
         if (state_.accumulation_dirty)
             EX_FAIL(entry_error_(entry, "上一次失败留下了不完整梯度；请先 reset_accumulation()"));
@@ -543,15 +547,24 @@ private:
     }
 
     [[nodiscard]] exstl::Result<void> finish_update_(const TrainingStepOptions& options,
-                                                     UpdateProgram::Frame* frame)
+                                                     UpdateProgram::Finish* frame)
     {
         EX_TRY_CHECK(engine().begin_batch());
         RecordingGuard rec{engine()};
 
         const Scalar max_norm = options.clip_grad_norm;
-        if (max_norm > 0) EX_TRY_CHECK(opt_->clip_grad_norm(max_norm));
+        if (max_norm > 0)
+        {
+            auto clipped = frame ? frame->clip_gradients(engine(), max_norm)
+                                 : opt_->clip_grad_norm(max_norm);
+            if (!clipped)
+            {
+                state_.accumulation_dirty = true;
+                EX_FAIL(clipped.error());
+            }
+        }
 
-        if (auto s = frame ? UpdateProgram::Frame::submit(frame->adam, "program.adam")
+        if (auto s = frame ? UpdateProgram::Finish::submit(frame->adam, "program.adam")
                            : opt_->step(); !s)
         {
             state_.accumulation_dirty = true;
@@ -569,7 +582,7 @@ private:
                 EX_FAIL(h.error());
             }
         }
-        if (auto z = frame ? UpdateProgram::Frame::submit(frame->clear, "program.clear")
+        if (auto z = frame ? UpdateProgram::Finish::submit(frame->clear, "program.clear")
                            : model_.zero_grad(); !z)
         {
             state_.accumulation_dirty = true;

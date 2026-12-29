@@ -8,7 +8,7 @@
 
 int main(int argc, char** argv)
 {
-    bool gpu = false;
+    bool gpu = false, adamw = false, clip = false, accumulate = false;
     bool captured = false;
     bool full_update = false;
     using Scratch = nn::ModelProgram::Scratch;
@@ -20,6 +20,9 @@ int main(int argc, char** argv)
     {
         const std::string_view arg(argv[i]);
         if (arg == "--gpu") gpu = true;
+        else if (arg == "--adamw") adamw = true;
+        else if (arg == "--clip") clip = true;
+        else if (arg == "--accumulate") accumulate = true;
         else if (arg == "--model-graph") captured = true;
         else if (arg == "--update-graph") full_update = true;
         else if (arg == "--separate-buffers" && scratch == Scratch::Reuse) scratch = Scratch::Separate;
@@ -69,7 +72,7 @@ int main(int argc, char** argv)
     auto run = [&](std::string_view name, const g0::TrainingCase& fixture)
     {
         if (selected != "all" && selected != name) return;
-        g0::Run runner(fixture, *engine);
+        g0::Run runner(fixture, *engine, adamw, clip, accumulate);
         if (captured) runner.capture();
         if (full_update) runner.capture_update(scratch);
         if (mode == "trace") runner.trace();

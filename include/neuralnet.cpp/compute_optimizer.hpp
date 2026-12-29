@@ -134,28 +134,38 @@ public:
     [[nodiscard]] exstl::Result<void> clip_grad_norm(Scalar max_norm)
     {
         if (max_norm <= 0 || grads_.empty()) return {};
+        EX_TRY(sum, gradient_square_sum_(engine_, grads_));
+        EX_TRY(norm, read_global_norm_(engine_, *sum));
+        if (*norm <= max_norm) return {};
+        return scale_gradients_(engine_, grads_, max_norm / *norm);
+    }
 
-        // 计算全局梯度平方和：每个梯度张量归约到 (1,1) 标量后在设备端累加，
-        // 最后仅下载一次（而非每张量一次 PCIe 往返）。
+private:
+    friend class UpdateProgram;
+
+    // Keep the same reduction order for eager execution and detached capture.
+    static exstl::Result<Tensor> gradient_square_sum_(ComputeEngine& engine,
+                                                     std::span<const TensorRef> gradients)
+    {
         Tensor acc;
-        for (auto& g_ref : grads_)
+        for (auto& g_ref : gradients)
         {
             auto& g = g_ref.get();
             // g² = g * g（逐元素乘法）
-            auto g_sq_r = dsl::compute(engine_, dsl::leaf(g) * dsl::leaf(g), g.rows(), g.cols());
+            auto g_sq_r = dsl::compute(engine, dsl::leaf(g) * dsl::leaf(g), g.rows(), g.cols());
             EX_TRY_CHECK(g_sq_r);
             // 按行求和 → (rows, 1)（dsl::compute_reduce）
-            auto row_sums_r = dsl::compute_reduce(engine_, dsl::row_reduce_sum(dsl::leaf(*g_sq_r)),
+            auto row_sums_r = dsl::compute_reduce(engine, dsl::row_reduce_sum(dsl::leaf(*g_sq_r)),
                                                   g_sq_r->rows(), g_sq_r->cols());
             EX_TRY_CHECK(row_sums_r);
             // 按列求和 → (1, 1) 标量张量（dsl::compute_reduce）
             auto col_sum_r =
-                dsl::compute_reduce(engine_, dsl::col_reduce_sum(dsl::leaf(*row_sums_r)),
+                dsl::compute_reduce(engine, dsl::col_reduce_sum(dsl::leaf(*row_sums_r)),
                                     row_sums_r->rows(), row_sums_r->cols());
             EX_TRY_CHECK(col_sum_r);
             if (acc.valid())
             {
-                auto sum_r = dsl::compute(engine_, dsl::leaf(acc) + dsl::leaf(*col_sum_r),
+                auto sum_r = dsl::compute(engine, dsl::leaf(acc) + dsl::leaf(*col_sum_r),
                                           acc.rows(), acc.cols());
                 EX_TRY_CHECK(sum_r);
                 acc = std::move(*sum_r);
@@ -165,26 +175,29 @@ public:
                 acc = std::move(*col_sum_r);
             }
         }
+        return acc;
+    }
 
-        // 仅一次下载获取全局平方和（宿主桥，17 §3 D11）
-        std::vector<Scalar> total_buf(acc.rows() * acc.cols());
-        auto dl_r = nn::download_span(engine_, acc, std::span(total_buf));
-        EX_TRY_CHECK(dl_r);
-        const Scalar total_sq = total_buf[0];
+    static exstl::Result<Scalar> read_global_norm_(ComputeEngine& engine, const Tensor& sum)
+    {
+        Scalar value{};
+        EX_TRY_CHECK(nn::download_span(engine, sum, std::span<Scalar>(&value, 1)));
+        return std::sqrt(value);
+    }
 
-        Scalar norm = std::sqrt(total_sq);
-        if (norm <= max_norm) return {};
-
-        // 等比例缩放所有梯度（目标传递：原地、单 dispatch）
-        Scalar scale = max_norm / norm;
-        for (auto& g_ref : grads_)
+    static exstl::Result<void> scale_gradients_(ComputeEngine& engine,
+                                               std::span<const TensorRef> gradients, Scalar scale)
+    {
+        for (auto& g_ref : gradients)
         {
-            auto r = dsl::compute_into(engine_, dsl::leaf(g_ref.get()) * dsl::rparam(scale),
+            auto r = dsl::compute_into(engine, dsl::leaf(g_ref.get()) * dsl::rparam(scale),
                                        g_ref.get());
             EX_TRY_CHECK(r);
         }
         return {};
     }
+
+public:
 
     // 默认实现：将所有梯度清零（所有子类行为一致）
     [[nodiscard]] virtual exstl::Result<void> zero_grad()
@@ -474,22 +487,33 @@ public:
     void set_lr(Scalar lr) override { lr_ = lr; }
 
     [[nodiscard]] exstl::Result<void> step() override
+    { return step_with_decay_(0); }
+
+protected:
+    [[nodiscard]] exstl::Result<void> step_with_decay_(Scalar weight_decay)
     {
         EX_TRY(r, check_ready_());
         EX_TRY(r2, validate_sizes_());
         // 偏差修正：每步只计算一次（而非每参数重复 pow）
         const auto next = t_ + 1;
         const auto [inv_bc1, inv_bc2] = bias_correction_(next);
-        EX_TRY_CHECK(emit_update_(lr_, inv_bc1, inv_bc2));
+        EX_TRY_CHECK(emit_update_(lr_, inv_bc1, inv_bc2, decay_factor_(lr_, weight_decay)));
         t_ = next;
         return {};
     }
 
 private:
     friend class UpdateProgram;
-    // Shared expression builder. Step ownership stays with the caller, so
-    // detached recording cannot advance a live optimizer's bias counter.
-    exstl::Result<void> emit_update_(Scalar lr, Scalar inv_bc1, Scalar inv_bc2)
+    static std::optional<Scalar> decay_factor_(Scalar lr, Scalar weight_decay)
+    {
+        if (weight_decay == 0) return std::nullopt;
+        return Scalar{1} - lr * weight_decay;
+    }
+
+    // Capture and ordinary training share the expression builder. Only
+    // the caller advances the live bias counter after successful execution.
+    exstl::Result<void> emit_update_(Scalar lr, Scalar inv_bc1, Scalar inv_bc2,
+                                      std::optional<Scalar> decay)
     {
         // IR-C（P2）：整个步进录制为一张图——每参数的 K1/K2 状态
         // 写穿 + K3 中间量 + K4 目标传递融合为**每张量一个多输出 kernel**（f32
@@ -505,6 +529,13 @@ private:
         seg.emplace(engine_owner_);
         for (std::size_t i = 0; i < params_.size(); ++i)
         {
+            // Both expressions write the same parameter. Record the decoupled
+            // decay first, before the adaptive update reads the parameter.
+            if (decay)
+            {
+                auto& p = params_[i].get();
+                EX_TRY_CHECK(dsl::compute_into(engine_, dsl::leaf(p) * dsl::rparam(*decay), p));
+            }
             EX_TRY(ur, adam_update_(i, inv_bc1, inv_bc2, lr));
         }
         EX_TRY_CHECK(seg->end());
@@ -559,6 +590,7 @@ public:
 // ══════════════════════════════════════════════════════════════════════════
 class AdamW : public Adam
 {
+    friend class UpdateProgram;
     Scalar wd_;  // 权重衰减系数
 
 public:
@@ -574,38 +606,7 @@ public:
 
     [[nodiscard]] exstl::Result<void> step() override
     {
-        EX_TRY(r, check_ready_());
-        EX_TRY(r2, validate_sizes_());
-        // 偏差修正：每步只计算一次（而非每参数重复 pow）
-        const std::size_t t_next = t_ + 1;
-        const auto [inv_bc1, inv_bc2] = bias_correction_(t_next);
-        const Scalar decay_factor = Scalar{1} - lr_ * wd_;
-
-        // IR-C（P2）：同 Adam——整个步进录制为一张图。⚠ decay 与 adam_update_
-        // 是**同目标（p）的两次 compute_into、无数据依赖边**：执行序 = 节点序
-        // （稳定拓扑序保持列表序），故 decay 必须写在 adam_update_ 之前
-        // （先衰减后更新 = AdamW 语义）；两者不连通 → 各自独立 kernel，天然
-        // 顺序执行，不会同 kernel 双写 p。
-        // （C1 已消灭 2026-11-07：optimizer=f16 跳录制门控已删，见 Adam::step。）
-        EX_TRY(b, engine_.begin_expr());
-        std::optional<ExprSegment> seg;
-        seg.emplace(engine_owner_);
-        for (std::size_t i = 0; i < params_.size(); ++i)
-        {
-            // 权重衰减解耦：p = (1 - lr*wd) * p（目标传递：原地、单 dispatch）
-            if (wd_ != Scalar{0})
-            {
-                EX_TRY(dr,
-                       dsl::compute_into(engine_, dsl::leaf(params_[i]) * dsl::rparam(decay_factor),
-                                         params_[i]));
-            }
-
-            // Adam 更新
-            EX_TRY(ur, adam_update_(i, inv_bc1, inv_bc2, lr_));
-        }
-        EX_TRY_CHECK(seg->end());
-        t_ = t_next;  // 全部参数成功才推进步数（失败时不推进）
-        return {};
+        return step_with_decay_(wd_);
     }
 };
 

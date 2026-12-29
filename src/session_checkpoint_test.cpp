@@ -106,20 +106,23 @@ nn::TextTrainState sample_domain_state()
 
 // Keep the original session alive. A stale binding would write the first
 // session again when the same sealed program runs against the restored one.
-void test_program_resume(nn::ComputeEngine& engine, const std::string& filename)
+void test_program_resume(nn::ComputeEngine& engine, const std::string& filename,
+                         bool adamw = false)
 {
     auto build = [](nn::ComputeEngine& e)
     {
         return nn::build_gpt_model_from_spec(e, tiny_spec(), nn::PrecisionProfile{});
     };
     nn::TrainingConfig cfg;
-    cfg.optimizer = "adam";
-    cfg.weight_decay = 0;
-    cfg.clip_grad_norm = 0;
+    cfg.optimizer = adamw ? "adamw" : "adam";
+    cfg.weight_decay = adamw ? 0.125f : 0.f;
+    cfg.clip_grad_norm = adamw ? 0.01f : 0.f;
     cfg.grad_accum_steps = 1;
+    nn::UpdateProgram::OptimizerSpec spec{std::nullopt, adamw};
+    if (adamw) spec.adamw_decay = cfg.weight_decay;
     const auto program = EX_UNWRAP(nn::UpdateProgram::capture(
         build, SEQ_LEN, 1, 0, nn::UpdateProgram::Targets::Sparse, cfg.beta1, cfg.beta2,
-        nn::ModelProgram::Scratch::FrameLocal));
+        nn::ModelProgram::Scratch::FrameLocal, spec));
 
     auto step = [&](nn::TrainingSession& session, std::size_t index)
     {
@@ -133,6 +136,7 @@ void test_program_resume(nn::ComputeEngine& engine, const std::string& filename)
         }
         nn::TrainingStepOptions options;
         options.lr = 0.001f / static_cast<float>(index + 1);
+        options.clip_grad_norm = index % 2 ? cfg.clip_grad_norm : 0.f;
         options.normalization_units = SEQ_LEN - 1;
         options.force_update = true;
         const nn::UpdateProgram::Batch batch{input, {}, labels, mask, {}};
@@ -143,6 +147,21 @@ void test_program_resume(nn::ComputeEngine& engine, const std::string& filename)
 
     const auto path = (scratch_dir() / filename).string();
     auto running = EX_UNWRAP(nn::TrainingSession::create(EX_UNWRAP(build(engine)), cfg));
+    // The update plan must reject another optimizer family or decay before
+    // the first parameter write, LR assignment or Adam counter change.
+    auto wrong = cfg;
+    if (adamw) wrong.weight_decay *= 2;
+    else wrong.optimizer = "adamw";
+    auto incompatible = EX_UNWRAP(nn::TrainingSession::create(EX_UNWRAP(build(engine)), wrong));
+    auto input = make_tensor(engine, SEQ_LEN, 1, 0.f, 1.f);
+    std::array<std::size_t, SEQ_LEN> labels{};
+    const nn::UpdateProgram::Batch invalid{input, {}, labels, {}, {}};
+    nn::TrainingStepOptions rejected;
+    rejected.lr = 1.f;
+    rejected.normalization_units = SEQ_LEN;
+    CHECK(!incompatible.train_program_step(program, invalid, rejected) &&
+          incompatible.current_lr() == cfg.lr && incompatible.step_count() == 0 &&
+          !incompatible.state().accumulation_dirty, "incompatible recipe rejected before mutation");
     // Warm the frame ring before saving. Both sessions replay the final
     // batch with new bindings while the plan and its cached slots stay live.
     constexpr auto prefix = SEQ_LEN - 1;
@@ -385,6 +404,7 @@ int main(int argc, char** argv)
         auto engine = nn::create_gpu_engine("");
         if (!engine) return 77;
         test_program_resume(*engine, "update-gpu.nnckpt");
+        test_program_resume(*engine, "adamw-gpu.nnckpt", true);
         return g_fail ? 1 : 0;
 #else
         return 77;
@@ -392,6 +412,7 @@ int main(int argc, char** argv)
     }
     auto engine = nn::create_cpu_engine();
     test_program_resume(*engine, "update-cpu.nnckpt");
+    test_program_resume(*engine, "adamw-cpu.nnckpt", true);
     test_roundtrip();
     test_recipe_mismatch();
     if (g_fail == 0) std::printf("session_checkpoint_test: ALL PASS\n");

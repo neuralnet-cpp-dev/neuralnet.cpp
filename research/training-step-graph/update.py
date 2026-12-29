@@ -31,21 +31,24 @@ def trace_step(runner, case, policy):
         print(case, "dispatches", ops.count("dispatch"), flush=True)
 
 
-def audit(runner, case, gpu, hundred, trace, policy):
+def audit(runner, case, gpu, hundred, trace, policy, recipe=()):
+    oracle = {"decay": 0.125 if "--adamw" in recipe else 0.,
+              "max_norm": 0.01 if "--clip" in recipe else 0.}
     runner.env["NN_CAPTURE_BLOCK"] = "off"
     baseline = runner.out / f"{case}.reference.f32"
     actual = runner.out / f"{case}.captured.f32"
-    runner.run(case, "--output", baseline, gpu=gpu)
-    verify(case, read(baseline))
+    runner.run(case, *recipe, "--output", baseline, gpu=gpu)
+    oracle["accumulated"] = "--accumulate" in recipe
+    verify(case, read(baseline), **oracle)
     separate = runner.out / f"{case}.separate.f32"
     for mode in ("off", "repro", "fast"):
         runner.env["NN_CAPTURE_BLOCK"] = mode
-        log = runner.run(case, "--update-graph", *policy, "--output", actual, gpu=gpu)
+        log = runner.run(case, "--update-graph", *recipe, *policy, "--output", actual, gpu=gpu)
         require(log.count("captured update") == 1, "expected one recorded update")
-        runner.run(case, "--update-graph", "--separate-buffers", "--output", separate, gpu=gpu)
+        runner.run(case, "--update-graph", *recipe, "--separate-buffers", "--output", separate, gpu=gpu)
         require(actual.read_bytes() == separate.read_bytes(), f"{case}/{mode}: scratch reuse drift")
         check = read(actual)
-        verify(case, check)
+        verify(case, check, **oracle)
         if mode != "fast" or not gpu:
             require(actual.read_bytes() == baseline.read_bytes(), f"{case}/{mode}: snapshot mismatch")
         print(case, mode, check_fast(read(baseline), check), flush=True)
@@ -56,15 +59,15 @@ def audit(runner, case, gpu, hundred, trace, policy):
     if hundred:
         # Stream comparison keeps memory bounded even when every Adam slot
         # and every pre-update gradient is checked after every step.
-        runner.run(case, "--hundred", "--output", baseline, gpu=gpu)
+        runner.run(case, *recipe, "--hundred", "--output", baseline, gpu=gpu)
         modes = ("off", "repro", "fast") if policy else ("off", "repro")
         for mode in modes:
             runner.env["NN_CAPTURE_BLOCK"] = mode
             if mode == "fast":
                 # Keep the accelerated reduction order on both sides. Only
                 # the lifetime of the intermediate allocations should change.
-                runner.run(case, "--update-graph", "--hundred", "--output", baseline, gpu=gpu)
-            out = runner.run(case, "--update-graph", *policy, "--hundred", "--output", actual, gpu=gpu)
+                runner.run(case, "--update-graph", *recipe, "--hundred", "--output", baseline, gpu=gpu)
+            out = runner.run(case, "--update-graph", *recipe, *policy, "--hundred", "--output", actual, gpu=gpu)
             require(out.count("captured update") == 1 and out.count(" loss ") == 100, "replay count")
             with baseline.open("rb") as a, actual.open("rb") as b:
                 while True:
@@ -180,7 +183,12 @@ def main():
     p.add_argument("--memory", action="store_true")
     p.add_argument("--frames", action="store_true", help="test fence-scoped Vulkan slots")
     p.add_argument("--compare-frames", type=Path, help="previous Release tree for --memory --frames")
+    p.add_argument("--adamw", action="store_true", help="verify decoupled weight decay")
+    p.add_argument("--accumulate", action="store_true", help="alternate full and short accumulation windows")
+    p.add_argument("--clip", action="store_true", help="verify global gradient norm clipping")
     args = p.parse_args()
+    require(not ((args.adamw or args.clip or args.accumulate) and (args.trace or args.memory or args.timing)),
+            "optimizer checks require a snapshot run")
     require(not args.compare_frames or (args.memory and args.frames),
             "--compare-frames requires --memory --frames")
     if args.compare_frames:
@@ -206,7 +214,12 @@ def main():
                 timing(runner, case)
             else:
                 policy = ("--frame-buffers",) if args.frames else ()
-                audit(runner, case, not args.cpu, args.hundred, args.trace, policy)
+                recipe = ("--adamw",) if args.adamw else ()
+                if args.clip:
+                    recipe += ("--clip",)
+                if args.accumulate:
+                    recipe += ("--accumulate",)
+                audit(runner, case, not args.cpu, args.hundred, args.trace, policy, recipe)
         if not args.cpu:
             print(runner.device_info)
 

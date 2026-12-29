@@ -1,6 +1,7 @@
 #pragma once
 
 #include "references.hpp"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -79,20 +80,25 @@ class Run
     LossQueue losses_;
     std::optional<nn::TrainingProgram> program_;
     std::optional<nn::UpdateProgram> update_plan_;
+    float dense_loss_sum_ = 0;
 
-    static nn::TrainingSession create(const TrainingCase& fixture, nn::ComputeEngine& engine)
+    static nn::TrainingSession create(const TrainingCase& fixture, nn::ComputeEngine& engine,
+                                      bool adamw, bool clip, bool accumulate)
     {
         auto model = EX_UNWRAP(fixture.model(engine));
         initialize(model);
         nn::TrainingConfig config;
-        config.optimizer = "adam";
-        config.weight_decay = 0;
+        config.optimizer = adamw ? "adamw" : "adam";
+        config.weight_decay = adamw ? 0.125f : 0.f;
+        config.clip_grad_norm = clip ? 0.01f : 0.f;
+        config.grad_accum_steps = accumulate ? 3 : 1;
         return EX_UNWRAP(nn::TrainingSession::create(std::move(model), config));
     }
 
 public:
-    Run(const TrainingCase& fixture, nn::ComputeEngine& engine)
-        : fixture_(fixture), session_(create(fixture, engine)),
+    Run(const TrainingCase& fixture, nn::ComputeEngine& engine, bool adamw, bool clip,
+        bool accumulate)
+        : fixture_(fixture), session_(create(fixture, engine, adamw, clip, accumulate)),
           batches_{fixture.batch(false), fixture.batch(true)}, losses_(engine)
     {
     }
@@ -104,9 +110,11 @@ public:
         const auto targets = b.target.size() ? Targets::Dense : Targets::Sparse;
         const auto& cfg = session_.config();
         unsigned visits = 0;
+        nn::UpdateProgram::OptimizerSpec spec{std::nullopt, cfg.clip_grad_norm > 0};
+        if (cfg.optimizer == "adamw") spec.adamw_decay = cfg.weight_decay;
         update_plan_.emplace(EX_UNWRAP(nn::UpdateProgram::capture(
             [&](nn::ComputeEngine& e) { ++visits; return fixture_.model(e); },
-            b.input.rows(), b.input.cols(), b.docs.size(), targets, cfg.beta1, cfg.beta2, scratch)));
+            b.input.rows(), b.input.cols(), b.docs.size(), targets, cfg.beta1, cfg.beta2, scratch, spec)));
         const auto& memory = update_plan_->model_program().graph().workspace();
         std::printf("workspace peak_bytes=%zu reuses=%zu reused_bytes=%zu "
                     "frame_slots=%zu frame_bytes=%zu\n",
@@ -121,10 +129,24 @@ public:
         nn::TrainingStepOptions options;
         options.lr = next.lr;
         options.normalization_units = next.units + 1;
+        options.force_update = true;
         const auto lr0 = session_.current_lr();
         EX_UNWRAP(!session_.train_program_step(*update_plan_, invalid, std::move(options)));
         EX_UNWRAP(!session_.state().accumulation_dirty && session_.current_lr() == lr0 &&
                   session_.step_count() == 0 && session_.optimizer().state_step() == 0);
+        if (!y.valid())
+        {
+            // An entirely masked update has no denominator. Reject it before
+            // touching the session, unlike a masked microbatch inside a group.
+            std::vector<float> mask(next.labels.size(), 0.f);
+            const nn::UpdateProgram::Batch empty{x, next.docs, next.labels, mask, {}};
+            nn::TrainingStepOptions zero;
+            zero.lr = next.lr;
+            zero.force_update = true;
+            EX_UNWRAP(!session_.train_program_step(*update_plan_, empty, zero));
+            EX_UNWRAP(!session_.state().accumulation_dirty && session_.current_lr() == lr0 &&
+                      session_.step_count() == 0 && session_.state().microsteps_in_update == 0);
+        }
         EX_UNWRAP(visits == 1);
         std::puts("captured update");
     }
@@ -144,6 +166,7 @@ public:
         unsigned hooks = 0;
         nn::TrainingStepOptions opts;
         opts.normalization_units = b.units;
+        opts.force_update = true;
         opts.lr = b.lr;
         opts.after_update = [&]() -> exstl::Result<void>
         {
@@ -206,9 +229,34 @@ public:
 
     void update(References* refs = nullptr)
     {
+        const auto& b = batches_[session_.step_count() % 2];
+        // Alternate a three-microbatch window with a short forced update.
+        // Sparse CE includes a fully masked middle window. Dense CE uses
+        // the same column count per microbatch and a distinct target.
+        const auto& first = batches_[1];
+        if (session_.config().grad_accum_steps == 1 || session_.step_count() % 2)
+        {
+            micro(b, b.units, true, refs);
+            return;
+        }
+        auto middle = first;
+        if (!middle.target.size())
+        {
+            std::fill(middle.mask.begin(), middle.mask.end(), 0.f);
+            middle.units = 0;
+        }
+        const auto total = first.units + middle.units + b.units;
+        micro(first, total, false, refs);
+        micro(middle, total, false, refs);
+        micro(b, total, true, refs);
+    }
+
+    void micro(const Batch& b, std::size_t denominator, bool final, References* refs)
+    {
         const auto index = session_.step_count();
-        const Batch& b = batches_[index % 2];
-        const auto key = step_key(index);
+        const auto& schedule = batches_[index % 2];
+        auto key = step_key(index);
+        if (!final) key += session_.state().microsteps_in_update ? "_middle" : "_first";
         auto& engine = session_.engine();
         if (!program_ && !update_plan_) session_.model().set_doc_ids(b.docs);
         auto input = EX_UNWRAP(engine.from_matrix(b.input));
@@ -216,9 +264,10 @@ public:
         if (b.target.size()) target = EX_UNWRAP(engine.from_matrix(b.target));
 
         nn::TrainingStepOptions options;
-        options.normalization_units = b.units;
-        options.force_update = true;
-        options.lr = b.lr;
+        options.normalization_units = denominator;
+        options.force_update = final;
+        options.lr = schedule.lr;
+        options.clip_grad_norm = session_.config().clip_grad_norm;
         if (refs)
         {
             refs->batch(key, b);
@@ -266,10 +315,31 @@ public:
             return session_.train_step(input, std::move(options), step);
         };
         auto report = EX_UNWRAP(execute());
+        if (std::isfinite(synchronous) && session_.config().grad_accum_steps > 1)
+        {
+            dense_loss_sum_ += synchronous * static_cast<float>(b.units);
+            if (final)
+            {
+                synchronous = dense_loss_sum_ * (1.f / static_cast<float>(denominator));
+                dense_loss_sum_ = 0;
+            }
+        }
+        if (!final)
+        {
+            if (refs)
+            {
+                refs->tensor(key + ".logits", logits_copy);
+                refs->tensor(key + ".dlogits", loss_grad);
+            }
+            EX_UNWRAP(!report.parameters_updated && !report.aborted &&
+                      session_.optimizer().state_step() == index && session_.step_count() == index);
+            return;
+        }
         EX_UNWRAP(report.parameters_updated && !report.aborted &&
                   report.optimizer_step == index + 1);
-        EX_UNWRAP(session_.optimizer().state_step() == index + 1 && session_.current_lr() == b.lr);
+        EX_UNWRAP(session_.optimizer().state_step() == index + 1 && session_.current_lr() == schedule.lr);
         EX_UNWRAP(engine.release_idle_pool_blocks());
+        if (report.loss_sum.valid()) EX_UNWRAP(report.loss_units == denominator);
         losses_.submit(report, synchronous);
     }
 
