@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <span>
@@ -116,7 +117,8 @@ bool same_nodes(std::span<const nn::TensorGraph::Node> a, std::span<const nn::Te
         const auto& x = a[i];
         const auto& y = b[i];
         if (x.op != y.op || x.a != y.a || x.b != y.b || x.transpose_a != y.transpose_a ||
-            x.transpose_b != y.transpose_b || x.factor != y.factor || x.fill != y.fill)
+            x.transpose_b != y.transpose_b || x.factor != y.factor || x.fill != y.fill ||
+            x.batch != y.batch || !(x.mask == y.mask))
             return false;
         if (!(x.shape == y.shape)) return false;
     }
@@ -664,6 +666,912 @@ exstl::Result<void> tape_delegation(nn::ComputeEngine& e)
     return {};
 }
 
+// ── A03 共用：固定种子的伪随机、可见域参考、掩码小图 ────────────────────────
+struct Rng
+{
+    std::uint64_t s;
+
+    explicit Rng(std::uint64_t seed) : s(seed | 1u) {}
+    std::uint64_t next()
+    {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return s;
+    }
+    std::size_t pick(std::size_t lo, std::size_t hi)
+    { return lo + static_cast<std::size_t>(next() % (hi - lo + 1)); }
+    Vec values(std::size_t n, double scale)
+    {
+        Vec v(n);
+        for (auto& x : v)
+            x = (static_cast<double>(next() % 20001) / 10000.0 - 1.0) * scale;
+        return v;
+    }
+};
+
+// 可见域（独立参考）：行 r 看见 [lo, hi] ∩ [0, cols-1]；下界先被钳到上界。
+void visible_span(std::size_t r, std::size_t cols, std::size_t query_block, long offset, long lower,
+                  long& lo, long& hi)
+{
+    long h = static_cast<long>(r % query_block) + offset;
+    if (h > static_cast<long>(cols) - 1) h = static_cast<long>(cols) - 1;
+    long l = lower < 0 ? 0 : lower;
+    if (l > h) l = h;
+    lo = l;
+    hi = h;
+}
+
+// 逐元素比较：可见位置必须等于输入，屏蔽位置必须等于填充值。
+bool same_masked(nn::ComputeEngine& e, const nn::Tensor& t, std::size_t rows, std::size_t cols,
+                 std::size_t query_block, long offset, const std::vector<long>& lower, const Vec& x,
+                 double fill)
+{
+    auto got = download(e, t);
+    if (!got || got->size() != x.size() || t.rows() != rows || t.cols() != cols) return false;
+    for (std::size_t r = 0; r < rows; ++r)
+    {
+        long lo = 0, hi = 0;
+        visible_span(r, cols, query_block, offset, lower.empty() ? 0 : lower[r], lo, hi);
+        for (std::size_t c = 0; c < cols; ++c)
+        {
+            const bool visible = static_cast<long>(c) >= lo && static_cast<long>(c) <= hi;
+            const double expect = visible ? x[r * cols + c] : fill;
+            const double got_v = (*got)[r * cols + c];
+            if (std::isinf(expect))
+            {
+                if (!(got_v == expect)) return false;
+                continue;
+            }
+            if (!(std::abs(got_v - expect) < 2e-5)) return false;
+        }
+    }
+    return true;
+}
+
+// 输入 → 可见域掩码（文档下界作为第二个绑定）。输出节点恒为最后一个发射的节点。
+exstl::Result<GraphPtr> build_mask_graph(nn::TensorGraph::Shape shape,
+                                         const nn::TensorGraph::MaskSpec& spec, bool with_docs,
+                                         nn::Scalar fill)
+{
+    nn::TensorGraphRecorder rec;
+    auto x = EX_UNWRAP(rec.input(shape));
+    if (!with_docs) { EX_TRY_CHECK(rec.mask(x, spec, fill)); }
+    else
+    {
+        auto lo = EX_UNWRAP(rec.input({shape.rows, 1}));
+        EX_TRY_CHECK(rec.mask(x, spec, fill, lo));
+    }
+    return rec.seal();
+}
+
+exstl::Result<void> expect_mask(nn::ComputeEngine& e, const GraphPtr& graph,
+                                std::span<const nn::Tensor> binds, std::size_t rows,
+                                std::size_t cols, std::size_t query_block, long offset,
+                                const std::vector<long>& lower, const Vec& x, double fill)
+{
+    EX_TRY(run, nn::execute_graph(*graph, e, binds));
+    const auto id = static_cast<nn::TensorGraph::Index>(graph->node_count() - 1);
+    if (!same_masked(e, run->tensor(id), rows, cols, query_block, offset, lower, x, fill))
+        EX_FAIL("masked value disagrees with the visibility reference");
+    return {};
+}
+
+exstl::Result<void> mask_domain(nn::ComputeEngine& e)
+{
+    const nn::Scalar inf = std::numeric_limits<nn::Scalar>::infinity();
+    const double neg_inf = -std::numeric_limits<double>::infinity();
+    Rng rng(0xA03D0Bull);
+
+    // (a) 单块 + offset 0 与整网格三角掩码逐位一致（旧入口的语义被包含）。
+    {
+        const std::size_t rows = 4;
+        auto xa = EX_UNWRAP(build_mask_graph({rows, rows}, {true, 0, rows, false}, false, -inf));
+        nn::TensorGraphRecorder legacy;
+        auto vx = EX_UNWRAP(legacy.input({rows, rows}));
+        auto vy = EX_UNWRAP(legacy.lower_triangle(vx, -inf));
+        auto old = EX_UNWRAP(legacy.seal());
+        const Vec x = rng.values(rows * rows, 1.5);
+        auto xt = EX_UNWRAP(upload(e, rows, x));
+        auto run_new = EX_UNWRAP(nn::execute_graph(*xa, e, std::array{xt}));
+        auto run_old = EX_UNWRAP(nn::execute_graph(*old, e, std::array{xt}));
+        if (!EX_UNWRAP(same_bits(
+                e, run_new.tensor(static_cast<nn::TensorGraph::Index>(xa->node_count() - 1)),
+                run_old.tensor(vy.id()))))
+            EX_FAIL("[9a] a single-block causal mask must equal the whole-grid triangle");
+    }
+
+    // (b) 多块（batch > 1）：每块只看自己的前缀；整网格三角掩码在这里语义不同。
+    {
+        const std::size_t seq = 3, blocks = 2, rows = seq * blocks;
+        auto blocked = EX_UNWRAP(build_mask_graph({rows, seq}, {true, 0, seq, false}, false, -inf));
+        auto whole = EX_UNWRAP(build_mask_graph({rows, seq}, {true, 0, rows, false}, false, -inf));
+        const Vec x = rng.values(rows * seq, 2.0);
+        auto xt = EX_UNWRAP(upload(e, rows, x));
+        EX_TRY_CHECK(expect_mask(e, blocked, std::array{xt}, rows, seq, seq, 0, {}, x, neg_inf));
+        if (EX_UNWRAP(same_bits(
+                e,
+                EX_UNWRAP(nn::execute_graph(*blocked, e, std::array{xt}))
+                    .tensor(static_cast<nn::TensorGraph::Index>(blocked->node_count() - 1)),
+                EX_UNWRAP(nn::execute_graph(*whole, e, std::array{xt}))
+                    .tensor(static_cast<nn::TensorGraph::Index>(whole->node_count() - 1)))))
+            EX_FAIL("[9b] the whole-grid triangle must not describe a multi-block domain");
+    }
+
+    // (c) offset：允许看见未来 offset 列；(d) 矩形：键多于位置 / 少于位置。
+    {
+        struct Case
+        {
+            std::size_t rows, cols, block;
+            std::int32_t offset;
+        };
+        const Case cases[] = {{3, 5, 3, 1}, {4, 6, 4, 2}, {4, 2, 4, 0}, {6, 4, 3, 3}, {1, 4, 1, 0}};
+        for (const auto& c : cases)
+        {
+            auto graph = EX_UNWRAP(
+                build_mask_graph({c.rows, c.cols}, {true, c.offset, c.block, false}, false, -inf));
+            const Vec x = rng.values(c.rows * c.cols, 1.25);
+            auto xt = EX_UNWRAP(upload(e, c.rows, x));
+            EX_TRY_CHECK(expect_mask(e, graph, std::array{xt}, c.rows, c.cols, c.block, c.offset,
+                                     {}, x, neg_inf));
+        }
+    }
+
+    // (e) 文档边界：可见域 = [本文档起点, 查询位置]（因果上界仍在）。
+    {
+        const std::size_t seq = 5, rows = seq;
+        const std::vector<std::size_t> docs{2, 2, 2, 5, 5};
+        auto host = EX_UNWRAP(nn::visibility_lower_bounds(rows, seq, seq, docs));
+        const std::vector<long> lower(host.begin(), host.end());
+        const std::vector<nn::Scalar> packed(host.begin(), host.end());
+        auto bounds = EX_UNWRAP(nn::upload_span(e, rows, 1, nn::Precision::F32, packed));
+        auto graph = EX_UNWRAP(build_mask_graph({rows, seq}, {true, 0, seq, true}, true, -inf));
+        const Vec x = rng.values(rows * seq, 1.0);
+        auto xt = EX_UNWRAP(upload(e, rows, x));
+        EX_TRY_CHECK(
+            expect_mask(e, graph, std::array{xt, bounds}, rows, seq, seq, 0, lower, x, neg_inf));
+        if (!(lower[0] == 0 && lower[2] == 0 && lower[3] == 3 && lower[4] == 3))
+            EX_FAIL("[9e] document starts");
+
+        // 同一个下界配 offset：下界之外还放宽上界，两者正交。
+        auto wider = EX_UNWRAP(build_mask_graph({rows, seq}, {true, 2, seq, true}, true, -inf));
+        EX_TRY_CHECK(
+            expect_mask(e, wider, std::array{xt, bounds}, rows, seq, seq, 2, lower, x, neg_inf));
+    }
+
+    // (f) 敌意下界（越过上界/越界）：钳位后每行**至少留一列**，不会整行填 -inf。
+    {
+        const std::size_t seq = 4, rows = 4;
+        const std::vector<nn::Scalar> packed{9, 9, -3, 9};
+        auto bounds = EX_UNWRAP(nn::upload_span(e, rows, 1, nn::Precision::F32, packed));
+        auto graph = EX_UNWRAP(build_mask_graph({rows, seq}, {true, 0, seq, true}, true, -inf));
+        const Vec x = rng.values(rows * seq, 1.0);
+        auto xt = EX_UNWRAP(upload(e, rows, x));
+        const std::vector<long> lower{9, 9, -3, 9};
+        EX_TRY_CHECK(
+            expect_mask(e, graph, std::array{xt, bounds}, rows, seq, seq, 0, lower, x, neg_inf));
+        // 每行可见数 ≥ 1：逐行统计有限元素。
+        auto run = EX_UNWRAP(nn::execute_graph(*graph, e, std::array{xt, bounds}));
+        auto out = EX_UNWRAP(
+            download(e, run.tensor(static_cast<nn::TensorGraph::Index>(graph->node_count() - 1))));
+        for (std::size_t r = 0; r < rows; ++r)
+        {
+            std::size_t visible = 0;
+            for (std::size_t c = 0; c < seq; ++c)
+                if (out[r * seq + c] == out[r * seq + c]) ++visible;
+            if (visible == 0) EX_FAIL("[9f] a visibility band must never be empty");
+        }
+    }
+
+    // (g) 声明层/结构层拒绝：非法文档边界在进入计算前被拒；几何非法在发射前被拒。
+    {
+        const std::vector<std::size_t> unsorted{0, 2, 1};
+        if (nn::visibility_lower_bounds(3, 3, 3, unsorted))
+            EX_FAIL("[9g] non-monotonic documents accepted");
+        const std::vector<std::size_t> short_ids{0, 0};
+        if (nn::visibility_lower_bounds(3, 3, 3, short_ids)) EX_FAIL("[9g] short id list accepted");
+        const std::vector<std::size_t> ok{0, 0, 1};
+        if (nn::visibility_lower_bounds(4, 3, 3, ok)) EX_FAIL("[9g] partial row blocks accepted");
+
+        nn::TensorGraphRecorder rec;
+        auto x = EX_UNWRAP(rec.input({4, 4}));
+        auto lo = EX_UNWRAP(rec.input({4, 1}));
+        auto wide = EX_UNWRAP(rec.input({4, 2}));
+        const auto before = rec.emissions();
+        if (rec.mask(x, {true, -1, 4, false}, -inf)) EX_FAIL("[9g] negative offset accepted");
+        if (rec.mask(x, {true, 0, 0, false}, -inf)) EX_FAIL("[9g] zero query block accepted");
+        if (rec.mask(x, {true, 0, 5, false}, -inf)) EX_FAIL("[9g] oversized query block accepted");
+        if (rec.mask(x, {true, 0, 4, true}, -inf))
+            EX_FAIL("[9g] documents without bounds accepted");
+        if (rec.mask(x, {true, 0, 4, false}, -inf, lo)) EX_FAIL("[9g] stray bounds accepted");
+        if (rec.mask(x, {true, 0, 4, true}, std::numeric_limits<nn::Scalar>::quiet_NaN(), lo))
+            EX_FAIL("[9g] NaN fill accepted");
+        nn::TensorGraph::MaskSpec bad_docs{true, 0, 4, true};
+        if (rec.mask(x, bad_docs, -inf, wide)) EX_FAIL("[9g] non-column bounds accepted");
+        if (rec.emissions() != before) EX_FAIL("[9g] a rejected mask emitted a node");
+    }
+
+    // (h) 掩码的拉回 = 同一可见域、填充 0；可见值与存储版本在求导前后不变。
+    {
+        const std::size_t seq = 4, rows = 4;
+        const std::vector<std::size_t> docs{0, 0, 3, 3};
+        auto host = EX_UNWRAP(nn::visibility_lower_bounds(rows, seq, seq, docs));
+        const std::vector<nn::Scalar> packed(host.begin(), host.end());
+        auto bounds = EX_UNWRAP(nn::upload_span(e, rows, 1, nn::Precision::F32, packed));
+        const std::vector<long> lower(host.begin(), host.end());
+
+        nn::TensorGraphRecorder rec;
+        auto x = EX_UNWRAP(rec.input({rows, seq}));
+        auto bl = EX_UNWRAP(rec.input({rows, 1}));
+        auto y = EX_UNWRAP(rec.mask(x, {true, 0, seq, true}, -inf, bl));
+        auto graph = EX_UNWRAP(rec.seal());
+
+        Vec xv = rng.values(rows * seq, 1.5);
+        const Vec gv = rng.values(rows * seq, 1.0);
+        auto xt = EX_UNWRAP(upload(e, rows, xv));
+        auto seed = EX_UNWRAP(upload(e, rows, gv));
+        const auto x_epoch = xt.write_epoch();
+        const Vec stored = EX_UNWRAP(download(e, xt)); // f32 口径（与上传值比较）
+        auto run = EX_UNWRAP(nn::execute_graph(*graph, e, std::array{xt, bounds}));
+        const auto y_epoch = run.tensor(y.id()).write_epoch();
+
+        // 拉回读的就是运行时下界（文档模式）：纯因果掩码则一个保存值都不需要。
+        nn::TensorGraphRecorder pure;
+        auto px = EX_UNWRAP(pure.input({rows, seq}));
+        auto py = EX_UNWRAP(pure.mask(px, {true, 0, seq, false}, -inf));
+        auto pgraph = EX_UNWRAP(pure.seal());
+        auto pderiv = EX_UNWRAP(nn::TensorGraphDerivative::build(*pgraph, py, std::array{px}));
+        if (!pderiv.saved().empty())
+            EX_FAIL("[9h] a causal-only mask pullback must not save a forward value");
+
+        auto deriv = EX_UNWRAP(nn::TensorGraphDerivative::build(*graph, y, std::array{x}));
+        if (deriv.saved().size() != 1 || !(deriv.saved()[0] == bl))
+            EX_FAIL("[9h] a document mask pullback rereads exactly the runtime lower bounds");
+        auto grads = EX_UNWRAP(deriv.run(e, run, seed));
+        // 独立参考：可见位置取上游，屏蔽位置是 0（掩码是线性的，中心差分与此同值）。
+        Vec expect(rows * seq, 0.0);
+        for (std::size_t r = 0; r < rows; ++r)
+        {
+            long a = 0, b = 0;
+            visible_span(r, seq, seq, 0, lower[r], a, b);
+            for (long c = a; c <= b; ++c)
+                expect[r * seq + static_cast<std::size_t>(c)] =
+                    gv[r * seq + static_cast<std::size_t>(c)];
+        }
+        auto got = EX_UNWRAP(download(e, (grads)[0]));
+        for (std::size_t i = 0; i < expect.size(); ++i)
+            if (!(std::abs(got[i] - expect[i]) < 2e-5))
+                EX_FAIL("[9h] a masked position must receive no gradient");
+        // 线性泛函的中心差分（h=1e-5）确认参考本身没写反。
+        auto objective = [&]()
+        {
+            double total = 0.0;
+            for (std::size_t r = 0; r < rows; ++r)
+            {
+                long a = 0, b = 0;
+                visible_span(r, seq, seq, 0, lower[r], a, b);
+                for (long c = a; c <= b; ++c)
+                    total += xv[r * seq + static_cast<std::size_t>(c)] *
+                             gv[r * seq + static_cast<std::size_t>(c)];
+            }
+            return total;
+        };
+        if (!check_gradient(e, (grads)[0], xv, objective)) EX_FAIL("[9h] mask pullback by FD");
+
+        // 可见值 + 存储版本在求导前后不变（被读的绑定不得被反向改写）。
+        if (xt.write_epoch() != x_epoch) EX_FAIL("[9h] the backward wrote its binding");
+        if (run.tensor(y.id()).write_epoch() != y_epoch)
+            EX_FAIL("[9h] the visible masked value changed version");
+        auto after = EX_UNWRAP(download(e, xt));
+        for (std::size_t i = 0; i < stored.size(); ++i)
+            if (after[i] != stored[i]) EX_FAIL("[9h] the binding value changed");
+    }
+    return {};
+}
+
+// ── 词表投影（A03 表达式 1）：Z = W @ H，带标签与掩码的稀疏 CE ──────────────
+// 独立 double 参考：逐位置算 softmax、按有效单位取均值，梯度按定义求和。
+struct ProjectionRef
+{
+    Vec z; // (vocab, positions)
+    Vec dlogits; // (vocab, positions)：CE 的均值种子
+    Vec dw, dh, dw2; // 各自形状按行主序
+    double loss_mean = 0.0;
+    std::size_t units = 0;
+};
+
+ProjectionRef projection_reference(const Vec& w, const Vec& h, const Vec& w2, std::size_t vocab,
+                                   std::size_t hidden, std::size_t pos,
+                                   const std::vector<std::size_t>& labels,
+                                   const std::vector<double>& mask, bool second_consumer)
+{
+    ProjectionRef r;
+    r.z.assign(vocab * pos, 0.0);
+    r.dlogits.assign(vocab * pos, 0.0);
+    for (std::size_t t = 0; t < pos; ++t)
+        for (std::size_t c = 0; c < vocab; ++c)
+        {
+            double acc = 0.0;
+            for (std::size_t k = 0; k < hidden; ++k)
+                acc += w[c * hidden + k] * h[k * pos + t];
+            r.z[c * pos + t] = acc;
+        }
+    // 第二个消费者：Y = Z + Z·W2（Z 被消费两次，形状不变）。
+    Vec dy(vocab * pos, 0.0);
+    for (std::size_t t = 0; t < pos; ++t)
+    {
+        if (mask[t] < 0.5) continue;
+        ++r.units;
+        std::vector<double> row(vocab);
+        double m = -std::numeric_limits<double>::infinity();
+        for (std::size_t c = 0; c < vocab; ++c)
+        {
+            double y = r.z[c * pos + t];
+            if (second_consumer)
+                for (std::size_t j = 0; j < pos; ++j)
+                    y += r.z[c * pos + j] * w2[j * pos + t];
+            row[c] = y;
+            m = std::max(m, y);
+        }
+        double total = 0.0;
+        for (double v : row)
+            total += std::exp(v - m);
+        const double lse = m + std::log(total);
+        // 损失用 Y 的值：与 forward 的 (vocab,pos) logits 一致。
+        double target = row[labels[t]];
+        r.loss_mean += lse - target;
+        for (std::size_t c = 0; c < vocab; ++c)
+            dy[c * pos + t] = std::exp(row[c] - lse) - (c == labels[t] ? 1.0 : 0.0);
+    }
+    if (r.units)
+    {
+        r.loss_mean /= static_cast<double>(r.units);
+        for (auto& v : dy)
+            v /= static_cast<double>(r.units);
+    }
+    else r.loss_mean = 0.0;
+    // dZ = dY + dY·W2ᵀ（第二个消费者的链式贡献）
+    r.dlogits = dy;
+    if (second_consumer)
+    {
+        r.dw2.assign(pos * pos, 0.0);
+        for (std::size_t c = 0; c < vocab; ++c)
+            for (std::size_t j = 0; j < pos; ++j)
+            {
+                double acc = 0.0;
+                for (std::size_t t = 0; t < pos; ++t)
+                    acc += dy[c * pos + t] * w2[j * pos + t];
+                r.dlogits[c * pos + j] += acc;
+                for (std::size_t t = 0; t < pos; ++t)
+                    r.dw2[j * pos + t] += r.z[c * pos + j] * dy[c * pos + t];
+            }
+    }
+    r.dw.assign(vocab * hidden, 0.0);
+    r.dh.assign(hidden * pos, 0.0);
+    for (std::size_t c = 0; c < vocab; ++c)
+        for (std::size_t k = 0; k < hidden; ++k)
+        {
+            double acc = 0.0;
+            for (std::size_t t = 0; t < pos; ++t)
+                acc += r.dlogits[c * pos + t] * h[k * pos + t];
+            r.dw[c * hidden + k] = acc;
+        }
+    for (std::size_t k = 0; k < hidden; ++k)
+        for (std::size_t t = 0; t < pos; ++t)
+        {
+            double acc = 0.0;
+            for (std::size_t c = 0; c < vocab; ++c)
+                acc += w[c * hidden + k] * r.dlogits[c * pos + t];
+            r.dh[k * pos + t] = acc;
+        }
+    return r;
+}
+
+bool close_enough(const Vec& got, const Vec& want, double tol, const char* what)
+{
+    if (got.size() != want.size())
+    {
+        std::fprintf(stderr, "%s: size %zu vs %zu\n", what, got.size(), want.size());
+        return false;
+    }
+    for (std::size_t i = 0; i < want.size(); ++i)
+        if (!(std::abs(got[i] - want[i]) <= tol * std::max(1.0, std::abs(want[i]))))
+        {
+            std::fprintf(stderr, "%s[%zu]: got %.9g want %.9g\n", what, i, got[i], want[i]);
+            return false;
+        }
+    return true;
+}
+
+exstl::Result<void> vocab_projection(nn::ComputeEngine& e)
+{
+    Rng rng(0x5A03C1ull);
+    const std::size_t vocabs[] = {3, 5, 13};
+    const std::size_t hiddens[] = {2, 4, 7};
+    const std::size_t positions[] = {1, 2, 4, 9};
+    std::size_t combos = 0;
+    for (const auto vocab : vocabs)
+        for (const auto hidden : hiddens)
+            for (const auto pos : positions)
+            {
+                // 数据：固定种子、非标准形状、掩码带洞（首尾各留至少一个有效位置）。
+                const Vec w = rng.values(vocab * hidden, 1.0);
+                const Vec h = rng.values(hidden * pos, 1.0);
+                const Vec w2 = rng.values(pos * pos, 0.5);
+                std::vector<std::size_t> labels(pos);
+                std::vector<double> mask_f(pos);
+                std::vector<nn::Scalar> mask(pos);
+                for (std::size_t t = 0; t < pos; ++t)
+                {
+                    labels[t] = rng.pick(0, vocab - 1);
+                    mask[t] = (rng.next() % 3 == 0) ? nn::Scalar{0} : nn::Scalar{1};
+                    mask_f[t] = static_cast<double>(mask[t]);
+                }
+                mask[0] = nn::Scalar{1};
+                mask_f[0] = 1.0;
+                if (pos > 1)
+                {
+                    mask[pos - 1] = nn::Scalar{0}; // 尾位置无效：均值只按有效单位
+                    mask_f[pos - 1] = 0.0;
+                }
+
+                for (int variant = 0; variant < 3; ++variant)
+                {
+                    // variant 0 = 显式取回 Z；1 = 另一个消费者读 Z（两条 Z 都保持可见与版本）；
+                    // 2 = Z 仅供损失（同一结构，看的是保存集与可见性断言）。
+                    const bool second = variant == 1;
+                    const auto ref =
+                        projection_reference(w, h, w2, vocab, hidden, pos, labels, mask_f, second);
+                    nn::TensorGraphRecorder rec;
+                    auto wv = EX_UNWRAP(rec.input({vocab, hidden}));
+                    auto hv = EX_UNWRAP(rec.input({hidden, pos}));
+                    auto z = EX_UNWRAP(rec.matmul(wv, hv));
+                    if (!second)
+                    {
+                        auto graph = EX_UNWRAP(rec.seal());
+                        auto wt = EX_UNWRAP(upload(e, vocab, w));
+                        auto ht = EX_UNWRAP(upload(e, hidden, h));
+                        auto run = EX_UNWRAP(nn::execute_graph(*graph, e, std::array{wt, ht}));
+                        const auto zt = run.tensor(z.id());
+                        if (zt.rows() != vocab || zt.cols() != pos)
+                            EX_FAIL("[10] the projection shape disagrees with its declaration");
+                        // 所有形状先跑物化参考：Z 与 double 参考逐元素一致。
+                        const Vec z_stored = EX_UNWRAP(download(e, zt));
+                        if (!close_enough(z_stored, ref.z, 2e-5, "[10] Z"))
+                            EX_FAIL("[10] the materialised projection disagrees with reference");
+
+                        nn::CrossEntropyLoss loss;
+                        std::size_t valid = 0;
+                        auto total = EX_UNWRAP(loss.forward_sparse_sum(
+                            e, zt, std::span<const std::size_t>(labels),
+                            std::span<const nn::Scalar>(mask), vocab, valid));
+                        auto seed = EX_UNWRAP(loss.backward());
+                        if (valid != ref.units) EX_FAIL("[10] valid units");
+                        auto total_v = EX_UNWRAP(download(e, total));
+                        const double mean = valid ? -total_v[0] / static_cast<double>(valid) : 0.0;
+                        if (!(std::abs(mean - ref.loss_mean) < 2e-5))
+                        {
+                            std::fprintf(stderr, "[10] loss mean %.9g want %.9g\n", mean,
+                                         ref.loss_mean);
+                            EX_FAIL("[10] loss disagrees with reference");
+                        }
+                        const auto epoch = zt.write_epoch();
+                        auto deriv = EX_UNWRAP(
+                            nn::TensorGraphDerivative::build(*graph, z, std::array{wv, hv}));
+                        const auto saved = deriv.saved();
+                        // Z 只供损失时它既不进保存集也不在反向里被读。
+                        for (const auto& item : saved)
+                            if (item == z) EX_FAIL("[10] a loss-only value was saved");
+                        auto grads = EX_UNWRAP(deriv.run(e, run, seed));
+                        if (!close_enough(EX_UNWRAP(download(e, (grads)[0])), ref.dw, 3e-4,
+                                          "[10] dW") ||
+                            !close_enough(EX_UNWRAP(download(e, (grads)[1])), ref.dh, 3e-4,
+                                          "[10] dH"))
+                            EX_FAIL("[10] projection gradients disagree with reference");
+                        // 可见值 + 存储版本在求导前后不变。
+                        if (zt.write_epoch() != epoch) EX_FAIL("[10] backward wrote the logits");
+                        if (!close_enough(EX_UNWRAP(download(e, zt)), z_stored, 0.0,
+                                          "[10] Z after"))
+                            EX_FAIL("[10] a visible projection changed value");
+
+                        // 只请求一侧（部分梯度）：dW 仍与完整参考一致，未请求的一侧代价不变。
+                        auto only_w =
+                            EX_UNWRAP(nn::TensorGraphDerivative::build(*graph, z, std::array{wv}));
+                        if (only_w.saved().size() != 1 || !(only_w.saved()[0] == hv))
+                            EX_FAIL("[10] a partial request must save only the other operand");
+                        auto gw_only = EX_UNWRAP(only_w.run(e, run, seed));
+                        if (!close_enough(EX_UNWRAP(download(e, (gw_only)[0])), ref.dw, 3e-4,
+                                          "[10] partial dW"))
+                            EX_FAIL("[10] a partial request changed the gradient");
+                        continue;
+                    }
+                    auto w2v = EX_UNWRAP(rec.input({pos, pos}));
+                    auto mixed = EX_UNWRAP(rec.matmul(z, w2v));
+                    auto y = EX_UNWRAP(rec.add(z, mixed));
+                    auto graph = EX_UNWRAP(rec.seal());
+                    auto wt = EX_UNWRAP(upload(e, vocab, w));
+                    auto ht = EX_UNWRAP(upload(e, hidden, h));
+                    auto w2t = EX_UNWRAP(upload(e, pos, w2));
+                    auto run = EX_UNWRAP(nn::execute_graph(*graph, e, std::array{wt, ht, w2t}));
+                    const auto zt = run.tensor(z.id());
+                    const auto yt = run.tensor(y.id());
+                    const Vec z_stored = EX_UNWRAP(download(e, zt));
+                    if (!close_enough(z_stored, ref.z, 2e-5, "[10] Z (shared)"))
+                        EX_FAIL("[10] the shared projection disagrees with reference");
+
+                    nn::CrossEntropyLoss loss;
+                    std::size_t valid = 0;
+                    auto total = EX_UNWRAP(
+                        loss.forward_sparse_sum(e, yt, std::span<const std::size_t>(labels),
+                                                std::span<const nn::Scalar>(mask), vocab, valid));
+                    auto seed = EX_UNWRAP(loss.backward());
+                    if (valid != ref.units) EX_FAIL("[10] valid units (shared)");
+                    auto total_v = EX_UNWRAP(download(e, total));
+                    const double mean = valid ? -total_v[0] / static_cast<double>(valid) : 0.0;
+                    if (!(std::abs(mean - ref.loss_mean) < 2e-5))
+                        EX_FAIL("[10] loss disagrees with reference (shared)");
+
+                    const auto z_epoch = zt.write_epoch();
+                    const auto y_epoch = yt.write_epoch();
+                    auto deriv = EX_UNWRAP(
+                        nn::TensorGraphDerivative::build(*graph, y, std::array{wv, hv, w2v}));
+                    // Z 被第二个消费者读了 ⇒ 它必须进保存集（反向要用它的值）。
+                    const auto saved = deriv.saved();
+                    bool z_saved = false;
+                    for (const auto& item : saved)
+                        if (item == z) z_saved = true;
+                    if (!z_saved) EX_FAIL("[10] a shared value must be saved for its consumers");
+                    auto grads = EX_UNWRAP(deriv.run(e, run, seed));
+                    if (!close_enough(EX_UNWRAP(download(e, (grads)[0])), ref.dw, 3e-4,
+                                      "[10] dW (shared)") ||
+                        !close_enough(EX_UNWRAP(download(e, (grads)[1])), ref.dh, 3e-4,
+                                      "[10] dH (shared)") ||
+                        !close_enough(EX_UNWRAP(download(e, (grads)[2])), ref.dw2, 3e-4,
+                                      "[10] dW2"))
+                        EX_FAIL("[10] a second consumer's contribution is missing");
+                    if (zt.write_epoch() != z_epoch || yt.write_epoch() != y_epoch)
+                        EX_FAIL("[10] the shared value changed version");
+                    if (!close_enough(EX_UNWRAP(download(e, zt)), z_stored, 0.0,
+                                      "[10] Z (shared) after"))
+                        EX_FAIL("[10] the shared value changed");
+                }
+                ++combos;
+            }
+    if (combos != 36) EX_FAIL("[10] expected 36 shape combinations");
+    return {};
+}
+
+// ── 注意力（A03 表达式 2）：S = scale(Q·Kᵀ) → 可见域 → 行 softmax → 乘 V ────
+// 这是**声明**：全部由图算子组合出来，反向由通用拉回规则导出（没有手写注意力反向）。
+struct AttnDecl
+{
+    std::size_t seq = 0; // 查询块长度
+    std::size_t keys = 0; // 键数（可 != seq：矩形网格）
+    std::size_t dk = 0; // 每头宽度
+    std::size_t bh = 0; // batch × heads（块数）
+    double scale = 1.0;
+    std::int32_t offset = 0;
+    bool documents = false;
+};
+
+struct AttnGraph
+{
+    GraphPtr graph;
+    GraphValue q, k, v, scores, masked, probs, out, bounds;
+};
+
+exstl::Result<AttnGraph> declare_attention(const AttnDecl& d)
+{
+    const nn::Scalar inf = -std::numeric_limits<nn::Scalar>::infinity();
+    nn::TensorGraphRecorder rec;
+    AttnGraph g;
+    g.q = EX_UNWRAP(rec.input({d.bh * d.dk, d.seq}));
+    g.k = EX_UNWRAP(rec.input({d.bh * d.dk, d.keys}));
+    g.v = EX_UNWRAP(rec.input({d.bh * d.keys, d.dk}));
+    const auto bh = static_cast<std::uint32_t>(d.bh);
+    g.scores = EX_UNWRAP(rec.matmul(g.q, g.k, /*transpose_a=*/true, /*transpose_b=*/false, bh));
+    auto scaled = EX_UNWRAP(rec.scale(g.scores, static_cast<nn::Scalar>(d.scale)));
+    const nn::TensorGraph::MaskSpec spec{true, d.offset, d.seq, d.documents};
+    if (d.documents)
+    {
+        g.bounds = EX_UNWRAP(rec.input({d.bh * d.seq, 1}));
+        g.masked = EX_UNWRAP(rec.mask(scaled, spec, inf, g.bounds));
+    }
+    else g.masked = EX_UNWRAP(rec.mask(scaled, spec, inf));
+    g.probs = EX_UNWRAP(rec.softmax_rows(g.masked));
+    g.out = EX_UNWRAP(rec.matmul(g.probs, g.v, false, false, bh));
+    g.graph = EX_UNWRAP(rec.seal());
+    return g;
+}
+
+// 独立 double 参考：每个合法键只进一次分母、先减可见最大值、按可见域加权求和。
+struct AttnRef
+{
+    Vec out; // (bh*seq, dk)
+    Vec probs; // (bh*seq, keys)
+    Vec dq; // (bh*dk, seq)
+    Vec dk; // (bh*dk, keys)
+    Vec dv; // (bh*keys, dk)
+};
+
+AttnRef attention_reference(const AttnDecl& d, const Vec& q, const Vec& k, const Vec& v,
+                            const Vec& seed, const std::vector<long>& lower)
+{
+    AttnRef r;
+    r.out.assign(d.bh * d.seq * d.dk, 0.0);
+    r.probs.assign(d.bh * d.seq * d.keys, 0.0);
+    r.dq.assign(d.bh * d.dk * d.seq, 0.0);
+    r.dk.assign(d.bh * d.dk * d.keys, 0.0);
+    r.dv.assign(d.bh * d.keys * d.dk, 0.0);
+    std::vector<double> s(d.keys), p(d.keys), dp(d.keys), ds(d.keys);
+    for (std::size_t b = 0; b < d.bh; ++b)
+        for (std::size_t i = 0; i < d.seq; ++i)
+        {
+            const std::size_t row = b * d.seq + i;
+            long lo = 0, hi = 0;
+            visible_span(row, d.keys, d.seq, d.offset, lower.empty() ? 0 : lower[row], lo, hi);
+            double m = -std::numeric_limits<double>::infinity();
+            for (long j = lo; j <= hi; ++j)
+            {
+                double acc = 0.0;
+                for (std::size_t c = 0; c < d.dk; ++c)
+                    acc += q[(b * d.dk + c) * d.seq + i] *
+                           k[(b * d.dk + c) * d.keys + static_cast<std::size_t>(j)];
+                s[static_cast<std::size_t>(j)] = d.scale * acc;
+                m = std::max(m, s[static_cast<std::size_t>(j)]);
+            }
+            double denom = 0.0;
+            for (long j = lo; j <= hi; ++j)
+            {
+                p[static_cast<std::size_t>(j)] = std::exp(s[static_cast<std::size_t>(j)] - m);
+                denom += p[static_cast<std::size_t>(j)];
+            }
+            for (long j = lo; j <= hi; ++j)
+            {
+                const auto jj = static_cast<std::size_t>(j);
+                p[jj] /= denom;
+                r.probs[row * d.keys + jj] = p[jj];
+            }
+            for (std::size_t c = 0; c < d.dk; ++c)
+            {
+                double acc = 0.0;
+                for (long j = lo; j <= hi; ++j)
+                    acc += p[static_cast<std::size_t>(j)] *
+                           v[(b * d.keys + static_cast<std::size_t>(j)) * d.dk + c];
+                r.out[row * d.dk + c] = acc;
+            }
+            // 反向：上游种子由测试提供，经同一可见域回到 Q/K/V。
+            double dot = 0.0;
+            for (long j = lo; j <= hi; ++j)
+            {
+                const auto jj = static_cast<std::size_t>(j);
+                double acc = 0.0;
+                for (std::size_t c = 0; c < d.dk; ++c)
+                    acc += v[(b * d.keys + jj) * d.dk + c] * seed[row * d.dk + c];
+                dp[jj] = acc;
+                dot += p[jj] * acc;
+                for (std::size_t c = 0; c < d.dk; ++c)
+                    r.dv[(b * d.keys + jj) * d.dk + c] += p[jj] * seed[row * d.dk + c];
+            }
+            for (long j = lo; j <= hi; ++j)
+            {
+                const auto jj = static_cast<std::size_t>(j);
+                ds[jj] = p[jj] * (dp[jj] - dot);
+                for (std::size_t c = 0; c < d.dk; ++c)
+                {
+                    r.dq[(b * d.dk + c) * d.seq + i] +=
+                        d.scale * ds[jj] * k[(b * d.dk + c) * d.keys + jj];
+                    r.dk[(b * d.dk + c) * d.keys + jj] +=
+                        d.scale * ds[jj] * q[(b * d.dk + c) * d.seq + i];
+                }
+            }
+        }
+    return r;
+}
+
+exstl::Result<void> attention(nn::ComputeEngine& e)
+{
+    Rng rng(0x5A77E7ull);
+
+    // 形状集：多块（batch>1）、偏移、文档、矩形（键多/键少）、极短。
+    struct Case
+    {
+        const char* name;
+        AttnDecl decl;
+        bool docs;
+    };
+    const Case cases[] = {
+        {"square multi-block", {4, 4, 3, 2, 0.5773502691896258, 0, false}, false},
+        {"offset", {3, 3, 2, 1, 0.7071067811865476, 1, false}, false},
+        {"documents", {4, 4, 2, 2, 0.7071067811865476, 0, true}, true},
+        {"keys beyond reach", {3, 5, 3, 2, 0.5773502691896258, 0, false}, false},
+        {"keys shorter", {4, 2, 2, 3, 0.7071067811865476, 0, false}, false},
+        {"length one", {1, 1, 1, 1, 1.0, 0, false}, false},
+        {"one row many keys", {1, 3, 1, 3, 1.0, 0, false}, false},
+        {"offset rectangle", {2, 4, 3, 2, 0.5773502691896258, 2, false}, false},
+    };
+
+    for (const auto& c : cases)
+    {
+        const auto& d = c.decl;
+        Vec q = rng.values(d.bh * d.dk * d.seq, 1.0);
+        Vec k = rng.values(d.bh * d.dk * d.keys, 1.0);
+        Vec v = rng.values(d.bh * d.keys * d.dk, 1.0);
+        const Vec seed = rng.values(d.bh * d.seq * d.dk, 1.0);
+        std::vector<long> lower;
+        if (c.docs)
+        {
+            // 文档划分（固定种子：把位置切成连续的几段）。
+            std::vector<std::size_t> ids(d.seq, 0);
+            std::size_t next = 1;
+            for (std::size_t i = 1; i < d.seq; ++i)
+                ids[i] = (rng.next() % 2 == 0) ? ids[i - 1] : next++;
+            // 行块覆盖：bounds 逐 (块,位置) 展开。
+            auto host = EX_UNWRAP(nn::visibility_lower_bounds(d.bh * d.seq, d.keys, d.seq, ids));
+            lower.assign(host.begin(), host.end());
+        }
+        const auto ref = attention_reference(d, q, k, v, seed, lower);
+        auto g = EX_UNWRAP(declare_attention(d));
+
+        auto qt = EX_UNWRAP(upload(e, d.bh * d.dk, q));
+        auto kt = EX_UNWRAP(upload(e, d.bh * d.dk, k));
+        auto vt = EX_UNWRAP(upload(e, d.bh * d.keys, v));
+        auto seed_t = EX_UNWRAP(upload(e, d.bh * d.seq, seed));
+        std::vector<nn::Tensor> binds{qt, kt, vt};
+        std::vector<nn::Scalar> lower_packed;
+        if (c.docs)
+        {
+            lower_packed.assign(lower.begin(), lower.end());
+            binds.push_back(
+                EX_UNWRAP(nn::upload_span(e, d.bh * d.seq, 1, nn::Precision::F32, lower_packed)));
+        }
+        auto run = EX_UNWRAP(nn::execute_graph(*g.graph, e, binds));
+        // 前向：O 与 P 逐元素对拍；被屏蔽位置的概率必须是精确 0。
+        if (!close_enough(EX_UNWRAP(download(e, run.tensor(g.out.id()))), ref.out, 3e-4, "[11] O"))
+            EX_FAIL("[11] the attention output disagrees with reference");
+        const Vec probs = EX_UNWRAP(download(e, run.tensor(g.probs.id())));
+        if (!close_enough(probs, ref.probs, 2e-5, "[11] P"))
+            EX_FAIL("[11] the row distribution disagrees with reference");
+        for (std::size_t r = 0; r < d.bh * d.seq; ++r)
+            for (std::size_t j = 0; j < d.keys; ++j)
+                if (ref.probs[r * d.keys + j] == 0.0 && probs[r * d.keys + j] != 0.0)
+                    EX_FAIL("[11] an invisible key must receive exactly zero probability");
+        for (double value : probs)
+            if (!std::isfinite(value)) EX_FAIL("[11] a probability is not finite");
+
+        // 可见系数与 P 的存储版本在求导前后不变。
+        const auto p_epoch = run.tensor(g.probs.id()).write_epoch();
+        const std::array<GraphValue, 3> targets{g.q, g.k, g.v};
+        auto deriv = EX_UNWRAP(nn::TensorGraphDerivative::build(*g.graph, g.out, targets));
+        auto grads = EX_UNWRAP(deriv.run(e, run, seed_t));
+        if (!close_enough(EX_UNWRAP(download(e, (grads)[0])), ref.dq, 3e-4, "[11] dQ") ||
+            !close_enough(EX_UNWRAP(download(e, (grads)[1])), ref.dk, 3e-4, "[11] dK") ||
+            !close_enough(EX_UNWRAP(download(e, (grads)[2])), ref.dv, 3e-4, "[11] dV"))
+            EX_FAIL("[11] attention gradients disagree with reference");
+        if (run.tensor(g.probs.id()).write_epoch() != p_epoch)
+            EX_FAIL("[11] the backward wrote the visible row distribution");
+
+        // 中心差分抽查**参考本身**（double、h=1e-5）：参考的前向 vs 参考的反向。
+        // 图的 O 已与参考逐元素对拍、图的反向也已与参考对拍 ⇒ 这条链把"参考的导数
+        // 规则写反"也排除掉（f32 前向做差分只会被自身的舍入噪声淹没）。
+        {
+            constexpr double h = 1e-5;
+            const auto ref_objective = [&](const Vec& qq, const Vec& kk2, const Vec& vv) -> double
+            {
+                const auto r2 = attention_reference(d, qq, kk2, vv, seed, lower);
+                double total = 0.0;
+                for (std::size_t i = 0; i < seed.size(); ++i)
+                    total += seed[i] * r2.out[i];
+                return total;
+            };
+            const auto probe = [&](const Vec& base, std::size_t index, const nn::Tensor& got,
+                                   const Vec& want, const char* what, int which)
+            {
+                auto actual = download(e, got);
+                if (!actual) return false;
+                const double saved = base[index];
+                Vec up_v = base, down_v = base;
+                up_v[index] = saved + h;
+                down_v[index] = saved - h;
+                const double up = which == 0   ? ref_objective(up_v, k, v)
+                                  : which == 1 ? ref_objective(q, up_v, v)
+                                               : ref_objective(q, k, up_v);
+                const double down = which == 0   ? ref_objective(down_v, k, v)
+                                    : which == 1 ? ref_objective(q, down_v, v)
+                                                 : ref_objective(q, k, down_v);
+                const double fd = (up - down) / (2 * h);
+                if (!(std::abs(fd - want[index]) < 2e-5))
+                {
+                    std::fprintf(stderr, "[11] reference %s[%zu] analytic %.9g fd %.9g (%s)\n",
+                                 what, index, want[index], fd, c.name);
+                    return false;
+                }
+                if (!(std::abs((*actual)[index] - fd) < 3e-4))
+                {
+                    std::fprintf(stderr, "[11] %s[%zu] graph %.9g fd %.9g (%s)\n", what, index,
+                                 (*actual)[index], fd, c.name);
+                    return false;
+                }
+                return true;
+            };
+            if (!probe(q, (q.size() / 3) % q.size(), (grads)[0], ref.dq, "dQ", 0) ||
+                !probe(k, (d.dk / 2) * d.keys + (d.keys - 1), (grads)[1], ref.dk, "dK", 1) ||
+                !probe(v, (d.keys - 1) * d.dk + (d.dk / 2), (grads)[2], ref.dv, "dV", 2))
+                EX_FAIL("[11] a gradient disagrees with the finite difference of the forward");
+        }
+
+        // 完全不可见的键：对任何行都无贡献（概率、dV、dK 全为精确 0，O 的对应行不受影响）。
+        if (std::string_view(c.name) == "keys beyond reach")
+        {
+            auto dv = EX_UNWRAP(download(e, (grads)[2]));
+            auto dk = EX_UNWRAP(download(e, (grads)[1]));
+            const std::size_t invisible = d.keys - 1; // 键 4 超出所有行的上界
+            for (std::size_t b = 0; b < d.bh; ++b)
+                for (std::size_t c = 0; c < d.dk; ++c)
+                {
+                    if (dv[(b * d.keys + invisible) * d.dk + c] != 0.0)
+                        EX_FAIL("[11] an invisible key must get zero dV");
+                    if (dk[(b * d.dk + c) * d.keys + invisible] != 0.0)
+                        EX_FAIL("[11] an invisible key must get zero dK");
+                }
+            // 改这个键的 V 行：所有可见行（O 的每一行）逐位不变。
+            Vec v2 = v;
+            for (std::size_t b = 0; b < d.bh; ++b)
+                for (std::size_t c = 0; c < d.dk; ++c)
+                    v2[(b * d.keys + invisible) * d.dk + c] += 3.5;
+            auto v2t = EX_UNWRAP(upload(e, d.bh * d.keys, v2));
+            std::vector<nn::Tensor> b2{qt, kt, v2t};
+            auto run2 = EX_UNWRAP(nn::execute_graph(*g.graph, e, b2));
+            if (!EX_UNWRAP(same_bits(e, run2.tensor(g.out.id()), run.tensor(g.out.id()))))
+                EX_FAIL("[11] an invisible key's V row changed the output");
+        }
+        std::printf("[11] %-18s bh=%zu seq=%zu keys=%zu dk=%zu\n", c.name, d.bh, d.seq, d.keys,
+                    d.dk);
+    }
+
+    // 敌意文档下界（越过上界）：钳位保证每行至少一个可见键 ⇒ 输出有限，不会吞 NaN。
+    {
+        AttnDecl d{3, 3, 2, 1, 0.7071067811865476, 0, true};
+        auto g = EX_UNWRAP(declare_attention(d));
+        Vec q = rng.values(d.bh * d.dk * d.seq, 1.0);
+        Vec k = rng.values(d.bh * d.dk * d.keys, 1.0);
+        Vec v = rng.values(d.bh * d.keys * d.dk, 1.0);
+        std::vector<nn::Scalar> bad{9, -5, 9};
+        auto qt = EX_UNWRAP(upload(e, d.bh * d.dk, q));
+        auto kt = EX_UNWRAP(upload(e, d.bh * d.dk, k));
+        auto vt = EX_UNWRAP(upload(e, d.bh * d.keys, v));
+        auto bt = EX_UNWRAP(nn::upload_span(e, d.bh * d.seq, 1, nn::Precision::F32, bad));
+        auto run = EX_UNWRAP(nn::execute_graph(*g.graph, e, std::array{qt, kt, vt, bt}));
+        auto out = EX_UNWRAP(download(e, run.tensor(g.out.id())));
+        auto probs = EX_UNWRAP(download(e, run.tensor(g.probs.id())));
+        for (double x : out)
+            if (!std::isfinite(x)) EX_FAIL("[11] an out-of-domain bound produced a non-finite O");
+        for (double x : probs)
+            if (!std::isfinite(x)) EX_FAIL("[11] an out-of-domain bound produced NaN in P");
+        for (std::size_t r = 0; r < d.bh * d.seq; ++r)
+        {
+            double sum = 0.0;
+            for (std::size_t j = 0; j < d.keys; ++j)
+                sum += probs[r * d.keys + j];
+            if (!(std::abs(sum - 1.0) < 2e-5))
+                EX_FAIL("[11] every row must keep a normalised distribution");
+        }
+    }
+
+    // 声明/结构拒绝：空键数、零行块、文档 id 非连续都在进入之前被拒。
+    {
+        nn::TensorGraphRecorder rec;
+        auto q = EX_UNWRAP(rec.input({2, 3}));
+        static_cast<void>(q);
+        if (nn::TensorGraph::Shape{2, 0}.valid()) EX_FAIL("[11] empty key count accepted");
+        if (rec.input({2, 0})) EX_FAIL("[11] empty key binding accepted");
+        const std::vector<std::size_t> bad_ids{0, 2, 1, 2};
+        if (nn::visibility_lower_bounds(4, 4, 4, bad_ids))
+            EX_FAIL("[11] non-contiguous documents accepted");
+    }
+    return {};
+}
+
 exstl::Result<void> device_domain(nn::ComputeEngine& gpu)
 {
     // 只在 GPU 变体里跑：CPU 张量绑到 GPU 图上必须被拒绝（设备域不符）。
@@ -685,6 +1593,7 @@ exstl::Result<void> device_domain(nn::ComputeEngine& gpu)
 
 int main(int argc, char** argv)
 {
+    std::cout << std::unitbuf;
     std::shared_ptr<nn::ComputeEngine> engine;
     bool gpu = false;
     if (argc == 2 && std::string_view(argv[1]) == "--gpu")
@@ -698,11 +1607,26 @@ int main(int argc, char** argv)
     else engine = nn::create_cpu_engine();
 
     using Case = exstl::Result<void> (*)(nn::ComputeEngine&);
-    const Case cases[] = {statement_modes, contractions,   elementary, boundary,
-                          save_set,        capture_replay, rejections, tape_delegation};
-    for (auto test : cases)
+    struct Entry
     {
-        auto result = test(*engine);
+        const char* name;
+        Case run;
+    };
+    const Entry cases[] = {{"statement_modes", statement_modes},
+                           {"contractions", contractions},
+                           {"elementary", elementary},
+                           {"boundary", boundary},
+                           {"save_set", save_set},
+                           {"capture_replay", capture_replay},
+                           {"rejections", rejections},
+                           {"tape_delegation", tape_delegation},
+                           {"mask_domain", mask_domain},
+                           {"vocab_projection", vocab_projection},
+                           {"attention", attention}};
+    for (const auto& item : cases)
+    {
+        std::cout << "[run] " << item.name << '\n';
+        auto result = item.run(*engine);
         if (!result)
         {
             std::fprintf(stderr, "%s\n", result.error().message.c_str());

@@ -61,6 +61,7 @@ export namespace nn {
     using nn::VecAccSpec;
     using nn::canonicalize_expr_spec;
     using nn::check_precision_supported;
+    using nn::visibility_lower_bounds;
     using nn::decode_tensor_name_list;
     using nn::decode_tensor_schema;
     using nn::dst_order_constraints;

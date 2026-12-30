@@ -15,11 +15,23 @@
 //     建前向图，也不再求导。
 //
 // 前向值的用途（导数的输入由**拉回规则读了谁**决定，不另设声明）：
-//   · `Input`：外部绑定（参数 / 当批激活），既不可重算也无保存意义；
+//   · `Input`：外部绑定（参数 / 当批激活 / 掩码的运行时边界），既不可重算也无保存意义；
 //   · 计算节点的输出：反向按需保存——matmul 拉回读两侧操作数、行 softmax 拉回读自己
-//     的输出 P、add / scale / 三角掩码拉回只读上游，故它们的输出不进入保存集。
+//     的输出 P、add / scale / 可见域掩码拉回只读上游，故它们的输出不进入保存集。
 // 保存值"用到才取"，取时记下该张量当时的写版本；反向执行前逐个复核，因此"前向后
 // 有人改写了保存值"在最早可行处报错，而不是静默算错。
+//
+// 可见域（A03）：`Mask` 把"每行能看见哪些键"表达成**逐行的闭区间**
+// [lower(row), upper(row)]。上界是几何（`query_block` + `offset`，纯形状派生），下界是
+// 运行时数据（`documents` ⇒ 第二个操作数 = 每行的文档起点列，形状 (rows,1)）。区间在
+// 实现里被钳到 [0, cols-1] 且下界不超过上界 ⇒ **每行至少留一个可见元素**，因此
+// "整行不可见"（行 softmax 分母为 0、NaN 会扩散下去）不会出现；声明层
+// （`visibility_lower_bounds`）另在进入之前拒绝非法文档边界。掩码的拉回就是同一掩码、
+// 填充值换成 0：被屏蔽位置的伴随恒为零，不需要第二条规则。
+//
+// 分块收缩（A03）：`Matmul` 的 `batch` 把行按块折叠——A (batch*K, M) / B (batch*K, N)
+// 收缩成 C (batch*M, N)，与引擎 `batched_matmul` 同一布局，供"每块各自收缩"的
+// 注意力使用（单块 matmul 是 batch=1 的特例）。
 //
 // 本层只做结构、调度与求导：算子仍全部委托引擎（matmul / dsl::compute），与
 // `TensorTape` 原有调用面逐字相同，不新增设备路径，也不复制引擎 IR。
@@ -66,27 +78,46 @@ public:
     // SoftmaxRowsVjp 只由拉回规则发射（读前向输出 P 与上游 dP），前端没有对应方法：
     // 行 softmax 的导数需要行内归约，无法由 add / scale / matmul 组合，属于保留的
     // 原语边界（理由与验算见 docs/internal/42 §5 A02 的"局部规则验算表"）。
+    //
+    // Mask 同样无法由现有算子组合出来：本图没有比较 / 选择 / 广播算子，而可见性判定
+    // 恰恰需要一个逐 (行,列) 的谓词（与 AGENTS §7 的引擎侧同名边界同源）。
     enum class Op : std::uint8_t
     {
         Input,
         Matmul,
         Add,
         Scale,
-        Triangle,
+        Mask,
         SoftmaxRows,
         SoftmaxRowsVjp,
+    };
+
+    // 可见域：行 r 能看见列 [lower(r), upper(r)] ∩ [0, cols-1]。
+    //   upper(r) = r % query_block + offset   （causal；offset ≥ 0 = 允许看未来 offset 列）
+    //   lower(r) = 第二个操作数（documents）或 0
+    // 单块网格（query_block == rows）时 upper = r + offset，与旧的整网格三角掩码同义；
+    // 多块网格（batch > 1）每块只看自己的前缀——这正是整网格掩码表达不了的那一维。
+    struct MaskSpec
+    {
+        bool causal = true;
+        std::int32_t offset = 0;
+        std::size_t query_block = 0; // 行块长度：查询位置 = row % query_block
+        bool documents = false;      // 需要第二个操作数：每行的文档起点列 (rows,1)
+        friend bool operator==(const MaskSpec&, const MaskSpec&) = default;
     };
 
     struct Node
     {
         Op op = Op::Input;
         Index a = 0; // 第一个操作数（Input 节点无操作数）
-        Index b = 0; // 第二个操作数（仅 Matmul / Add / SoftmaxRowsVjp）
+        Index b = 0; // 第二个操作数（Matmul / Add / SoftmaxRowsVjp / Mask(documents)）
         bool transpose_a = false;
         bool transpose_b = false;
-        Scalar factor = 1; // Scale 的系数
-        Scalar fill = 0;   // Triangle 的上三角填充值
-        Shape shape;       // 该值的形状（由前向描述派生，不在运行期猜）
+        Scalar factor = 1;       // Scale 的系数
+        Scalar fill = 0;         // Mask 的屏蔽值
+        std::uint32_t batch = 1; // Matmul 的批数（>1 时按 (batch*M, N) 分块收缩）
+        MaskSpec mask;
+        Shape shape; // 该值的形状（由前向描述派生，不在运行期猜）
     };
 
     // 值句柄。带 owner 标记 ⇒ 跨图（另一个 recorder / 另一张图）的值在最早处被拒绝。
@@ -109,6 +140,10 @@ public:
 
     [[nodiscard]] static bool reads_second(const Op op) noexcept
     { return op == Op::Matmul || op == Op::Add || op == Op::SoftmaxRowsVjp; }
+
+    // Mask 的第二个操作数只在声明了文档边界时存在（其余掩码只有上游一个操作数）。
+    [[nodiscard]] static bool reads_second(const Node& node) noexcept
+    { return node.op == Op::Mask ? node.mask.documents : reads_second(node.op); }
 
     [[nodiscard]] std::span<const Node> nodes() const noexcept { return nodes_; }
     [[nodiscard]] std::span<const Index> input_nodes() const noexcept { return inputs_; }
@@ -148,6 +183,19 @@ namespace detail
                         Precision::F32);
 }
 
+// 可见域的几何部分：每行的查询位置 = row % query_block。纯形状派生（不随批变化），
+// 因此不进绑定也不进图的结构；每次求值重建一次（O(rows) 个标量，D02/D03 之后由分块
+// 内核在设备侧直接算出）。
+[[nodiscard]] inline exstl::Result<Tensor> row_positions(ComputeEngine& engine, std::size_t rows,
+                                                         std::size_t query_block)
+{
+    EX_ASSERT_ALWAYS(query_block > 0, "tensor graph: query block must be positive");
+    std::vector<Scalar> ramp(rows);
+    for (std::size_t r = 0; r < rows; ++r)
+        ramp[r] = static_cast<Scalar>(r % query_block);
+    return upload_span(engine, rows, 1, Precision::F32, std::span<const Scalar>(ramp));
+}
+
 // 单个操作的**唯一**数学定义：即时前端与重放解释器都只走这里。
 [[nodiscard]] inline exstl::Result<Tensor> evaluate_graph_node(const TensorGraph::Node& node,
                                                                std::span<const Tensor> args,
@@ -159,16 +207,42 @@ namespace detail
     switch (node.op)
     {
     case Op::Matmul:
+        if (node.batch > 1)
+            return engine.batched_matmul(args[0], args[1], node.batch, node.transpose_a,
+                                         node.transpose_b, Scalar{1}, Precision::F32);
         return engine.matmul(args[0], args[1], node.transpose_a, node.transpose_b);
     case Op::Add:
         return dsl::compute(engine, dsl::leaf(args[0]) + dsl::leaf(args[1]), rows, cols,
                             Precision::F32);
     case Op::Scale:
         return scale_tensor(engine, args[0], node.factor);
-    case Op::Triangle:
+    case Op::Mask:
+    {
+        // 区间钳位：上界钳到 cols-1、下界钳到上界 ⇒ 每行至少留一列可见（见文件头）。
+        const auto x = dsl::leaf(args[0]);
+        const auto last = static_cast<Scalar>(cols - 1);
+        if (!node.mask.causal && !node.mask.documents)
+            return dsl::compute(engine, x, rows, cols, Precision::F32);
+        if (!node.mask.causal)
+        {
+            const auto lower =
+                dsl::select(dsl::row_broadcast(args[1]) > last, last, dsl::row_broadcast(args[1]));
+            return dsl::compute(engine, dsl::select(dsl::col() < lower, node.fill, x), rows, cols,
+                                Precision::F32);
+        }
+        EX_TRY(ramp, row_positions(engine, rows, node.mask.query_block));
+        const auto reach = dsl::row_broadcast(*ramp) + static_cast<Scalar>(node.mask.offset);
+        const auto upper = dsl::select(reach > last, last, reach);
+        if (!node.mask.documents)
+            return dsl::compute(engine, dsl::select(dsl::col() > upper, node.fill, x), rows, cols,
+                                Precision::F32);
+        const auto lower =
+            dsl::select(dsl::row_broadcast(args[1]) > upper, upper, dsl::row_broadcast(args[1]));
         return dsl::compute(engine,
-                            dsl::select(dsl::col() > dsl::row(), node.fill, dsl::leaf(args[0])),
+                            dsl::select(dsl::col() < lower, node.fill,
+                                        dsl::select(dsl::col() > upper, node.fill, x)),
                             rows, cols, Precision::F32);
+    }
     case Op::SoftmaxRows:
         return softmax_rows(engine, args[0], Precision::F32);
     case Op::SoftmaxRowsVjp:
@@ -179,6 +253,31 @@ namespace detail
     EX_FAIL("tensor graph: input is not a computed node");
 }
 } // namespace detail
+
+// 文档边界的声明层：由每位置的文档 id 得到**每行的下界列**（该行所属文档的起始列，
+// 形状 (rows,1) 的宿主数据，逐 step 变化）。前置条件违反即在进入计算前拒绝——
+// "整行不可见"会让行 softmax 的分母为 0 并把 NaN 扩散出去，所以它不是可接受输入：
+//   · doc_ids 一个位置一个、非降（文档在序列里连续）；
+//   · rows 整除 query_block（行块必须覆盖整网格）。
+[[nodiscard]] inline exstl::Result<std::vector<Scalar>>
+visibility_lower_bounds(std::size_t rows, std::size_t cols, std::size_t query_block,
+                        std::span<const std::size_t> doc_ids)
+{
+    if (cols == 0 || query_block == 0 || rows == 0 || rows % query_block != 0)
+        EX_FAIL("tensor graph: visibility bounds need whole query blocks");
+    if (doc_ids.size() != query_block)
+        EX_FAIL("tensor graph: expected one document id per position");
+    for (std::size_t i = 1; i < doc_ids.size(); ++i)
+        if (doc_ids[i] < doc_ids[i - 1])
+            EX_FAIL("tensor graph: documents must be contiguous and non-decreasing");
+    std::vector<std::size_t> start(query_block, 0);
+    for (std::size_t i = 1; i < doc_ids.size(); ++i)
+        start[i] = doc_ids[i] == doc_ids[i - 1] ? start[i - 1] : i;
+    std::vector<Scalar> bounds(rows);
+    for (std::size_t r = 0; r < rows; ++r)
+        bounds[r] = static_cast<Scalar>(start[r % query_block]);
+    return bounds;
+}
 
 // 一次执行的产出：每个值一个张量 + 产出时的写版本。
 class TensorGraphRun
@@ -271,7 +370,7 @@ execute_graph(const TensorGraph& graph, ComputeEngine& engine, std::span<const T
         if (node.op == TensorGraph::Op::Input) continue;
         args.clear();
         args.push_back(values[node.a]);
-        if (TensorGraph::reads_second(node.op)) args.push_back(values[node.b]);
+        if (TensorGraph::reads_second(node)) args.push_back(values[node.b]);
         EX_TRY(result, detail::evaluate_graph_node(node, args, engine));
         if (result->rows() != node.shape.rows || result->cols() != node.shape.cols)
             EX_FAIL("tensor graph: node " + std::to_string(i) +
@@ -291,6 +390,7 @@ class TensorGraphRecorder
 public:
     using Value = TensorGraph::Value;
     using Shape = TensorGraph::Shape;
+    using MaskSpec = TensorGraph::MaskSpec;
 
     TensorGraphRecorder() : counters_(std::make_shared<TensorGraphCounters>()) {}
 
@@ -343,22 +443,31 @@ public:
         return emit_(node, args);
     }
 
+    // batch>1：行按块折叠，A 存 (batch*K, M)、B 存 (batch*K, N)（转置轴各自独立），
+    // 每块独立收缩成 C 的 (M, N) 块——与引擎 `batched_matmul` 同一布局约定。
     [[nodiscard]] exstl::Result<Value> matmul(const Value& a, const Value& b,
-                                              bool transpose_a = false, bool transpose_b = false)
+                                              bool transpose_a = false, bool transpose_b = false,
+                                              std::uint32_t batch = 1)
     {
         EX_TRY_CHECK(require_(a));
         EX_TRY_CHECK(require_(b));
+        if (batch == 0) EX_FAIL("tensor graph: matmul batch must be positive");
         const auto left = nodes_[a.id_].shape;
         const auto right = nodes_[b.id_].shape;
-        if ((transpose_a ? left.rows : left.cols) != (transpose_b ? right.cols : right.rows))
-            EX_FAIL("tensor graph: incompatible contraction axes");
+        if (left.rows % batch != 0 || right.rows % batch != 0)
+            EX_FAIL("tensor graph: a batched contraction needs whole row blocks");
+        const auto left_k = transpose_a ? left.rows / batch : left.cols;
+        const auto right_k = transpose_b ? right.cols : right.rows / batch;
+        if (left_k != right_k) EX_FAIL("tensor graph: incompatible contraction axes");
         TensorGraph::Node node;
         node.op = TensorGraph::Op::Matmul;
         node.a = a.id_;
         node.b = b.id_;
         node.transpose_a = transpose_a;
         node.transpose_b = transpose_b;
-        node.shape = {transpose_a ? left.cols : left.rows, transpose_b ? right.rows : right.cols};
+        node.batch = batch;
+        node.shape = {batch * (transpose_a ? left.cols : left.rows / batch),
+                      transpose_b ? right.rows / batch : right.cols};
         return emit_(node, operands_(node));
     }
 
@@ -388,17 +497,30 @@ public:
         return emit_(node, operands_(node));
     }
 
-    // 0 基下标：把上三角（col > row）替换成常量。
+    // 可见域掩码（无文档边界）：行 r 看见列 [0, r % query_block + offset]。填充值通常
+    // 是 -inf（配合行 softmax 得到"按可见域归一化"的行分布）。
+    [[nodiscard]] exstl::Result<Value> mask(const Value& x, const MaskSpec& spec, Scalar fill)
+    {
+        EX_TRY_CHECK(require_(x));
+        return emit_mask_(x, spec, fill, nullptr);
+    }
+
+    // 同上，额外声明文档边界：doc_lo 是 (rows,1) 的每行文档起点列（运行时数据，
+    // 由 `visibility_lower_bounds` 从每位置的文档 id 构造）。
+    [[nodiscard]] exstl::Result<Value> mask(const Value& x, const MaskSpec& spec, Scalar fill,
+                                            const Value& doc_lo)
+    {
+        EX_TRY_CHECK(require_(x));
+        EX_TRY_CHECK(require_(doc_lo));
+        return emit_mask_(x, spec, fill, &doc_lo);
+    }
+
+    // 兼容入口：整网格三角掩码（上三角 = col > row 填常量）。等价于 query_block == rows
+    // 的因果可见域——只有"网格就是单个序列块"时它才等于逐块的因果掩码。
     [[nodiscard]] exstl::Result<Value> lower_triangle(const Value& x, Scalar fill)
     {
         EX_TRY_CHECK(require_(x));
-        if (std::isnan(fill)) EX_FAIL("tensor graph: invalid triangular fill");
-        TensorGraph::Node node;
-        node.op = TensorGraph::Op::Triangle;
-        node.a = x.id_;
-        node.fill = fill;
-        node.shape = nodes_[x.id_].shape;
-        return emit_(node, operands_(node));
+        return emit_mask_(x, MaskSpec{true, 0, nodes_[x.id_].shape.rows, false}, fill, nullptr);
     }
 
     [[nodiscard]] exstl::Result<Value> softmax_rows(const Value& x)
@@ -450,6 +572,34 @@ public:
 private:
     friend class TensorGraphDerivative;
 
+    // 掩码发射的唯一口：可见域的结构合法性在**这里**定死（声明层负责拒绝非法文档
+    // 边界；这里只校验"每行至少一列可见"所依赖的几何前提）。
+    [[nodiscard]] exstl::Result<Value> emit_mask_(const Value& x, const MaskSpec& spec, Scalar fill,
+                                                  const Value* doc_lo)
+    {
+        const auto shape = nodes_[x.id_].shape;
+        if (std::isnan(fill)) EX_FAIL("tensor graph: invalid mask fill");
+        if (spec.offset < 0) EX_FAIL("tensor graph: a visible window cannot start in the future");
+        if (spec.causal && (spec.query_block == 0 || spec.query_block > shape.rows))
+            EX_FAIL("tensor graph: invalid query block for the visible domain");
+        if (spec.documents != (doc_lo != nullptr))
+            EX_FAIL("tensor graph: document bounds must be declared together with their operand");
+        TensorGraph::Node node;
+        node.op = TensorGraph::Op::Mask;
+        node.a = x.id_;
+        node.fill = fill;
+        node.mask = spec;
+        node.shape = shape;
+        if (doc_lo)
+        {
+            const auto bounds = nodes_[doc_lo->id_].shape;
+            if (bounds.rows != shape.rows || bounds.cols != 1)
+                EX_FAIL("tensor graph: document bounds are one lower bound per row");
+            node.b = doc_lo->id_;
+        }
+        return emit_(node, operands_(node));
+    }
+
     // 行 softmax 的拉回是保留的原语边界（读前向输出 P 与上游 dP），只由求导发射。
     [[nodiscard]] exstl::Result<Value> emit_softmax_vjp(const Value& p, const Value& dp)
     {
@@ -482,7 +632,7 @@ private:
     {
         operand_buf_.clear();
         operand_buf_.push_back(values_[node.a]);
-        if (TensorGraph::reads_second(node.op)) operand_buf_.push_back(values_[node.b]);
+        if (TensorGraph::reads_second(node)) operand_buf_.push_back(values_[node.b]);
         return operand_buf_;
     }
 
@@ -493,7 +643,7 @@ private:
         const auto id = static_cast<TensorGraph::Index>(nodes_.size());
         if (node.op != TensorGraph::Op::Input)
         {
-            if (node.a >= id || (TensorGraph::reads_second(node.op) && node.b >= id))
+            if (node.a >= id || (TensorGraph::reads_second(node) && node.b >= id))
                 EX_FAIL("tensor graph: operands must precede their use");
         }
         if (!node.shape.valid()) EX_FAIL("tensor graph: empty output shape");
@@ -616,7 +766,7 @@ TensorGraphDerivative::build(const TensorGraph& forward, const TensorGraph::Valu
         const auto& node = nodes[i];
         if (node.op == Op::Input) continue;
         ancestor[node.a] = true;
-        if (TensorGraph::reads_second(node.op)) ancestor[node.b] = true;
+        if (TensorGraph::reads_second(node)) ancestor[node.b] = true;
     }
     // 2) 目标的前向祖先：只有它们需要梯度（与 1 的交集 = 实际遍历集）。
     std::vector<bool> feeds(last + 1, false);
@@ -627,7 +777,7 @@ TensorGraphDerivative::build(const TensorGraph& forward, const TensorGraph::Valu
         const auto& node = nodes[i];
         if (node.op == Op::Input) continue;
         feeds[i] = feeds[i] || feeds[node.a];
-        if (TensorGraph::reads_second(node.op)) feeds[i] = feeds[i] || feeds[node.b];
+        if (TensorGraph::reads_second(node)) feeds[i] = feeds[i] || feeds[node.b];
     }
     if (!feeds[last]) EX_FAIL("tensor graph: no connected derivative targets");
 
@@ -682,15 +832,17 @@ TensorGraphDerivative::build(const TensorGraph& forward, const TensorGraph::Valu
             if (feeds[node.a])
             {
                 EX_TRY(b, saved(node.b));
-                EX_TRY(da, node.transpose_a ? program.matmul(*b, g, node.transpose_b, true)
-                                            : program.matmul(g, *b, false, !node.transpose_b));
+                EX_TRY(da, node.transpose_a
+                               ? program.matmul(*b, g, node.transpose_b, true, node.batch)
+                               : program.matmul(g, *b, false, !node.transpose_b, node.batch));
                 incoming[node.a].push_back(*da);
             }
             if (feeds[node.b])
             {
                 EX_TRY(a, saved(node.a));
-                EX_TRY(db, node.transpose_b ? program.matmul(g, *a, true, node.transpose_a)
-                                            : program.matmul(*a, g, !node.transpose_a, false));
+                EX_TRY(db, node.transpose_b
+                               ? program.matmul(g, *a, true, node.transpose_a, node.batch)
+                               : program.matmul(*a, g, !node.transpose_a, false, node.batch));
                 incoming[node.b].push_back(*db);
             }
             break;
@@ -705,11 +857,22 @@ TensorGraphDerivative::build(const TensorGraph& forward, const TensorGraph::Valu
                 incoming[node.a].push_back(*dx);
             }
             break;
-        case Op::Triangle:
+        case Op::Mask:
+            // 被屏蔽位置的伴随恒为零 ⇒ 拉回 = 同一可见域、填充值 0。文档下界是整数
+            // 数据（不可微），只会作为输入被读，永远不是求导目标。
             if (feeds[node.a])
             {
-                EX_TRY(dx, program.lower_triangle(g, 0));
-                incoming[node.a].push_back(*dx);
+                if (!node.mask.documents)
+                {
+                    EX_TRY(dx, program.mask(g, node.mask, Scalar{0}));
+                    incoming[node.a].push_back(*dx);
+                }
+                else
+                {
+                    EX_TRY(lo, saved(node.b));
+                    EX_TRY(dx, program.mask(g, node.mask, Scalar{0}, *lo));
+                    incoming[node.a].push_back(*dx);
+                }
             }
             break;
         case Op::SoftmaxRows:
