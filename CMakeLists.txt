@@ -1530,6 +1530,16 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
     # ── issue #39 RFC 32 阶段 C：RunDriver 领域无关训练骨架 ────────────────
     nn_add_test_target(tensor_tape_test)
     nn_add_test_target(run_driver_test)
+    # ── S01·第 4 项：仅用既有层的留出任务（声明层 = src/holdout_tagger_decl.hpp）──
+    # 断言 = 数据规则自洽 / double+中心差分对拍整链梯度 / 产品事务训练与留出准确率 /
+    # 断点续跑逐位一致 / 形状变化与拒绝；GPU 变体证明后端。
+    nn_add_test_target(holdout_tagger_test)
+
+    # ── A01：投影 → CE → 自动梯度 → 正式会话更新（层兼容边界 = ExpressionLayer）──
+    # 断言 = 手算固定输入（W=0/H=[2,3,4]/mask{1,0,1} ⇒ ln2、dW=[−0.5,+0.5]、dH=0、
+    # SGD lr0.1 ⇒ W=[+0.05,−0.05]）/ double 参考 + 中心差分（W(3,2)×H(2,3) 非对称）/
+    # 判据红灯 / 第二个更新 / 失败清理；训练断言全部走 RunDriver→Session 产品路径。
+    nn_add_test_target(autodiff_session_test)
 
     # ── issue #31：epoch/step 学习率调度（multistep / step_cosine / 统一 warmup）─
     # [1] constant 兜底；[2] cosine warmup+退火+越界钳；[3] multistep ×gamma；
@@ -1647,6 +1657,8 @@ if(NN_ENABLE_TESTS)
     nn_add_test_variant(session_checkpoint_update_gpu session_checkpoint_test --update-gpu)
     nn_add_test_variant(tensor_tape_test_gpu tensor_tape_test --gpu)
     nn_add_test_variant(run_driver_test_gpu run_driver_test --gpu)
+    nn_add_test_variant(holdout_tagger_test_gpu holdout_tagger_test --gpu)
+    nn_add_test_variant(autodiff_session_gpu autodiff_session_test --gpu)
     nn_add_test_variant(text_trainer_update_gpu text_trainer_test --update-gpu)
     # Keep checkpoint files and mapped training fixtures local to this build.
     if(WIN32)
@@ -1673,6 +1685,11 @@ if(NN_ENABLE_TESTS)
     nn_add_test_variant(cnn_test_f16_gpu cnn_test --f16 --gpu)
     nn_add_test_variant(rapt_test_f16 rapt_test --f16)
     nn_add_test_variant(cla_test_gpu cla_test --gpu)
+    # tile 路径数值对拍变体：seq>512 且缓存容量不超过序列一半时 Full 注意力改走
+    # context_attention.hpp 的分块实现（与 fold 路径是两套独立实现）；--seq 513
+    # 使 §6 的 forward≡增量解码对拍覆盖 tile 路径（CPU 与 GPU 各一条）。
+    nn_add_test_variant(cla_test_tile cla_test --seq 513)
+    nn_add_test_variant(cla_test_tile_gpu cla_test --gpu --seq 513)
     nn_add_test_variant(rapt_test_f16_gpu rapt_test --f16 --gpu)
     # BatchNorm 的 GPU 变体：推理态/EMA 表达式的 ExprSpec 校验只在 GPU
     # 路径发生（CPU 模板路径不校验），且表达式现编/缓存只在 GPU 运行期暴露。
