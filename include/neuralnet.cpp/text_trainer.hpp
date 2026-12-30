@@ -588,6 +588,10 @@ inline exstl::Result<void> TextTrainer::FitState::harvest_loss()
         const Scalar loss = -sum * pl.inv_num_valid;
         total_weighted += loss * static_cast<Scalar>(pl.valid);
         total_valid += pl.valid;
+        NN_PROF_EVENT("ev.readback_done", {
+            nn_prof_body_.u("slot", pl.slot).u("step", pl.step).u("valid", pl.valid).f(
+                "loss", static_cast<double>(loss), 6);
+        });
         if ((pl.step + 1) % owner.cfg_.log_interval == 0 || pl.step + 1 == owner.steps_per_epoch_)
         {
             out << "\r  Epoch " << cur_epoch + 1 << "/" << owner.cfg_.epochs << "  step "
@@ -627,6 +631,10 @@ inline exstl::Result<void> TextTrainer::FitState::record_loss(const TrainingStep
     pl.keepalive = std::move(*loss_sum_f32_r);
     EX_TRY_MSG(sr, "submit_scalar_readback failed",
                engine.submit_scalar_readback(pl.slot, pl.keepalive));
+    NN_PROF_EVENT("ev.readback_submit", {
+        nn_prof_body_.u("slot", pl.slot).u("step", pl.step).u("valid", pl.valid).u(
+            "slots", loss_slots);
+    });
     loss_slot_next = (loss_slot_next + 1) % loss_slots;
     pending_loss.push_back(std::move(pl));
     return {};
@@ -691,6 +699,14 @@ inline exstl::Result<UpdateOutcome> TextTrainer::FitState::do_update(const Updat
         model.set_doc_ids(mb.doc_ids);
         if (owner.hooks_.on_batch_ready) owner.hooks_.on_batch_ready(owner.session_, mb, req.step);
         EX_TRY(input, engine.from_matrix(mb.input));
+        NN_PROF_EVENT("ev.bind", {
+            nn_prof_body_.u("micro", i)
+                .u("micros", micro_count)
+                .u("batch", mb.batch)
+                .u("seq", mb.seq_len)
+                .u("documents", mb.doc_ids.size())
+                .b("plan", replay);
+        });
         owner.mem_mark("micro/ready");
         phase.start(i == 0 ? "forward" : "micro");
         const auto* plan = replay ? owner.program_for_(mb) : nullptr;

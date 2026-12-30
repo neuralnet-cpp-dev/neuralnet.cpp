@@ -401,6 +401,16 @@ private:
             EX_FAIL(entry_error_(entry, "normalization_units 必须 > 0"));
 
         const bool starts_update = state_.microsteps_in_update == 0;
+        NN_PROF_EVENT("ev.preflight", {
+            nn_prof_body_.s("plan", entry)
+                .u("starts_update", starts_update ? 1u : 0u)
+                .u("micro", state_.microsteps_in_update)
+                .u("norm_units", options.normalization_units)
+                .u("step", state_.optimizer_step)
+                .b("force_update", options.force_update)
+                .b("progress_hook", static_cast<bool>(options.before_update))
+                .f("lr_req", static_cast<double>(options.lr.value_or(current_lr())), 8);
+        });
         if (starts_update)
         {
             if (options.lr) set_lr(*options.lr);
@@ -456,6 +466,12 @@ private:
                 state_.accumulation_dirty = true;
                 EX_FAIL(sr.error());
             }
+            NN_PROF_EVENT("ev.scale", {
+                nn_prof_body_.u("micro", state_.microsteps_in_update)
+                    .u("grad_units", out.gradient_units)
+                    .u("norm_units", options.normalization_units)
+                    .f("factor", static_cast<double>(scale), 8);
+            });
         }
 
         if (auto bwd = backward(out); !bwd)
@@ -463,6 +479,12 @@ private:
             state_.accumulation_dirty = true;
             EX_FAIL(bwd.error());
         }
+        NN_PROF_EVENT("ev.backward", {
+            nn_prof_body_.u("micro", state_.microsteps_in_update)
+                .u("grad_units", out.gradient_units)
+                .u("loss_units", out.loss_units)
+                .u("step", state_.optimizer_step);
+        });
 
         if (out.loss_sum.valid())
         {
@@ -484,6 +506,14 @@ private:
             EX_FAIL(end_r.error());
         }
         ++state_.microsteps_in_update;
+        NN_PROF_EVENT("ev.micro_done", {
+            nn_prof_body_.u("micro", state_.microsteps_in_update)
+                .u("grad_units", out.gradient_units)
+                .u("loss_units", state_.pending_loss_units)
+                .u("norm_units", options.normalization_units)
+                .u("step", state_.optimizer_step)
+                .b("force_update", options.force_update);
+        });
 
         const bool update_ready = state_.microsteps_in_update >= cfg_.grad_accum_steps;
         if (!update_ready && !options.force_update)
@@ -491,6 +521,12 @@ private:
             TrainingStepReport report;
             report.optimizer_step = state_.optimizer_step;
             report.microsteps_accumulated = state_.microsteps_in_update;
+            NN_PROF_EVENT("ev.report", {
+                nn_prof_body_.u("microsteps", report.microsteps_accumulated)
+                    .u("step", report.optimizer_step)
+                    .b("updated", false)
+                    .b("aborted", false);
+            });
             return report;
         }
 
@@ -502,12 +538,23 @@ private:
                 state_.accumulation_dirty = true;
                 EX_FAIL(stop_r.error());
             }
+            NN_PROF_EVENT("ev.before_update", {
+                nn_prof_body_.u("micro", state_.microsteps_in_update)
+                    .u("step", state_.optimizer_step)
+                    .b("abort", *stop_r);
+            });
             if (*stop_r)
             {
                 EX_TRY_CHECK(reset_accumulation());
                 TrainingStepReport report;
                 report.aborted = true;
                 report.optimizer_step = state_.optimizer_step;
+                NN_PROF_EVENT("ev.report", {
+                    nn_prof_body_.u("microsteps", state_.microsteps_in_update)
+                        .u("step", report.optimizer_step)
+                        .b("updated", false)
+                        .b("aborted", true);
+                });
                 return report;
             }
         }
@@ -520,6 +567,13 @@ private:
         report.microsteps_accumulated = state_.microsteps_in_update;
         report.loss_sum = std::move(state_.pending_loss_sum);
         report.loss_units = state_.pending_loss_units;
+        NN_PROF_EVENT("ev.report", {
+            nn_prof_body_.u("microsteps", report.microsteps_accumulated)
+                .u("step", report.optimizer_step)
+                .u("loss_units", report.loss_units)
+                .b("updated", true)
+                .b("aborted", false);
+        });
         clear_accumulation_state_();
         return report;
     }
@@ -568,6 +622,12 @@ private:
         RecordingGuard rec{engine()};
 
         const Scalar max_norm = options.clip_grad_norm;
+        NN_PROF_EVENT("ev.clip", {
+            nn_prof_body_.f("max_norm", static_cast<double>(max_norm), 8)
+                .b("applied", max_norm > 0)
+                .s("route", frame ? "program" : "optimizer")
+                .u("step_before", state_.optimizer_step);
+        });
         if (max_norm > 0)
         {
             auto clipped = frame ? frame->clip_gradients(engine(), max_norm)
@@ -588,6 +648,14 @@ private:
         ++state_.optimizer_step;
         if (frame) opt_->set_state_step(state_.optimizer_step);
         state_.current_lr = state_.update_lr;
+        NN_PROF_EVENT("ev.param_write", {
+            nn_prof_body_.u("microsteps", state_.microsteps_in_update)
+                .u("step_before", state_.optimizer_step - 1)
+                .u("step_after", state_.optimizer_step)
+                .u("loss_units", state_.pending_loss_units)
+                .b("program", frame != nullptr)
+                .f("lr", static_cast<double>(state_.current_lr), 8);
+        });
 
         if (options.after_update)
         {
@@ -603,6 +671,10 @@ private:
             state_.accumulation_dirty = true;
             EX_FAIL(z.error());
         }
+        NN_PROF_EVENT("ev.zero_grad", {
+            nn_prof_body_.u("step", state_.optimizer_step)
+                .b("program", frame != nullptr);
+        });
         if (auto end_r = rec.finish(); !end_r)
         {
             state_.accumulation_dirty = true;

@@ -977,10 +977,21 @@ static int run_training_loop(nn::TrainingSession& session, nn::ComputeEngine& en
         nn::TrainingStepOptions options;
         options.lr = req.lr;
         options.normalization_units = at->units;
-        auto prepare = [&](std::size_t) -> exstl::Result<nn::CrossEntropyBatch>
+        auto prepare = [&](std::size_t i) -> exstl::Result<nn::CrossEntropyBatch>
         {
             EX_TRY(input, engine.from_matrix(x_batch));
             EX_TRY(target, engine.from_matrix(y_batch));
+            if (nn::prof::tracing())
+            {
+                nn::prof::EventBody body;
+                body.u("micro", i)
+                    .u("micros", 1)
+                    .u("batch", x_batch.cols())
+                    .u("features", x_batch.rows())
+                    .u("classes", y_batch.rows())
+                    .b("plan", false);
+                nn::prof::event("ev.bind", body);
+            }
             return nn::CrossEntropyBatch{ce_loss, std::move(*input), std::move(*target),
                                          {}, {}, {}, y_batch.rows()};
         };
@@ -988,6 +999,15 @@ static int run_training_loop(nn::TrainingSession& session, nn::ComputeEngine& en
         if (step->aborted) return nn::UpdateOutcome{false, true, at->samples};
         EX_TRY(values, nn::download_vector(engine, step->loss_sum));
         const Scalar loss = -(*values)[0] / static_cast<Scalar>(step->loss_units);
+        if (nn::prof::tracing())
+        {
+            nn::prof::EventBody body;
+            body.u("step", step->optimizer_step)
+                .u("valid", step->loss_units)
+                .f("loss", static_cast<double>(loss), 6)
+                .b("async", false);
+            nn::prof::event("ev.readback", body);
+        }
         total_loss += loss;
 
         // ── 进度显示 ──

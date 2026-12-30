@@ -168,6 +168,14 @@ struct CrossEntropyBatch
                         ? loss.forward_dense_sum(engine, logits, dense)
                         : loss.forward_sparse_sum(engine, logits, labels, mask, classes, units, &logits));
         EX_TRY(grad, loss.backward());
+        NN_PROF_EVENT("ev.loss", {
+            nn_prof_body_.s("targets", labels.empty() ? "dense" : "sparse")
+                .u("classes", classes)
+                .u("cols", logits.cols())
+                .u("units", units)
+                .u("documents", documents.size())
+                .b("reuse_logits", !labels.empty());
+        });
         return TrainingStepOutput{std::move(*grad), units, std::move(*sum), units};
     }
 };
