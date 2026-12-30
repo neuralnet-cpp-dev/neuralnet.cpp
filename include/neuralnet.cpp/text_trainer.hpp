@@ -286,13 +286,9 @@ public:
         if (!declared.captured)
             EX_FAIL("TextTrainer: update graph needs a capturable optimizer（" +
                     describe_recipe(declared) + "）");
-        // 配方门槛（全 f32 / 无重算卸载 / 处在微批组边界）与会话共用一份判据。
-        EX_TRY_CHECK(session_.require_capture_capable());
         const std::size_t seq = cfg_.seq_len, batch = micro_batch_size_;
         if (!seq || !batch || seq > std::numeric_limits<std::size_t>::max() / batch)
             EX_FAIL("TextTrainer: invalid capture grid");
-        const UpdateProgram::OptimizerSpec spec =
-            optimizer_spec_of(session_.optimizer(), training.clip_grad_norm > 0);
         // 损失数学 = 稀疏标签交叉熵（文本域的声明，不是计划编译器里的默认值）。
         const LossDefinition loss_math =
             cross_entropy_math(TargetFormat::SparseLabels, Precision::F32);
@@ -301,9 +297,9 @@ public:
         for (auto width : {batch, tail})
         {
             if (!width || width > sample_count()) continue;
-            EX_TRY(plan, UpdateProgram::capture(factory, seq, width, seq * width, loss_math, spec,
-                                                ModelProgram::Scratch::Reuse));
-            EX_TRY_CHECK(plan->model_program().check(session_.model()));
+            // 唯一捕获入口：门槛 + 规格（live 优化器）+ 捕获 + 结构自检都在里面。
+            EX_TRY(plan,
+                   capture_update_plan(session_, factory, seq, width, seq * width, loss_math));
             if (plan->model_program().graph().output_shape().first != tokenizer_->vocab_size())
                 EX_FAIL("TextTrainer: update graph vocabulary mismatch");
             plans.push_back({width, std::move(*plan)});

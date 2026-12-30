@@ -352,4 +352,23 @@ public:
         return std::pair{std::move((*outputs)[0]), std::move((*outputs)[1])};
     }
 };
+
+// 产品入口的**唯一**捕获入口：门槛 → 规格（取自 live 优化器）→ 捕获 → 结构自检。
+// 影子模型由调用方给同一架构工厂；本函数不认识模型、领域或损失种类。
+// `Session` 走鸭子类型（`require_capture_capable()` / `optimizer()` / `model()` /
+// `config()`），因此本头不必反向依赖 `training_session.hpp`。
+template <class Session, class Factory>
+[[nodiscard]] exstl::Result<UpdateProgram>
+capture_update_plan(Session& session, Factory&& factory, std::size_t rows, std::size_t cols,
+                    std::size_t documents, LossDefinition definition,
+                    ModelProgram::Scratch scratch = ModelProgram::Scratch::Reuse)
+{
+    EX_TRY_CHECK(session.require_capture_capable());
+    const UpdateOptimizerSpec spec =
+        optimizer_spec_of(session.optimizer(), session.config().clip_grad_norm > 0);
+    EX_TRY(plan, UpdateProgram::capture(factory, rows, cols, documents, definition, spec, scratch));
+    // 同一 factory 建出的模型必须与计划结构相同，否则第一步就会执行别人的录制结果。
+    EX_TRY_CHECK(plan->model_program().check(session.model()));
+    return plan;
+}
 } // namespace nn

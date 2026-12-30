@@ -971,14 +971,11 @@ static int run_training_loop(nn::TrainingSession& session, nn::ComputeEngine& en
     std::optional<nn::UpdateProgram> plan;
     if (cfg.update_graph)
     {
-        // 配方门槛与会话共用一份判据（全 f32 / 无重算卸载 / 无脏累积）。
         if (auto ready = session.require_capture_capable(); !ready)
         {
             std::printf("[更新计划] 不满足捕获前提：%s\n", ready.error().message.c_str());
             return 1;
         }
-        const nn::UpdateProgram::OptimizerSpec optimizer_spec =
-            nn::optimizer_spec_of(session.optimizer(), session.config().clip_grad_norm > 0);
         // 影子模型 = 同一份架构工厂（同 spec、同精度、同训练态）。
         auto factory = [&](nn::ComputeEngine& e) -> exstl::Result<nn::Model>
         {
@@ -986,21 +983,16 @@ static int run_training_loop(nn::TrainingSession& session, nn::ComputeEngine& en
             (*model).set_training(true);
             return std::move(*model);
         };
-        auto captured = nn::UpdateProgram::capture(
-            factory, data.train_x.rows(), cfg.batch_size, 0,
-            nn::cross_entropy_math(nn::TargetFormat::DenseTargets), optimizer_spec);
+        // 唯一捕获入口：门槛 + 规格（live 优化器）+ 捕获 + 结构自检都在里面。
+        auto captured =
+            nn::capture_update_plan(session, factory, data.train_x.rows(), cfg.batch_size, 0,
+                                    nn::cross_entropy_math(nn::TargetFormat::DenseTargets));
         if (!captured)
         {
             std::printf("[更新计划] 捕获失败：%s\n", captured.error().message.c_str());
             return 1;
         }
         plan = std::move(*captured);
-        // 结构身份自检：同一 factory 建出的模型必须与计划结构相同。
-        if (auto same = plan->model_program().check(session.model()); !same)
-        {
-            std::printf("[更新计划] 计划与模型结构不符：%s\n", same.error().message.c_str());
-            return 1;
-        }
         std::cout << "[更新计划] 已捕获（" << nn::describe_recipe(plan->recipe()) << "，损失 "
                   << (plan->definition().format == nn::TargetFormat::DenseTargets ? "dense CE"
                                                                                   : "sparse CE")

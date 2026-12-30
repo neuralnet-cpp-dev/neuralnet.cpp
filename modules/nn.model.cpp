@@ -43,6 +43,7 @@ export namespace nn {
     using nn::layer_structure;
     using nn::model_structure;
     using nn::optimizer_spec_of;
+    using nn::capture_update_plan;
     using nn::load_any_model;
     using nn::load_model;
     using nn::load_text_file;
