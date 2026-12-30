@@ -21,6 +21,7 @@
 // 报错，而不是在第一次反向时静默截断。
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <utility>
@@ -71,8 +72,12 @@ public:
             EX_FAIL("ExpressionLayer: 声明必须在 init(engine) 之前设置");
         if (fn == nullptr) EX_FAIL("ExpressionLayer: 空声明");
         decl_ = fn;
+        decl_token_ = register_declaration_(fn);
         return {};
     }
+
+    // 数学就是这个函数体 ⇒ 结构身份必须含它（同名同形的两个层可以是不同数学）。
+    [[nodiscard]] std::size_t structure_token() const noexcept override { return decl_token_; }
 
     [[nodiscard]] PrecisionSupport precision_support() const override
     {
@@ -155,9 +160,23 @@ private:
         TensorTape::Value y;
     };
 
+    // 声明函数的**进程内身份** = 首次登记序号（同一函数恒得同一编号）。函数指针
+    // 的值本身不参与比较：它跨进程/跨 PIE 不稳定，而计划身份从不落盘。
+    [[nodiscard]] static std::size_t register_declaration_(Declaration fn)
+    {
+        static std::mutex mutex;
+        static std::vector<Declaration> known;
+        const std::lock_guard<std::mutex> lock(mutex);
+        for (std::size_t i = 0; i < known.size(); ++i)
+            if (known[i] == fn) return i + 1;
+        known.push_back(fn);
+        return known.size();
+    }
+
     std::size_t in_features_;
     std::size_t out_features_;
     Declaration decl_ = nullptr;
+    std::size_t decl_token_ = 0;
     std::vector<Scalar> initial_;
     Tensor w_;
     Tensor grad_w_;
