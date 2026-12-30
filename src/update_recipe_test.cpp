@@ -21,6 +21,7 @@
 #include <exstl/error_macros.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #define NN_TEST_COUNTER g_fail
@@ -39,8 +41,23 @@ import nn.opt;
 namespace
 {
 int g_fail = 0;
+bool g_gpu = false;
 
 using Vec = std::vector<double>;
+
+// 设备由 `--gpu` 决定（GPU 变体必须真的在 Vulkan 上跑；不可用返回 77 = SKIP，
+// 与其余测试同一口径）。声明/断点语义与设备无关，但优化器数学经引擎执行。
+[[nodiscard]] std::shared_ptr<nn::ComputeEngine> make_engine()
+{
+    if (!g_gpu) return nn::create_cpu_engine();
+    auto gpu = nn::create_gpu_engine("");
+    if (!gpu)
+    {
+        std::printf("[SKIP] no Vulkan device: %s\n", nn::last_error());
+        std::exit(77);
+    }
+    return gpu;
+}
 
 // ── 宿主往返（测试侧 I/O）────────────────────────────────────────────────
 nn::Tensor upload(nn::ComputeEngine& e, std::size_t rows, std::size_t cols, const Vec& values)
@@ -71,7 +88,7 @@ bool same_exact(const Vec& a, const Vec& b)
 // ── 固定夹具：三个参数张量（含 (n,1)/(1,n)），正负混合，部分梯度为 0 ──────
 struct Fixture
 {
-    std::shared_ptr<nn::ComputeEngine> owner = nn::create_cpu_engine();
+    std::shared_ptr<nn::ComputeEngine> owner = make_engine();
     nn::ComputeEngine& engine = *owner;
     std::vector<nn::Tensor> params, grads;
     std::vector<nn::TensorRef> pref, gref;
@@ -350,7 +367,7 @@ void test_independent_reference()
 
     auto run = [&](const char* name, bool momentum, bool adam, bool decay_first, bool use_wd)
     {
-        auto owner = nn::create_cpu_engine();
+        auto owner = make_engine();
         nn::ComputeEngine& e = *owner;
         auto param = upload(e, rows, cols, p0);
         auto grad = upload(e, rows, cols, g1);
@@ -400,7 +417,7 @@ void test_independent_reference()
     }
     // 零梯度 + 零矩 ⇒ 只有衰减（AdamW）
     {
-        auto owner = nn::create_cpu_engine();
+        auto owner = make_engine();
         nn::ComputeEngine& e = *owner;
         auto param = upload(e, rows, cols, p0);
         auto grad = upload(e, rows, cols, Vec(p0.size(), 0.0));
@@ -421,9 +438,16 @@ void test_independent_reference()
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-    std::cout << "update_recipe_test（B02：更新配方声明 / 帧内系数 / 断点载入）\n";
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::string_view arg(argv[i]);
+        if (arg == "--gpu") g_gpu = true;
+        else return 2;
+    }
+    std::cout << "update_recipe_test（B02：更新配方声明 / 帧内系数 / 断点载入）"
+              << (g_gpu ? " [gpu]" : " [cpu]") << "\n";
     test_declaration_matches_implementation();
     test_precision_is_not_latched();
     test_load_state_two_phase();
