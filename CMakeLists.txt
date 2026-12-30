@@ -1549,6 +1549,16 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
     # Tape 入口委托（求导不重发射前向图，与图 API 逐位一致）。
     nn_add_test_target(tensor_graph_test)
 
+    # ── B01：声明的损失（一份数值、一个种子、一处符号）──────────────────────
+    # [1] 一热稠密 ↔ 稀疏等价（分子/单位/种子/正损失）；[2] 软标签不重归一化 +
+    # 掩码只改稀疏声明的分母；[3] 越界标签不贡献、不越界 gather、不改写成有效类别；
+    # [4] 目标错长/类别数不符/vocab 越界/MSE 形状的拒绝分类；[5] 零有效单位（无 0/0）；
+    # [6] ±1e4 极端有限 logits 的稳定形式；[7] MSE（单位 = 元素数，与 CE 同一票据）；
+    # [8] Tape 委托同一节点（恒等权重下与直调逐位同级 + MSE dW 对中心差分）；
+    # [9] 多目标 λ₁L₁+λ₂L₂（分母独立：逐头梯度/共同输入导数/共享参数总导数）；
+    # [10] 票据累积与回读独立性（单位相加、均值不依赖回读槽）。
+    nn_add_test_target(loss_definition_test)
+
     # ── issue #31：epoch/step 学习率调度（multistep / step_cosine / 统一 warmup）─
     # [1] constant 兜底；[2] cosine warmup+退火+越界钳；[3] multistep ×gamma；
     # [4] step_cosine 分段重启（SGDR）+ 末段吸收余数；[5] warmup 对所有 schedule；
@@ -1666,6 +1676,9 @@ if(NN_ENABLE_TESTS)
     nn_add_test_variant(tensor_tape_test_gpu tensor_tape_test --gpu)
     nn_add_test_variant(run_driver_test_gpu run_driver_test --gpu)
     nn_add_test_variant(holdout_tagger_test_gpu holdout_tagger_test --gpu)
+    # 损失声明/单位/符号边界在 GPU 上走不同内核（fold logsumexp、稀疏 RowGather），
+    # 同一套判据必须在 Vulkan 上复验；无设备返回 77 = SKIP。
+    nn_add_test_variant(loss_definition_test_gpu loss_definition_test --gpu)
     nn_add_test_variant(autodiff_session_gpu autodiff_session_test --gpu)
     nn_add_test_variant(tensor_graph_test_gpu tensor_graph_test --gpu)
     nn_add_test_variant(text_trainer_update_gpu text_trainer_test --update-gpu)
