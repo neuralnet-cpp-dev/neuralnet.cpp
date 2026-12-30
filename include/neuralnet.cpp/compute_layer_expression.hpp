@@ -54,6 +54,26 @@ public:
 
     [[nodiscard]] const char* layer_name() const noexcept override { return "ExpressionLayer"; }
 
+    // 声明式前向：调用方给出"当批输入 + 持久参数 → logits"的纯组合，只允许调用
+    // `TensorTape` 的发射方法（同一份发射代码也解释了"图长什么样"）。未设置 = A01 的
+    // 单一投影 W·x。形状契约仍由层的 (in_features, out_features) 保证：输入行数 =
+    // in_features、输出行数 = out_features，列数随批。
+    //
+    // 参数仍是**一个**张量：同一权重在声明里用多次（编码 + 转置解码、残差等）不改变
+    // 参数数量，梯度按参数绑定累加一次 ⇒ 每个 update 只写一次参数。
+    using Declaration = exstl::Result<TensorTape::Value> (*)(TensorTape& tape,
+                                                             const TensorTape::Value& input,
+                                                             const TensorTape::Value& weight);
+
+    [[nodiscard]] exstl::Result<void> set_declaration(Declaration fn)
+    {
+        if (binding_state() != BindingState::unbound)
+            EX_FAIL("ExpressionLayer: 声明必须在 init(engine) 之前设置");
+        if (fn == nullptr) EX_FAIL("ExpressionLayer: 空声明");
+        decl_ = fn;
+        return {};
+    }
+
     [[nodiscard]] PrecisionSupport precision_support() const override
     {
         const PrecisionSet f32 = PrecisionSet::of({Precision::F32});
@@ -94,7 +114,9 @@ public:
         auto tape = std::make_unique<TensorTape>(engine_ref());
         EX_TRY(x, tape->input(input));
         EX_TRY(w, tape->input(w_));
-        EX_TRY(y, tape->matmul(*w, *x));
+        EX_TRY(y, decl_ != nullptr ? decl_(*tape, *x, *w) : tape->matmul(*w, *x));
+        if (y->tensor().rows() != out_features_ || y->tensor().cols() != input.cols())
+            EX_FAIL("ExpressionLayer forward: 声明的输出形状与 (out_features, 批) 不符");
         Tensor logits = y->tensor();
         ctx_ = Ctx{std::move(tape), *x, *w, *y};
         return logits;
@@ -135,6 +157,7 @@ private:
 
     std::size_t in_features_;
     std::size_t out_features_;
+    Declaration decl_ = nullptr;
     std::vector<Scalar> initial_;
     Tensor w_;
     Tensor grad_w_;

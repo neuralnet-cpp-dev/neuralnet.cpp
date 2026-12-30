@@ -30,7 +30,9 @@
 #include <exstl/error_macros.hpp>
 import nn.engine;
 import nn.expr;
+import nn.layer;
 import nn.loss;
+import nn.model;
 
 namespace
 {
@@ -1572,6 +1574,312 @@ exstl::Result<void> attention(nn::ComputeEngine& e)
     return {};
 }
 
+// ── 共享权重（A03 第三个组合）：同一权重用于编码与转置解码，再带残差 ──────────
+//   enc = W·x    (d, N)
+//   dec = Wᵀ·enc (d, N)
+//   y   = dec + x
+// 两个使用点对 dW 的局部贡献各自可算，参数只接收它们的和，并且一个 update 只写一次。
+exstl::Result<nn::TensorTape::Value> encode_decode(nn::TensorTape& tape,
+                                                   const nn::TensorTape::Value& input,
+                                                   const nn::TensorTape::Value& weight)
+{
+    EX_TRY(encoded, tape.matmul(weight, input));
+    EX_TRY(decoded, tape.matmul(weight, *encoded, /*transpose_a=*/true));
+    EX_TRY(out, tape.add(*decoded, input));
+    return out;
+}
+
+struct SharedRef
+{
+    Vec enc; // (d, N)
+    Vec dlogits; // (d, N)：CE 的均值种子
+    Vec dec_term; // dW 中来自 dec = Wᵀ·enc 的贡献（(d,d) 行主序）
+    Vec enc_term; // dW 中来自 enc = W·x 的贡献
+    Vec dw; // 两个使用点之和
+    Vec dx; // 残差 + 编码两条路径
+    double loss_mean = 0.0;
+    std::size_t units = 0;
+};
+
+SharedRef shared_reference(const Vec& w, const Vec& x, std::size_t d, std::size_t pos,
+                           const std::vector<std::size_t>& labels, const std::vector<double>& mask)
+{
+    SharedRef r;
+    r.enc.assign(d * pos, 0.0);
+    r.dlogits.assign(d * pos, 0.0);
+    for (std::size_t t = 0; t < pos; ++t)
+        for (std::size_t i = 0; i < d; ++i)
+        {
+            double acc = 0.0;
+            for (std::size_t k = 0; k < d; ++k)
+                acc += w[i * d + k] * x[k * pos + t];
+            r.enc[i * pos + t] = acc;
+        }
+    for (std::size_t t = 0; t < pos; ++t)
+    {
+        if (mask[t] < 0.5) continue;
+        ++r.units;
+        std::vector<double> y(d);
+        double m = -std::numeric_limits<double>::infinity();
+        for (std::size_t c = 0; c < d; ++c)
+        {
+            double acc = x[c * pos + t]; // 残差
+            for (std::size_t j = 0; j < d; ++j)
+                acc += w[j * d + c] * r.enc[j * pos + t];
+            y[c] = acc;
+            m = std::max(m, acc);
+        }
+        double total = 0.0;
+        for (double v : y)
+            total += std::exp(v - m);
+        const double lse = m + std::log(total);
+        r.loss_mean += lse - y[labels[t]];
+        for (std::size_t c = 0; c < d; ++c)
+            r.dlogits[c * pos + t] = std::exp(y[c] - lse) - (c == labels[t] ? 1.0 : 0.0);
+    }
+    if (r.units)
+    {
+        r.loss_mean /= static_cast<double>(r.units);
+        for (auto& v : r.dlogits)
+            v /= static_cast<double>(r.units);
+    }
+    else r.loss_mean = 0.0;
+    // denc = W·dlogits（dec = Wᵀ·enc 的链式项）；dW 的两个使用点分别是
+    //   dec 处：enc ⊗ dlogits（(j,i) 累加 enc[j]·dlogits[i]）
+    //   enc 处：denc ⊗ x    （(i,k) 累加 denc[i]·x[k]）
+    Vec denc(d * pos, 0.0);
+    for (std::size_t j = 0; j < d; ++j)
+        for (std::size_t t = 0; t < pos; ++t)
+        {
+            double acc = 0.0;
+            for (std::size_t c = 0; c < d; ++c)
+                acc += w[j * d + c] * r.dlogits[c * pos + t];
+            denc[j * pos + t] = acc;
+        }
+    r.dec_term.assign(d * d, 0.0);
+    r.enc_term.assign(d * d, 0.0);
+    for (std::size_t j = 0; j < d; ++j)
+        for (std::size_t i = 0; i < d; ++i)
+        {
+            double acc = 0.0;
+            for (std::size_t t = 0; t < pos; ++t)
+                acc += r.enc[j * pos + t] * r.dlogits[i * pos + t];
+            r.dec_term[j * d + i] = acc;
+        }
+    for (std::size_t i = 0; i < d; ++i)
+        for (std::size_t k = 0; k < d; ++k)
+        {
+            double acc = 0.0;
+            for (std::size_t t = 0; t < pos; ++t)
+                acc += denc[i * pos + t] * x[k * pos + t];
+            r.enc_term[i * d + k] = acc;
+        }
+    r.dw.assign(d * d, 0.0);
+    for (std::size_t i = 0; i < d * d; ++i)
+        r.dw[i] = r.dec_term[i] + r.enc_term[i];
+    r.dx.assign(d * pos, 0.0);
+    for (std::size_t k = 0; k < d; ++k)
+        for (std::size_t t = 0; t < pos; ++t)
+        {
+            double acc = r.dlogits[k * pos + t]; // 残差路径
+            for (std::size_t i = 0; i < d; ++i)
+                acc += w[i * d + k] * denc[i * pos + t];
+            r.dx[k * pos + t] = acc;
+        }
+    return r;
+}
+
+exstl::Result<void> shared_weight(nn::ComputeEngine& e)
+{
+    Rng rng(0x5A11EDull);
+    const std::size_t d = 3, pos = 4;
+    const Vec w0 = rng.values(d * d, 1.0);
+    const Vec xv = rng.values(d * pos, 1.0);
+    std::vector<std::size_t> labels(pos);
+    std::vector<double> mask_f(pos);
+    std::vector<nn::Scalar> mask(pos);
+    for (std::size_t t = 0; t < pos; ++t)
+    {
+        labels[t] = rng.pick(0, d - 1);
+        mask[t] = (t % 3 == 2) ? nn::Scalar{0} : nn::Scalar{1};
+        mask_f[t] = static_cast<double>(mask[t]);
+    }
+    mask[0] = nn::Scalar{1};
+    mask_f[0] = 1.0;
+    const auto ref = shared_reference(w0, xv, d, pos, labels, mask_f);
+
+    // (a) 图级：两个使用点的局部贡献之和就是参数的梯度（不是其中一个、也不是两倍）。
+    {
+        nn::TensorGraphRecorder rec;
+        auto x = EX_UNWRAP(rec.input({d, pos}));
+        auto w = EX_UNWRAP(rec.input({d, d}));
+        auto enc = EX_UNWRAP(rec.matmul(w, x));
+        auto dec = EX_UNWRAP(rec.matmul(w, enc, true, false));
+        auto y = EX_UNWRAP(rec.add(dec, x));
+        auto graph = EX_UNWRAP(rec.seal());
+        if (!close_enough(
+                EX_UNWRAP(download(
+                    e, EX_UNWRAP(nn::execute_graph(*graph, e,
+                                                   std::array{EX_UNWRAP(upload(e, d, xv)),
+                                                              EX_UNWRAP(upload(e, d, w0))}))
+                           .tensor(enc.id()))),
+                ref.enc, 2e-5, "[12] enc"))
+            EX_FAIL("[12] the encoding disagrees with reference");
+
+        auto xt = EX_UNWRAP(upload(e, d, xv));
+        auto wt = EX_UNWRAP(upload(e, d, w0));
+        auto run = EX_UNWRAP(nn::execute_graph(*graph, e, std::array{xt, wt}));
+        auto seed = EX_UNWRAP(upload(e, d, rng.values(d * pos, 1.0))); // 上游由测试提供
+        auto deriv = EX_UNWRAP(nn::TensorGraphDerivative::build(*graph, y, std::array{w, x}));
+        auto grads = EX_UNWRAP(deriv.run(e, run, seed));
+        const Vec gwa = EX_UNWRAP(download(e, (grads)[0]));
+        const Vec gxa = EX_UNWRAP(download(e, (grads)[1]));
+        // 同一组上游种子在 double 里重算（两个使用点分别累加后相加）。
+        Vec seed_v(d * pos);
+        {
+            auto host = EX_UNWRAP(download(e, seed));
+            for (std::size_t i = 0; i < seed_v.size(); ++i)
+                seed_v[i] = host[i];
+        }
+        // 用种子替换 CE 种子：直接按定义重算两份贡献。
+        auto terms = [&](const Vec& seeds, const Vec& wv, const Vec& xw)
+        {
+            SharedRef r;
+            r.dec_term.assign(d * d, 0.0);
+            r.enc_term.assign(d * d, 0.0);
+            Vec enc(d * pos, 0.0), denc(d * pos, 0.0);
+            for (std::size_t t = 0; t < pos; ++t)
+                for (std::size_t i = 0; i < d; ++i)
+                {
+                    double acc = 0.0;
+                    for (std::size_t k = 0; k < d; ++k)
+                        acc += wv[i * d + k] * xw[k * pos + t];
+                    enc[i * pos + t] = acc;
+                }
+            for (std::size_t j = 0; j < d; ++j)
+                for (std::size_t t = 0; t < pos; ++t)
+                {
+                    double acc = 0.0;
+                    for (std::size_t c = 0; c < d; ++c)
+                        acc += wv[j * d + c] * seeds[c * pos + t];
+                    denc[j * pos + t] = acc;
+                }
+            for (std::size_t j = 0; j < d; ++j)
+                for (std::size_t i = 0; i < d; ++i)
+                {
+                    double acc = 0.0;
+                    for (std::size_t t = 0; t < pos; ++t)
+                        acc += enc[j * pos + t] * seeds[i * pos + t];
+                    r.dec_term[j * d + i] = acc;
+                }
+            for (std::size_t i = 0; i < d; ++i)
+                for (std::size_t k = 0; k < d; ++k)
+                {
+                    double acc = 0.0;
+                    for (std::size_t t = 0; t < pos; ++t)
+                        acc += denc[i * pos + t] * xw[k * pos + t];
+                    r.enc_term[i * d + k] = acc;
+                }
+            r.dw.assign(d * d, 0.0);
+            for (std::size_t i = 0; i < d * d; ++i)
+                r.dw[i] = r.dec_term[i] + r.enc_term[i];
+            r.dx.assign(d * pos, 0.0);
+            for (std::size_t k = 0; k < d; ++k)
+                for (std::size_t t = 0; t < pos; ++t)
+                {
+                    double acc = seeds[k * pos + t];
+                    for (std::size_t i = 0; i < d; ++i)
+                        acc += wv[i * d + k] * denc[i * pos + t];
+                    r.dx[k * pos + t] = acc;
+                }
+            return r;
+        }(seed_v, w0, xv);
+        if (!close_enough(gwa, terms.dw, 3e-4, "[12] dW (shared sites)"))
+            EX_FAIL("[12] the shared weight's gradient is not the sum of its use sites");
+        if (!close_enough(gxa, terms.dx, 3e-4, "[12] dX"))
+            EX_FAIL("[12] the residual path's input gradient disagrees");
+        // 只有 dec 使用点或只有 enc 使用点的贡献都**不能**单独解释总梯度。
+        const auto differs = [](const Vec& a, const Vec& b)
+        {
+            double worst = 0.0;
+            for (std::size_t i = 0; i < a.size(); ++i)
+                worst = std::max(worst, std::abs(a[i] - b[i]));
+            return worst > 1e-3;
+        };
+        if (!differs(gwa, terms.dec_term) || !differs(gwa, terms.enc_term))
+            EX_FAIL("[12] one use site alone explains the shared gradient");
+    }
+
+    // (b) 会话路径：一个 update 只写一次参数（写两次会得到 2·lr·g）。
+    {
+        nn::Model model(e);
+        auto layer = std::make_unique<nn::ExpressionLayer>(d, d);
+        EX_TRY_CHECK(layer->set_declaration(&encode_decode));
+        {
+            std::vector<nn::Scalar> packed(w0.begin(), w0.end());
+            EX_TRY_CHECK(layer->set_initial_weight(std::span<const nn::Scalar>(packed)));
+        }
+        EX_TRY_CHECK(model.add_layer(std::move(layer)));
+        nn::TrainingConfig cfg;
+        cfg.optimizer = "sgd";
+        cfg.lr = 0.1f;
+        cfg.weight_decay = 0.0f;
+        cfg.grad_accum_steps = 1;
+        auto session = EX_UNWRAP(nn::TrainingSession::create(std::move(model), cfg));
+        if (session.model().parameters().size() != 1)
+            EX_FAIL("[12] the shared weight must stay a single parameter");
+        if (session.model().param_gradients().size() != 1)
+            EX_FAIL("[12] the shared weight must have a single gradient slot");
+
+        auto step = [&]() -> exstl::Result<Vec>
+        {
+            auto input = EX_UNWRAP(upload(e, d, xv));
+            nn::CrossEntropyLoss loss;
+            nn::TrainingStepOptions opts;
+            opts.lr = 0.1f;
+            opts.normalization_units = 1; // 回调给的就是均值梯度：不再二次缩放
+            auto report = EX_UNWRAP(session.train_step(
+                input, opts,
+                [&](nn::Model& inner, nn::ComputeEngine& eng,
+                    const nn::Tensor& in) -> exstl::Result<nn::TrainingStepOutput>
+                {
+                    EX_TRY(logits, inner.forward(in));
+                    std::size_t units = 0;
+                    EX_TRY(loss_sum, loss.forward_sparse_sum(
+                                         eng, *logits, std::span<const std::size_t>(labels),
+                                         std::span<const nn::Scalar>(mask), d, units));
+                    // 交出的是**种子**：模型的反向由会话按自己的事务顺序调用，
+                    // 测试不从回调里干预（A01 的接入契约）。
+                    EX_TRY(seed, loss.backward());
+                    return nn::TrainingStepOutput{std::move(*seed), 1, std::move(*loss_sum), units};
+                }));
+            if (report.microsteps_accumulated != 1) EX_FAIL("[12] accumulation count");
+            if (!report.loss_sum.valid()) EX_FAIL("[12] the session dropped the loss");
+            return download(e, session.model().parameters()[0].get());
+        };
+
+        // 第一步：参考在 w0 处算出的 CE 均值梯度。
+        const double lr = 0.1;
+        const Vec first = EX_UNWRAP(step());
+        Vec expect1(d * d);
+        for (std::size_t i = 0; i < d * d; ++i)
+            expect1[i] = w0[i] - lr * ref.dw[i];
+        if (!close_enough(first, expect1, 3e-4, "[12] W after one step"))
+            EX_FAIL("[12] one update must apply the shared gradient exactly once");
+
+        // 第二步：参考在第一步之后的权重处重算（非零初态掩盖不了断路）。
+        const auto ref2 = shared_reference(expect1, xv, d, pos, labels, mask_f);
+        const Vec second = EX_UNWRAP(step());
+        Vec expect2(d * d);
+        for (std::size_t i = 0; i < d * d; ++i)
+            expect2[i] = expect1[i] - lr * ref2.dw[i];
+        if (!close_enough(second, expect2, 3e-4, "[12] W after two steps"))
+            EX_FAIL("[12] the second update must also write the parameter exactly once");
+        if (session.state().optimizer_step != 2) EX_FAIL("[12] optimizer step count");
+    }
+    return {};
+}
+
 exstl::Result<void> device_domain(nn::ComputeEngine& gpu)
 {
     // 只在 GPU 变体里跑：CPU 张量绑到 GPU 图上必须被拒绝（设备域不符）。
@@ -1622,7 +1930,8 @@ int main(int argc, char** argv)
                            {"tape_delegation", tape_delegation},
                            {"mask_domain", mask_domain},
                            {"vocab_projection", vocab_projection},
-                           {"attention", attention}};
+                           {"attention", attention},
+                           {"shared_weight", shared_weight}};
     for (const auto& item : cases)
     {
         std::cout << "[run] " << item.name << '\n';
