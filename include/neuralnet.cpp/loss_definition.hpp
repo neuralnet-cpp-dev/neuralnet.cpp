@@ -324,7 +324,8 @@ bind_targets(ComputeEngine& engine, const LossDefinition& def, const Tensor& den
 // ── 实现：单一数学定义，两种承载 ────────────────────────────────────────
 // 每个实现的输入输出契约一致：读 output（+目标），写「分子 (1,1)」与「种子」。
 
-// 稠密 CE（B01-E2）：稳定列 softmax → Σ T·log_softmax；种子 (softmax − T)/units。
+// 稠密 CE（B01-E2）：稳定列 softmax → Σ T·log_softmax；
+// 种子 = (softmax·ΣT − T)/units（ΣT = 逐列目标质量，可为 ≠ 1 的软标签）。
 [[nodiscard]] inline exstl::Result<LossObjective>
 dense_cross_entropy(ComputeEngine& engine, const LossDefinition& def, const Tensor& output,
                     const Tensor& target, Scalar seed_scale, Tensor* seed, Tensor* seed_reuse)
@@ -355,8 +356,16 @@ dense_cross_entropy(ComputeEngine& engine, const LossDefinition& def, const Tens
                                     classes, batch, stable);
     EX_TRY_CHECK(log_softmax);
 
-    // 种子：(softmax − T)·(1/units)。先算，再让调用方决定是否原地覆写输出。
-    auto grad_expr = (dsl::leaf(*softmax) - dsl::leaf(target)) * dsl::rparam(seed_scale);
+    // 种子 = (softmax·ΣT − T)·(1/units)。
+    // ΣT = 该列目标质量，**不假设为 1**：∂(Σ T·log_softmax)/∂z_i = T_i − p_i·ΣT，
+    // 少了 ×ΣT 就是"梯度方向对、尺度差 ΣT 倍"，在软标签（ΣT≠1）上直接错。
+    // 单热稠密（ΣT 恰好 1.0）时 softmax·1.0 逐位不变 ⇒ 旧数值锚不动。
+    // 逐列一次行归约（`col_reduce_sum` → (1,cols)，与列 softmax 同轴）。
+    auto target_mass =
+        dsl::compute_reduce(engine, dsl::col_reduce_sum(dsl::leaf(target)), classes, batch, stable);
+    EX_TRY_CHECK(target_mass);
+    auto grad_expr = (dsl::leaf(*softmax) * dsl::col_broadcast(*target_mass) - dsl::leaf(target)) *
+                     dsl::rparam(seed_scale);
     if (seed_reuse != nullptr && seed_reuse->valid() && seed_reuse->rows() == classes &&
         seed_reuse->cols() == batch && seed_reuse->precision() == output.precision())
     {

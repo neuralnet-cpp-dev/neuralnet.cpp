@@ -192,13 +192,17 @@ CeRef ce_dense_ref(const DMat& z, const DMat& t)
         for (std::size_t r = 0; r < z.r; ++r)
             total += std::exp(z(r, c) - m);
         const double lse = m + std::log(total);
+        // 逐列目标质量 ΣT：软标签列和 ≠ 1 时梯度是 p·ΣT − T（不是 p − T）。
+        double mass = 0.0;
         for (std::size_t r = 0; r < z.r; ++r)
         {
             o.per_col[c] += t(r, c) * (z(r, c) - lse);
-            o.seed(r, c) = std::exp(z(r, c) - lse);
+            mass += t(r, c);
         }
         for (std::size_t r = 0; r < z.r; ++r)
-            o.seed(r, c) = (o.seed(r, c) - t(r, c)) / double(o.units);
+            o.seed(r, c) = std::exp(z(r, c) - lse);
+        for (std::size_t r = 0; r < z.r; ++r)
+            o.seed(r, c) = (o.seed(r, c) * mass - t(r, c)) / double(o.units);
         o.sum += o.per_col[c];
     }
     o.mean = -o.sum / static_cast<double>(o.units);
@@ -377,9 +381,38 @@ void test_soft_labels_and_mask(nn::ComputeEngine& e)
     const auto dense_obj = dense_loss.objective();
     const auto dense_ref = ce_dense_ref(f.logits, soft);
     CHECK(close_dmat(to_dmat(e, dense_seed), dense_ref.seed, 2e-5, "软标签种子 vs 参考"),
-          "软标签种子 = (softmax − T)/列数（不重归一化）");
+          "软标签种子 = (softmax·ΣT − T)/列数（不重归一化、不假设 ΣT=1）");
     CHECK(close_scalar(host_mean(e, dense_obj), dense_ref.mean, 2e-5, "软标签正损失"),
           "软标签正损失 = −Σ T·log_softmax/列数");
+
+    // 独立判据（**不共用**上面的参考推导）：分子对 logits 的中心差分必须等于
+    // −units·seed。列和取 0.7/1.3，任何漏乘 ΣT 的写法在这里差 ~30%。
+    {
+        // h 的取值由 f32 噪声预算决定：分子的 f32 舍入 ~2e-7，中心差分把它放大成
+        // 2e-7/(2h)。h=1e-3 时噪声 ~1e-4（实测 1.1e-4）已经不判据；h=1e-2 时噪声
+        // ~1e-5、截断项 ~h²/6·|∂³| ≲ 2e-5 ⇒ 判据 5e-5。而被测缺陷（漏乘 ΣT）在
+        // 这些坐标上是 3e-3 ~ 1e-2 量级，判别力有 100 倍余量。
+        constexpr double h = 1e-2;
+        auto fd_seed = [&](std::size_t row, std::size_t col)
+        {
+            auto numer = [&](double delta)
+            {
+                DMat z = f.logits;
+                z(row, col) += delta;
+                nn::CrossEntropyLoss probe;
+                std::ignore =
+                    EX_UNWRAP(probe.forward_dense_sum(e, upload_mat(e, z), upload_mat(e, soft)));
+                return static_cast<double>(to_dmat(e, probe.objective().sum())(0, 0));
+            };
+            return -(numer(h) - numer(-h)) / (2 * h) / static_cast<double>(f.cols);
+        };
+        const DMat got = to_dmat(e, dense_seed);
+        double worst = 0.0;
+        for (std::size_t col : {std::size_t{0}, std::size_t{1}})
+            for (std::size_t row : {std::size_t{0}, f.labels[col], f.classes - 1})
+                worst = std::max(worst, std::fabs(fd_seed(row, col) - got(row, col)));
+        CHECK(worst < 5e-5, "软标签种子对分子中心差分（独立于参考实现）");
+    }
 
     nn::CrossEntropyLoss sparse_loss;
     std::size_t units = 0;
