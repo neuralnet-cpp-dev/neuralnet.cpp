@@ -437,6 +437,8 @@ auto report = EX_UNWRAP(session.train_step(
 | `internal/36-compromise-ledger.md` | **模块迁移妥协式设计台账**：为解锁验收门引入的绕行逐条登记（C1–C6），**门 G 前必须逐条消灭、不得转正**；根因级修复不入表 |
 | `internal/37-review-remaining-items.md` | **11-02/11-09 两轮全库审查的剩余项台账**：**四项已全部处置完毕（2026-11-10）**——#P13 否决（A/B 负收益）、#P10-③ fold 后收尾落地、注释项修正、Linux `.so` 消费方录制 WSL 实机复验（P10-④ 10/10，留证 36 号 C1；2 项 WSL 环境差异记边界观察）；两份审查报告已移除（原文 git `0cef8d8`/`048bd75`） |
 | `internal/38-model-level-fusion.md` | **Model 级融合试点设计（P4-5，TODO 未实施）**：首跑/手动捕获一次 model forward/backward → 训练步只执行模型级融合计划；结构障碍草案（backward 缓存显式写穿、录制内归约、分段预算）+ 四期计划 + 验收；裁定与评估归因见 history「Model 级融合撤销否决并裁定试点」 |
+| `internal/42-training-implementation-handoff.md` | 40、41 号剩余实施任务与验收手册。接手先核对基线及暂缓项，按卡交付公共语义、状态和设备证据。 |
+| `internal/41-unified-semantics-audit.md` | 统一语义与单一训练路径架构审查。实施 40 号前先读，按 §5 验收公共入口与数值状态。 |
 | `internal/40-training-step-graph.md` | 整步训练图 G0 已建立 GPT、MNIST 与表达式基线，见 `research/training-step-graph/REPORT.md`。仅探针构建可用 `NN_STEP_TRACE=1` 配合 `NN_PROFILE_TRACE` 导出逐步清单。G1～G5 待实施 |
 | `internal/39-dataset-streaming.md` | **流式数据集加载设计（P2-4 后半，TODO 未实施）**：`.nndataset` 的 `doc_index` 零 IO 反演每 doc token 前缀和（2.1M docs / 9 ms）+ **只读内存映射由 `kvrec` 提供**（`kvrec::MappedFile`，nn 只消费）⇒ 启动 O(1)、内存交给页缓存；nn 侧 `TextCorpusMode`/`TextCorpusView` 两后端 + 单一装配实现 + **异步预取环形（P1.5，`data/wait` p99≈0 验收）** + 逐位对拍门禁。实测依据 `research/dataset_load/`。改数据集加载/`TextSampleSet` 前读本文 |
 | `internal/19-unified-dataset.md` | **统一数据集格式与加载（`.nndataset`/`.nnvocab`/KVRecord v2，2026-10-05 设计定稿、阶段一~三已实施）：裁决记录、KVRecord v2 规范、文件布局、`nn::Dataset`/`dataset_gen`/`dataset_convert`/模型 v6 分期落地与兼容迁移。接数据集相关任务前读本文** |
