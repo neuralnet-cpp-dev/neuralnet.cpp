@@ -1541,6 +1541,14 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
     # 判据红灯 / 第二个更新 / 失败清理；训练断言全部走 RunDriver→Session 产品路径。
     nn_add_test_target(autodiff_session_test)
 
+    # ── A02：即时 Tape → 可派生 / 可解释 / 可捕获的表达（TensorGraph）──────
+    # 断言 = 同一建模语句"只记录"与"即时求值"产生同一结构 / 同一输出 / 同一导数程序 /
+    # 逐位相同的梯度；四种转置组合对 double 参考 + 中心差分；扇出与重复操作数稳定累加；
+    # 保存集由拉回规则推导；一次建图一次求导后 A/B 两组绑定重放（计数零增量）；
+    # 外图值 / 形状 / 精度 / 保存值被改写 / 断开目标 / 终态后再发射全部拒绝；
+    # Tape 入口委托（求导不重发射前向图，与图 API 逐位一致）。
+    nn_add_test_target(tensor_graph_test)
+
     # ── issue #31：epoch/step 学习率调度（multistep / step_cosine / 统一 warmup）─
     # [1] constant 兜底；[2] cosine warmup+退火+越界钳；[3] multistep ×gamma；
     # [4] step_cosine 分段重启（SGDR）+ 末段吸收余数；[5] warmup 对所有 schedule；
@@ -1659,6 +1667,7 @@ if(NN_ENABLE_TESTS)
     nn_add_test_variant(run_driver_test_gpu run_driver_test --gpu)
     nn_add_test_variant(holdout_tagger_test_gpu holdout_tagger_test --gpu)
     nn_add_test_variant(autodiff_session_gpu autodiff_session_test --gpu)
+    nn_add_test_variant(tensor_graph_test_gpu tensor_graph_test --gpu)
     nn_add_test_variant(text_trainer_update_gpu text_trainer_test --update-gpu)
     # Keep checkpoint files and mapped training fixtures local to this build.
     if(WIN32)
