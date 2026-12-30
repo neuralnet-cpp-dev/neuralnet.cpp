@@ -395,7 +395,7 @@ public:
     {
         // p -= lr * g（目标传递：原地、单 dispatch）
         return dsl::compute_into(
-            engine_, dsl::leaf(params_[i]) + dsl::leaf(grads_[i]) * dsl::rparam(-c.lr), params_[i]);
+            engine_, dsl::leaf(params_[i]) - dsl::leaf(grads_[i]) * dsl::rparam(c.lr), params_[i]);
     }
 };
 
@@ -445,7 +445,7 @@ public:
                                        velocities_[i]));
         // p -= lr * v（原地、单 dispatch）
         return dsl::compute_into(
-            engine_, dsl::leaf(params_[i]) + dsl::leaf(velocities_[i]) * dsl::rparam(-c.lr),
+            engine_, dsl::leaf(params_[i]) - dsl::leaf(velocities_[i]) * dsl::rparam(c.lr),
             params_[i]);
     }
 };
@@ -1307,7 +1307,7 @@ create_optimizer(std::string_view name, ComputeEngine& engine, std::vector<Tenso
         opt = std::make_unique<SGD>(engine, std::move(params), std::move(grads), lr, precision);
     else if (name == "sgd_momentum")
         opt = std::make_unique<SGDWithMomentum>(engine, std::move(params), std::move(grads), lr,
-                                                0.9, precision);
+                                                beta1, precision);
     else if (name == "adam")
         opt = std::make_unique<Adam>(engine, std::move(params), std::move(grads), lr, beta1, beta2,
                                      1e-8, precision);
