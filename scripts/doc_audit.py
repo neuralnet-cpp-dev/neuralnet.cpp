@@ -76,9 +76,9 @@ REMOVED_FLAGS = {
 # [D] 文档已标注"计划中、尚未实现"的参数（实现后移出本表）
 #   --f16-all：05 号文档明确"text_train/mnist_train 尚无 --f16-all"（Plan B 规划项，
 #   docs/internal/26 §8.B R1）；旧 mem_probe 探针的该参数已随探针删除（T9）。
-#   --data-mode / --prefetch-lookahead：39 号文档的流式后端与异步预取开关，尚未接线。
-PLANNED_FLAGS = {'--stochastic-rounding', '--unit-scaling', '--f16-all', '--data-mode',
-                 '--prefetch-lookahead'}
+#   （--data-mode / --prefetch-lookahead 已随 v1.19.0-pre2 接线进 cli/text_train_config.hpp，
+#    2026-12-27 补审时移出本表。）
+PLANNED_FLAGS = {'--stochastic-rounding', '--unit-scaling', '--f16-all'}
 
 # [F] 历史/已并入测试名（当时目标名，勿再报警）
 #   T9 引擎 .so 化（2026-11-01）后，引擎级测试迁入新仓库 compute.neuralnet.cpp

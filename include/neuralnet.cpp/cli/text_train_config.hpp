@@ -110,7 +110,8 @@ inline void print_text_train_usage(const char* prog)  // inline：同 parse_text
 
     help.section("模型结构");
     help.opt("--model <type>",
-             "旧脚本兼容参数，rapt 展开为全 rla 排布并使用 RoPE；新配置请用 --arch-layout");
+             "旧脚本兼容参数：gpt = 默认全注意力；rapt 展开为全 rla 排布并使用 RoPE"
+             "（不能与显式 --positional-encoding 同用）；新配置请用 --arch-layout");
     help.opt("--positional-encoding <type>",
              "位置编码类型: learned/sinusoidal/alibi/rope (默认: learned)\nlearned: 可学习位置嵌入 "
              "(GPT 原版)\nsinusoidal: 正弦波固定位置编码 (不参与训练)\nalibi: 线性偏置注意力 "
@@ -203,6 +204,7 @@ struct TrainConfig : nn::TextTrainConfig
     bool gpu_enabled = false;
     std::string gpu_device;         // --gpu 的可选设备选择子（空 = 自动选卡）
     nn::PosEncodingType pos_encoding = nn::PosEncodingType::Learned;
+    bool pos_encoding_set = false;   // 显式给了 --positional-encoding（与 --model rapt 冲突校验用）
     nn::ActivationType activation = nn::ActivationType::GeLU;  // FFN 激活
     nn::NormType norm_type = nn::NormType::LayerNorm;           // 归一化层类型
     std::size_t cla_group = 1;                                  // CLA 分组（1=关闭）
@@ -591,6 +593,7 @@ inline bool parse_text_train_model_flags(int argc, char* argv[], int& i, TrainCo
             std::cerr << "未知位置编码类型: " << v << "，可选: learned, sinusoidal, alibi, rope\n";
             std::exit(1);
         }
+        cfg.pos_encoding_set = true;
         return true;
     }
     if (arg == "--activation")
@@ -849,7 +852,13 @@ inline TrainConfig parse_text_train_args(int argc, char* argv[])  // inline：�
     {
         if (!cfg.arch_layout.empty() || cfg.cla_group > 1)
         {
-            std::cerr << "--model rapt cannot override a layer layout\n";
+            std::cerr << "--model rapt 不能与 --arch-layout / --cla-group 同用\n";
+            std::exit(1);
+        }
+        if (cfg.pos_encoding_set && cfg.pos_encoding != nn::PosEncodingType::RoPE)
+        {
+            std::cerr << "--model rapt 需要 RoPE，不能与显式 --positional-encoding 同用"
+                         "（自定义逐层排布请改用 --arch-layout）\n";
             std::exit(1);
         }
         cfg.pos_encoding = nn::PosEncodingType::RoPE;
