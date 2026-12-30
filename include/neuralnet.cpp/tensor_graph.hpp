@@ -23,6 +23,7 @@
 //
 // 本层只做结构、调度与求导：算子仍全部委托引擎（matmul / dsl::compute），与
 // `TensorTape` 原有调用面逐字相同，不新增设备路径，也不复制引擎 IR。
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>

@@ -8,6 +8,7 @@
 // 冻结一张结构图再建导数程序，所以"前向之后继续发射"仍被允许（损失可能被多次请求），
 // 而"重复求导"不会重算前向（`emissions()` 不变、`derivations()` 递增）。
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <span>
