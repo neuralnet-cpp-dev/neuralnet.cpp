@@ -107,11 +107,18 @@ public:
         const auto targets = b.target.size() ? Targets::Dense : Targets::Sparse;
         const auto& cfg = session_.config();
         unsigned visits = 0;
-        nn::UpdateProgram::OptimizerSpec spec{std::nullopt, cfg.clip_grad_norm > 0};
-        if (cfg.optimizer == "adamw") spec.adamw_decay = cfg.weight_decay;
+        nn::UpdateMath math;
+        math.beta1 = cfg.beta1;
+        math.beta2 = cfg.beta2;
+        math.weight_decay = cfg.weight_decay;
+        nn::UpdateProgram::OptimizerSpec spec{cfg.optimizer, math, cfg.clip_grad_norm > 0};
         update_plan_.emplace(EX_UNWRAP(nn::UpdateProgram::capture(
-            [&](nn::ComputeEngine& e) { ++visits; return fixture_.model(e); },
-            b.input.rows(), b.input.cols(), b.docs.size(), targets, cfg.beta1, cfg.beta2, scratch, spec)));
+            [&](nn::ComputeEngine& e)
+            {
+                ++visits;
+                return fixture_.model(e);
+            },
+            b.input.rows(), b.input.cols(), b.docs.size(), targets, spec, scratch)));
         const auto& memory = update_plan_->model_program().graph().workspace();
         std::printf("workspace peak_bytes=%zu reuses=%zu reused_bytes=%zu "
                     "frame_slots=%zu frame_bytes=%zu\n",

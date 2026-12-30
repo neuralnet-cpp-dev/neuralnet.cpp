@@ -210,12 +210,22 @@ public:
                        TrainingStepOptions options,
                        std::function<void(const Tensor&, bool)> observe = {})
     {
-        if ((cfg_.optimizer != "adam" && cfg_.optimizer != "adamw") ||
-            !detail::capture_f32(cfg_.precision) || cfg_.precision.optimizer != Precision::F32 ||
-            cfg_.checkpoint_every || cfg_.activation_offload || state_.accumulation_dirty ||
+        // 入口门槛全部由**声明**判定，不再比优化器名字：
+        //   · 计划与 live 优化器必须是同一份配方（算法/槽/衰减/步号语义/结构超参）；
+        //   · 捕获路径目前只支持 FP32 且不开重算/卸载（重算会让录制区的激活失效）；
+        //   · 裁剪区必须被捕获过；
+        //   · 只有 BiasCorrected 家族要求会话计数与优化器计数同步（无状态算法的
+        //     步号由会话持有，`state_step()` 恒 0）。
+        const UpdateRecipe live = opt_->recipe();
+        if (!same_update_plan(live, plan.recipe()) || !detail::capture_f32(cfg_.precision) ||
+            cfg_.precision.optimizer != Precision::F32 || cfg_.checkpoint_every ||
+            cfg_.activation_offload || state_.accumulation_dirty ||
             (options.clip_grad_norm > 0 && !plan.supports_clipping()) ||
-            state_.optimizer_step != opt_->state_step())
-            EX_FAIL("train_program_step: incompatible FP32 Adam/AdamW plan or session state");
+            (plan.tracks_state_step() && state_.optimizer_step != opt_->state_step()))
+            EX_FAIL("train_program_step: plan/session state mismatch（计划 " +
+                    describe_recipe(plan.recipe()) + "，优化器 " + describe_recipe(live) +
+                    "，session step " + std::to_string(state_.optimizer_step) +
+                    " / optimizer step " + std::to_string(opt_->state_step()) + "）");
         const auto pending = state_.microsteps_in_update;
         if (state_.pending_loss.valid() != (pending != 0) ||
             (!pending && state_.pending_loss.units()))
@@ -350,9 +360,14 @@ public:
         EX_TRY(lm, load_model(path, model_, nullptr, nullptr, WeightLoadIntent::Trainable));
         opt_->set_state_step(loaded->state->optimizer_step);
         EX_TRY(ls, opt_->load_state(loaded->optimizer_blobs));
-        // 会话镜像 = 优化器权威 t（不是 TrainState.counters.global_step：后者是
-        // "下一步位置"的绝对步号，与 Adam 的偏置修正计数不是同一量——issue #42）。
-        state_.optimizer_step = opt_->state_step();
+        // 步号来源按**声明**分流（不是按优化器名）：
+        //   · BiasCorrected 家族：优化器 `t` 是偏置修正的权威计数 ⇒ 会话镜像它
+        //     （不是 counters.global_step：后者是调度索引，warm start 时可能领先）；
+        //   · 无状态算法（SGD / Momentum / Muon）：`state_step()` 恒 0，把会话计数
+        //     镜像成它等于清零 ⇒ 取断点里会话自己的绝对步号 `counters.global_step`。
+        if (opt_->recipe().step == StepRule::BiasCorrected)
+            state_.optimizer_step = opt_->state_step();
+        else state_.optimizer_step = loaded->state->counters.global_step;
         if (loaded->state->counters.lr > 0) set_lr(static_cast<Scalar>(loaded->state->counters.lr));
         clear_accumulation_state_();
         return std::move(loaded->state);
@@ -638,6 +653,8 @@ private:
             EX_FAIL(s.error());
         }
         ++state_.optimizer_step;
+        // 计划路径不调用 `opt_->step()`，偏置修正计数由会话推回优化器
+        // （无状态算法不覆写 set_state_step ⇒ 自然 no-op）。
         if (frame) opt_->set_state_step(state_.optimizer_step);
         state_.current_lr = state_.update_lr;
         NN_PROF_EVENT("ev.param_write", {

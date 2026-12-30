@@ -4,24 +4,36 @@
 #include "compute_optimizer.hpp"
 #include "compute_loss.hpp"
 #include <cmath>
+#include <limits>
 #include <optional>
-#include <typeinfo>
 
 namespace nn
 {
+// 计划的优化器身份：名字 + 结构超参（进计划身份）+ 是否捕获裁剪区。
+// 定义在命名空间作用域：它是捕获入口的默认实参类型，而带默认成员初始化的
+// 嵌套类型不能在同一类的默认实参里就地默认构造。
+struct UpdateOptimizerSpec
+{
+    std::string_view optimizer = "adam";
+    UpdateMath math{};
+    bool clipping = false;
+};
+
 // One fixed-shape update, separated at existing host callbacks and batch fences.
 // The compiled regions own no optimizer, tensors, or per-step coefficients.
+//
+// 与优化器的耦合只有**声明**（`update_recipe.hpp`）：
+//   · 捕获时用真实工厂在录制器上构造同种优化器 → 它自己给出槽表与系数顺序，
+//     本类不做任何 `if (优化器名 == …)` 选路；
+//   · 绑定时比对 live 配方与计划配方（`same_update_plan`），差异即拒绝；
+//   · 每步的 lr / 偏置修正 / 衰减因子从 `coefficients_for` 取（唯一推导点），
+//     按声明顺序绑成运行期标量槽——不进计划身份。
 class UpdateProgram
 {
     using Region = std::shared_ptr<const ModelProgram>;
 
 public:
-    struct OptimizerSpec
-    {
-        // A present zero still requires an AdamW optimizer at bind time.
-        std::optional<Scalar> adamw_decay;
-        bool clipping = false;
-    };
+    using OptimizerSpec = UpdateOptimizerSpec;
     enum class Targets { Sparse, Dense };
     struct Batch
     {
@@ -78,14 +90,13 @@ private:
     TrainingProgram model_;
     Targets kind_;
     LossDefinition definition_;
-    Scalar beta1_, beta2_;
     OptimizerSpec spec_;
+    UpdateRecipe recipe_;   // 计划身份（捕获期由同种优化器实例声明）
     Region loss_, update_, clear_, norm_, scale_;
 
-    UpdateProgram(TrainingProgram program, Targets targets, LossDefinition definition, Scalar beta1,
-                  Scalar beta2, OptimizerSpec spec)
-        : model_(std::move(program)), kind_(targets), definition_(definition), beta1_(beta1),
-          beta2_(beta2), spec_(spec)
+    UpdateProgram(TrainingProgram program, Targets targets, LossDefinition definition,
+                  OptimizerSpec spec)
+        : model_(std::move(program)), kind_(targets), definition_(definition), spec_(spec)
     {
     }
 
@@ -156,25 +167,47 @@ private:
         return {};
     }
 
+    // 优化器区：**由声明驱动**。槽表、系数顺序、衰减/偏置语义全部来自
+    // `Optimizer::recipe()`；本函数不认识任何具体算法。
     exstl::Result<void> record_optimizer_(Model& shadow)
     {
-        // Reuse only FP32 shape witnesses from the model visit. A fresh
-        // recorder gives Adam its own region and independent slot namespace.
         auto rec = std::make_shared<ModelRecorder>(model_.graph().scratch_policy());
         auto& engine = *rec;
         auto params = shadow.parameters();
         auto grads = shadow.param_gradients();
-        Adam detached(engine, params, grads, 0, beta1_, beta2_);
+
+        // 计划身份的早期判定（不构造实例、不分配状态就给出明确原因）。
+        const auto* meta = find_optimizer(spec_.optimizer);
+        if (!meta)
+            EX_FAIL("update program: unknown optimizer '" + std::string(spec_.optimizer) + "'");
+        const UpdateRecipe declared = make_recipe(meta->kind, spec_.math, Precision::F32);
+        if (!declared.captured)
+            EX_FAIL("update program: optimizer '" + std::string(spec_.optimizer) +
+                    "' has no captured execution（" +
+                    std::string(declared.capture_disabled_reason) + "）");
+
+        // 用真实工厂在录制器上构造同种优化器：声明与实现同源，新增算法
+        // 不需要改这里（也不允许它在这里加分支）。
+        EX_TRY(detached, create_optimizer(spec_.optimizer, engine, params, grads, /*lr=*/0,
+                                          spec_.math.weight_decay, PrecisionProfile{},
+                                          spec_.math.beta1, spec_.math.beta2));
+        recipe_ = (*detached)->recipe();
+        if (!same_update_plan(recipe_, declared))
+            EX_FAIL("update program: optimizer recipe disagrees with its own spec（实例 " +
+                    describe_recipe(recipe_) + "，声明 " + describe_recipe(declared) + "）");
+
         std::vector<Tensor> sources, destinations;
         for (auto g : grads) sources.push_back(g.get());
         for (auto p : params) destinations.push_back(p.get());
-        EX_TRY_CHECK(detached.save_state(destinations));
-        const bool decay = spec_.adamw_decay.value_or(0) != 0;
-        EX_TRY_CHECK(rec->begin_kernel(sources, destinations, decay ? 4 : 3));
-        std::optional<Scalar> factor;
-        if (decay) factor = rec->argument(3);
-        EX_TRY_CHECK(detached.emit_update_(rec->argument(0), rec->argument(1),
-                                           rec->argument(2), factor));
+        // 状态槽也是本区的**显式写目标**（顺序 = 断点契约）
+        EX_TRY_CHECK((*detached)->save_state(destinations));
+        EX_TRY_CHECK(rec->begin_kernel(sources, destinations, recipe_.coefficients().size()));
+        UpdateCoefficients args{};
+        const auto coefficients = recipe_.coefficients();
+        for (std::size_t k = 0; k < coefficients.size(); ++k)
+            assign_coefficient(args, coefficients[k],
+                               ModelRecorder::argument(static_cast<std::uint16_t>(k)));
+        EX_TRY_CHECK((*detached)->emit_all_(args));
         EX_TRY(plan, rec->seal_kernel({}));
         update_ = std::move(*plan);
 
@@ -195,6 +228,10 @@ private:
 
 public:
     bool supports_clipping() const noexcept { return spec_.clipping; }
+    // BiasCorrected 家族的计划才要求会话计数与优化器计数同步；无状态算法
+    // （SGD / Momentum / Muon）的步号由会话持有。
+    bool tracks_state_step() const noexcept { return recipe_.step == StepRule::BiasCorrected; }
+    const UpdateRecipe& recipe() const noexcept { return recipe_; }
 
     const TrainingProgram& model_program() const noexcept { return model_; }
     bool accepts_text_batch(const Tensor& input, std::size_t docs, std::size_t vocab) const
@@ -204,20 +241,20 @@ public:
     }
 
     template <class Factory>
-    static exstl::Result<UpdateProgram> capture(Factory&& factory, std::size_t rows,
-        std::size_t cols, std::size_t doc_count, Targets targets,
-        Scalar beta1 = 0.9f, Scalar beta2 = 0.999f,
-        ModelProgram::Scratch scratch = ModelProgram::Scratch::Reuse,
-        OptimizerSpec spec = {std::nullopt, false})
+    static exstl::Result<UpdateProgram>
+    capture(Factory&& factory, std::size_t rows, std::size_t cols, std::size_t doc_count,
+            Targets targets, OptimizerSpec spec = {},
+            ModelProgram::Scratch scratch = ModelProgram::Scratch::Reuse)
     {
-        if (spec.adamw_decay && !std::isfinite(*spec.adamw_decay))
-            EX_FAIL("update program: non-finite weight decay");
+        if (!std::isfinite(spec.math.beta1) || !std::isfinite(spec.math.beta2) ||
+            !std::isfinite(spec.math.eps) || !std::isfinite(spec.math.weight_decay))
+            EX_FAIL("update program: non-finite optimizer hyperparameters");
         auto rec = std::make_shared<ModelRecorder>(scratch);
         EX_TRY(shadow, factory(*rec));
         EX_TRY(program, TrainingProgram::record_(*rec, *shadow, rows, cols, doc_count));
         const auto [classes, count] = program->graph().output_shape();
         EX_TRY(definition, define_(targets, classes, count));
-        UpdateProgram result(std::move(*program), targets, *definition, beta1, beta2, spec);
+        UpdateProgram result(std::move(*program), targets, *definition, spec);
         EX_TRY(ce, result.record_loss_());
         result.loss_ = std::move(*ce);
         EX_TRY_CHECK(result.record_optimizer_(*shadow));
@@ -229,18 +266,13 @@ public:
                               bool final = true) const
     {
         if (!model.engine_bound()) EX_FAIL("update program: model has no engine");
-        if (spec_.adamw_decay)
-        {
-            if (typeid(optimizer) != typeid(AdamW) ||
-                static_cast<AdamW&>(optimizer).wd_ != *spec_.adamw_decay)
-                EX_FAIL("update program: incompatible AdamW decay");
-        }
-        else if (typeid(optimizer) != typeid(Adam))
-            EX_FAIL("update program: expected Adam");
-        auto* adam = static_cast<Adam*>(&optimizer);
-        if (adam->beta1_ != beta1_ ||
-            adam->beta2_ != beta2_ || adam->eps_ != Scalar{1e-8} || !std::isfinite(lr))
-            EX_FAIL("update program: incompatible optimizer");
+        // 计划身份比对取代了逐类型/逐字段检查：任何会影响录制节点或常量的差异
+        // （算法、槽布局、衰减规则、eps 位置、步号语义、β/eps/wd 取值）都在这里拒绝。
+        const UpdateRecipe live = optimizer.recipe();
+        if (!same_update_plan(live, recipe_))
+            EX_FAIL("update program: incompatible optimizer（计划 " + describe_recipe(recipe_) +
+                    "，实际 " + describe_recipe(live) + "）");
+        if (!std::isfinite(lr)) EX_FAIL("update program: non-finite learning rate");
         EX_TRY(frame, model_.bind(model, batch.input, batch.documents));
         auto& e = model.engine();
         EX_TRY(bound,
@@ -266,13 +298,17 @@ public:
         }
         for (auto p : model.parameters()) gradients.push_back(p.get());
         EX_TRY_CHECK(optimizer.save_state(gradients));
-        if (adam->state_step() >= std::numeric_limits<std::size_t>::max())
-            EX_FAIL("update program: Adam step overflow");
-        const auto [first, second] = adam->bias_correction_(adam->state_step() + 1);
-        const auto factor = Adam::decay_factor_(lr, spec_.adamw_decay.value_or(0));
-        const Scalar args[]{lr, first, second, factor.value_or(1)};
-        EX_TRY(update, ModelFrame::bind(update_, e, gradients,
-                                       std::span<const Scalar>(args, factor ? 4 : 3)));
+        // 偏置修正用**将要提交的步号**（state_step + 1）；无状态算法不消费它。
+        if (tracks_state_step() &&
+            optimizer.state_step() == std::numeric_limits<std::uint64_t>::max())
+            EX_FAIL("update program: optimizer step overflow");
+        const UpdateCoefficients c = coefficients_for(recipe_, lr, optimizer.state_step() + 1);
+        std::vector<Scalar> args;
+        const auto coefficients = recipe_.coefficients();
+        args.reserve(coefficients.size());
+        for (auto which : coefficients)
+            args.push_back(coefficient_value(c, which));
+        EX_TRY(update, ModelFrame::bind(update_, e, gradients, args));
         result.finish.emplace(std::move(*update), std::move(*clear), std::move(clip));
         return result;
     }

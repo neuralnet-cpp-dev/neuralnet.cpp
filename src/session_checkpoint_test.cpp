@@ -118,11 +118,14 @@ void test_program_resume(nn::ComputeEngine& engine, const std::string& filename,
     cfg.weight_decay = adamw ? 0.125f : 0.f;
     cfg.clip_grad_norm = adamw ? 0.01f : 0.f;
     cfg.grad_accum_steps = 1;
-    nn::UpdateProgram::OptimizerSpec spec{std::nullopt, adamw};
-    if (adamw) spec.adamw_decay = cfg.weight_decay;
-    const auto program = EX_UNWRAP(nn::UpdateProgram::capture(
-        build, SEQ_LEN, 1, 0, nn::UpdateProgram::Targets::Sparse, cfg.beta1, cfg.beta2,
-        nn::ModelProgram::Scratch::FrameLocal, spec));
+    nn::UpdateMath math;
+    math.beta1 = cfg.beta1;
+    math.beta2 = cfg.beta2;
+    math.weight_decay = cfg.weight_decay;
+    nn::UpdateProgram::OptimizerSpec spec{cfg.optimizer, math, adamw};
+    const auto program = EX_UNWRAP(
+        nn::UpdateProgram::capture(build, SEQ_LEN, 1, 0, nn::UpdateProgram::Targets::Sparse, spec,
+                                   nn::ModelProgram::Scratch::FrameLocal));
 
     auto step = [&](nn::TrainingSession& session, std::size_t index)
     {

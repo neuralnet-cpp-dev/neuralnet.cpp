@@ -278,23 +278,33 @@ public:
         const auto& training = session_.config();
         if (session_.engine().device() != Device::GPU)
             EX_FAIL("TextTrainer: update graph requires a Vulkan training session");
-        if ((training.optimizer != "adam" && training.optimizer != "adamw") ||
-            training.checkpoint_every || training.activation_offload ||
-            !detail::capture_f32(training.precision) || training.precision.optimizer != Precision::F32)
-            EX_FAIL("TextTrainer: update graph needs FP32 Adam/AdamW without recompute or offload");
+        // 门槛由声明决定（与 `TrainingSession::train_program_step` 同一判据，避免两处漂移）。
+        const auto* meta = find_optimizer(training.optimizer);
+        if (!meta) EX_FAIL("TextTrainer: unknown optimizer '" + training.optimizer + "'");
+        UpdateMath math;
+        math.beta1 = training.beta1;
+        math.beta2 = training.beta2;
+        math.weight_decay = training.weight_decay;
+        const UpdateRecipe declared = make_recipe(meta->kind, math, Precision::F32);
+        if (!declared.captured || training.checkpoint_every || training.activation_offload ||
+            !detail::capture_f32(training.precision) ||
+            training.precision.optimizer != Precision::F32)
+            EX_FAIL(
+                "TextTrainer: update graph needs a capturable FP32 optimizer without recompute or "
+                "offload（" +
+                describe_recipe(declared) + "）");
         const std::size_t seq = cfg_.seq_len, batch = micro_batch_size_;
         if (!seq || !batch || seq > std::numeric_limits<std::size_t>::max() / batch)
             EX_FAIL("TextTrainer: invalid capture grid");
-        UpdateProgram::OptimizerSpec spec{std::nullopt, training.clip_grad_norm > 0};
-        if (training.optimizer == "adamw") spec.adamw_decay = training.weight_decay;
+        UpdateProgram::OptimizerSpec spec{training.optimizer, math, training.clip_grad_norm > 0};
         std::vector<Bucket> plans;
         const auto tail = sample_count() % batch;
         for (auto width : {batch, tail})
         {
             if (!width || width > sample_count()) continue;
             EX_TRY(plan, UpdateProgram::capture(factory, seq, width, seq * width,
-                                               UpdateProgram::Targets::Sparse, training.beta1, training.beta2,
-                                               ModelProgram::Scratch::Reuse, spec));
+                                                UpdateProgram::Targets::Sparse, spec,
+                                                ModelProgram::Scratch::Reuse));
             EX_TRY_CHECK(plan->model_program().check(session_.model()));
             if (plan->model_program().graph().output_shape().first != tokenizer_->vocab_size())
                 EX_FAIL("TextTrainer: update graph vocabulary mismatch");
