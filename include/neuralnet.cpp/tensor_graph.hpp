@@ -322,6 +322,7 @@ public:
     // 符号输入（只记录模式：形状即全部信息）。
     [[nodiscard]] exstl::Result<Value> input(TensorGraph::Shape shape)
     {
+        if (engine_) EX_FAIL("tensor graph: the eager recorder binds tensors, not bare shapes");
         if (!shape.valid()) EX_FAIL("tensor graph: expected a nonempty input shape");
         TensorGraph::Node node;
         node.op = TensorGraph::Op::Input;
@@ -668,7 +669,8 @@ TensorGraphDerivative::build(const TensorGraph& forward, const TensorGraph::Valu
             }
             adjoint[i] = g;
         }
-        if (!feeds[i]) continue; // 该分支的导数不被需要
+        // 交集：既是输出的祖先（有伴随）又供某个目标（需要梯度）。两者缺一都跳过。
+        if (!ancestor[i] || !feeds[i]) continue;
         const auto& node = nodes[i];
         const Value& g = *adjoint[i];
         switch (node.op)

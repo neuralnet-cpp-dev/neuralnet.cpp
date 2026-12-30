@@ -602,6 +602,8 @@ exstl::Result<void> rejections(nn::ComputeEngine& e)
     // 非法输入 / 终态 / 快照范围。
     nn::TensorGraphRecorder bad;
     if (bad.input(nn::TensorGraph::Shape{})) EX_FAIL("empty input shape accepted");
+    if (nn::TensorGraphRecorder shaped(e); shaped.input(nn::TensorGraph::Shape{2, 2}))
+        EX_FAIL("a shape-only input on the eager recorder accepted");
     if (bad.input(nn::Tensor{})) EX_FAIL("tensor binding on a recording-only recorder accepted");
     if (bad.seal()) EX_FAIL("empty graph sealed");
     auto v = EX_UNWRAP(bad.input({2, 2}));
