@@ -118,14 +118,13 @@ void test_program_resume(nn::ComputeEngine& engine, const std::string& filename,
     cfg.weight_decay = adamw ? 0.125f : 0.f;
     cfg.clip_grad_norm = adamw ? 0.01f : 0.f;
     cfg.grad_accum_steps = 1;
-    nn::UpdateMath math;
-    math.beta1 = cfg.beta1;
-    math.beta2 = cfg.beta2;
-    math.weight_decay = cfg.weight_decay;
-    nn::UpdateProgram::OptimizerSpec spec{cfg.optimizer, math, adamw};
-    const auto program = EX_UNWRAP(
-        nn::UpdateProgram::capture(build, SEQ_LEN, 1, 0, nn::UpdateProgram::Targets::Sparse, spec,
-                                   nn::ModelProgram::Scratch::FrameLocal));
+    const auto path = (scratch_dir() / filename).string();
+    auto running = EX_UNWRAP(nn::TrainingSession::create(EX_UNWRAP(build(engine)), cfg));
+    // 捕获规格 = live 优化器的声明（不手拼超参）。
+    const nn::UpdateProgram::OptimizerSpec spec = nn::optimizer_spec_of(running.optimizer(), adamw);
+    const auto program = EX_UNWRAP(nn::UpdateProgram::capture(
+        build, SEQ_LEN, 1, 0, nn::cross_entropy_math(nn::TargetFormat::SparseLabels), spec,
+        nn::ModelProgram::Scratch::FrameLocal));
 
     auto step = [&](nn::TrainingSession& session, std::size_t index)
     {
@@ -148,8 +147,6 @@ void test_program_resume(nn::ComputeEngine& engine, const std::string& filename,
               session.optimizer().state_step() == index + 1, "update after rebind advances Adam once");
     };
 
-    const auto path = (scratch_dir() / filename).string();
-    auto running = EX_UNWRAP(nn::TrainingSession::create(EX_UNWRAP(build(engine)), cfg));
     // The update plan must reject another optimizer family or decay before
     // the first parameter write, LR assignment or Adam counter change.
     auto wrong = cfg;

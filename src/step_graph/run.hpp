@@ -103,22 +103,20 @@ public:
     void capture_update(nn::ModelProgram::Scratch scratch)
     {
         const auto& b = batches_[0];
-        using Targets = nn::UpdateProgram::Targets;
-        const auto targets = b.target.size() ? Targets::Dense : Targets::Sparse;
+        // 目标布局决定目标格式；数学种类是固定的交叉熵（本用例的声明）。
+        const nn::LossDefinition loss_math = nn::cross_entropy_math(
+            b.target.size() ? nn::TargetFormat::DenseTargets : nn::TargetFormat::SparseLabels);
         const auto& cfg = session_.config();
         unsigned visits = 0;
-        nn::UpdateMath math;
-        math.beta1 = cfg.beta1;
-        math.beta2 = cfg.beta2;
-        math.weight_decay = cfg.weight_decay;
-        nn::UpdateProgram::OptimizerSpec spec{cfg.optimizer, math, cfg.clip_grad_norm > 0};
+        const nn::UpdateProgram::OptimizerSpec spec =
+            nn::optimizer_spec_of(session_.optimizer(), cfg.clip_grad_norm > 0);
         update_plan_.emplace(EX_UNWRAP(nn::UpdateProgram::capture(
             [&](nn::ComputeEngine& e)
             {
                 ++visits;
                 return fixture_.model(e);
             },
-            b.input.rows(), b.input.cols(), b.docs.size(), targets, spec, scratch)));
+            b.input.rows(), b.input.cols(), b.docs.size(), loss_math, spec, scratch)));
         const auto& memory = update_plan_->model_program().graph().workspace();
         std::printf("workspace peak_bytes=%zu reuses=%zu reused_bytes=%zu "
                     "frame_slots=%zu frame_bytes=%zu\n",

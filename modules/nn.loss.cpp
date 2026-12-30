@@ -20,4 +20,8 @@ using nn::MSELoss;
 using nn::NumeratorSign;
 using nn::TargetFormat;
 using nn::TensorTape;
+using nn::cross_entropy_definition;
+using nn::cross_entropy_math;
+using nn::squared_error_definition;
+using nn::squared_error_math;
 }

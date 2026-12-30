@@ -19,6 +19,16 @@ struct UpdateOptimizerSpec
     bool clipping = false;
 };
 
+// 捕获规格的唯一来源 = **live 优化器的声明**。手拼 `UpdateMath`（从 TrainingConfig
+// 取 β/wd）会与实例的配方漂移——例如 Adam 根本不消费 weight_decay，手拼出来的
+// "adam + wd=0.01" 与实例声明的 "decay=none" 就不是同一份计划（B03 实测撞到）。
+[[nodiscard]] inline UpdateOptimizerSpec optimizer_spec_of(const Optimizer& live,
+                                                           bool clipping = false)
+{
+    const UpdateRecipe& recipe = live.recipe();
+    return UpdateOptimizerSpec{optimizer_kind_name(recipe.kind), recipe.math, clipping};
+}
+
 // One fixed-shape update, separated at existing host callbacks and batch fences.
 // The compiled regions own no optimizer, tensors, or per-step coefficients.
 //
@@ -34,7 +44,6 @@ class UpdateProgram
 
 public:
     using OptimizerSpec = UpdateOptimizerSpec;
-    enum class Targets { Sparse, Dense };
     struct Batch
     {
         const Tensor& input;
@@ -88,27 +97,38 @@ public:
 
 private:
     TrainingProgram model_;
-    Targets kind_;
     LossDefinition definition_;
     OptimizerSpec spec_;
     UpdateRecipe recipe_;   // 计划身份（捕获期由同种优化器实例声明）
     Region loss_, update_, clear_, norm_, scale_;
 
-    UpdateProgram(TrainingProgram program, Targets targets, LossDefinition definition,
-                  OptimizerSpec spec)
-        : model_(std::move(program)), kind_(targets), definition_(definition), spec_(spec)
+    UpdateProgram(TrainingProgram program, LossDefinition definition, OptimizerSpec spec)
+        : model_(std::move(program)), definition_(definition), spec_(spec)
     {
     }
 
-    // 兼容词 → 声明。只翻译目标格式与数学种类，不参与选路（B01-E1/E2）。
-    [[nodiscard]] static exstl::Result<LossDefinition> define_(Targets targets, std::size_t classes,
-                                                               std::size_t columns)
+    // 数学声明 → 完整声明。**形状由录制的输出决定**（唯一来源）：调用方自带非零形状
+    // 时必须与输出一致，否则就是声明与模型不符。合法性（kind/format/分母组合、
+    // 词表上限）在补齐形状之后一次判定。
+    [[nodiscard]] static exstl::Result<LossDefinition> complete_(LossDefinition declared,
+                                                                 const ModelProgram& graph)
     {
-        if (classes > loss::detail::kMaxExactLabel && targets == Targets::Sparse)
+        const auto [classes, columns] = graph.output_shape();
+        if (!classes || !columns) EX_FAIL("update program: empty model output");
+        if ((declared.classes && declared.classes != classes) ||
+            (declared.columns && declared.columns != columns))
+            EX_FAIL(
+                "update program: loss declaration shape disagrees with the model output（声明 " +
+                std::to_string(declared.classes) + "×" + std::to_string(declared.columns) +
+                "，输出 " + std::to_string(classes) + "×" + std::to_string(columns) + "）");
+        declared.classes = classes;
+        declared.columns = columns;
+        if (declared.format == TargetFormat::SparseLabels && classes > loss::detail::kMaxExactLabel)
             EX_FAIL("update program: vocabulary exceeds FP32 label range");
-        return loss::detail::cross_entropy_definition(
-            targets == Targets::Sparse ? TargetFormat::SparseLabels : TargetFormat::DenseTargets,
-            classes, columns, Precision::F32);
+        if (!declared.legal())
+            EX_FAIL(
+                "update program: illegal loss declaration（kind/format/denominator 组合不接受）");
+        return declared;
     }
 
     // 损失区：声明 → 目标槽 → 唯一数学节点 → 封区。种子与分子都出自同一节点。
@@ -232,18 +252,22 @@ public:
     // （SGD / Momentum / Muon）的步号由会话持有。
     bool tracks_state_step() const noexcept { return recipe_.step == StepRule::BiasCorrected; }
     const UpdateRecipe& recipe() const noexcept { return recipe_; }
+    // 计划承载的数学与分母规则（会话用它取符号，不再自己假定"loss 是负对数似然"）。
+    const LossDefinition& definition() const noexcept { return definition_; }
 
     const TrainingProgram& model_program() const noexcept { return model_; }
     bool accepts_text_batch(const Tensor& input, std::size_t docs, std::size_t vocab) const
     {
-        return kind_ == Targets::Sparse && model_.accepts_shape(input, docs) &&
-               model_.graph().output_shape().first == vocab;
+        return definition_.format == TargetFormat::SparseLabels &&
+               model_.accepts_shape(input, docs) && model_.graph().output_shape().first == vocab;
     }
 
+    // 损失是**声明**，不是菜单：调用方给出数学（`cross_entropy_math` /
+    // `squared_error_math` 或自定义 LossDefinition），形状由输出补齐。
     template <class Factory>
     static exstl::Result<UpdateProgram>
     capture(Factory&& factory, std::size_t rows, std::size_t cols, std::size_t doc_count,
-            Targets targets, OptimizerSpec spec = {},
+            LossDefinition definition, OptimizerSpec spec = {},
             ModelProgram::Scratch scratch = ModelProgram::Scratch::Reuse)
     {
         if (!std::isfinite(spec.math.beta1) || !std::isfinite(spec.math.beta2) ||
@@ -252,9 +276,8 @@ public:
         auto rec = std::make_shared<ModelRecorder>(scratch);
         EX_TRY(shadow, factory(*rec));
         EX_TRY(program, TrainingProgram::record_(*rec, *shadow, rows, cols, doc_count));
-        const auto [classes, count] = program->graph().output_shape();
-        EX_TRY(definition, define_(targets, classes, count));
-        UpdateProgram result(std::move(*program), targets, *definition, spec);
+        EX_TRY(complete, complete_(definition, program->graph()));
+        UpdateProgram result(std::move(*program), *complete, spec);
         EX_TRY(ce, result.record_loss_());
         result.loss_ = std::move(*ce);
         EX_TRY_CHECK(result.record_optimizer_(*shadow));

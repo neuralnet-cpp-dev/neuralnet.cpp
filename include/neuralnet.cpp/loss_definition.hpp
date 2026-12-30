@@ -182,14 +182,13 @@ struct LossTargets
     Tensor mask;             // SparseLabels：(1,columns) 0/1
 };
 
-namespace loss::detail
-{
-// 声明的两个工厂：`kind × sign × denominator × format` 的配对只在这里拼，
+// 数学声明（不含形状）：`kind × sign × denominator × format` 的配对只在这里拼，
 // 调用方不再各自记「CE 的分母是列数、MSE 的元素数」。
-[[nodiscard]] inline LossDefinition cross_entropy_definition(TargetFormat format,
-                                                             std::size_t classes,
-                                                             std::size_t columns,
-                                                             Precision stable = Precision::F32)
+// 形状（classes/columns）是**输出的属性**，不是数学选择：录制入口一律用输出形状
+// 补齐（`UpdateProgram::capture`），因此这里留 0 是合法中间态。
+// 位置在 `nn::` 而非 detail：捕获入口**必须**收一份声明，调用方需要构造它。
+[[nodiscard]] inline LossDefinition cross_entropy_math(TargetFormat format,
+                                                       Precision stable = Precision::F32)
 {
     LossDefinition def;
     def.kind = LossKind::CrossEntropy;
@@ -197,26 +196,44 @@ namespace loss::detail
     def.format = format;
     def.denominator = format == TargetFormat::SparseLabels ? DenominatorRule::ValidTargets
                                                            : DenominatorRule::Columns;
-    def.classes = classes;
-    def.columns = columns;
     def.stable = stable;
     return def;
 }
 
-[[nodiscard]] inline LossDefinition squared_error_definition(std::size_t rows, std::size_t columns,
-                                                             Precision stable = Precision::F32)
+[[nodiscard]] inline LossDefinition squared_error_math(Precision stable = Precision::F32)
 {
     LossDefinition def;
     def.kind = LossKind::SquaredError;
     def.sign = NumeratorSign::PositiveIsLoss;
     def.format = TargetFormat::DenseTargets;
     def.denominator = DenominatorRule::Elements;
-    def.classes = rows;
-    def.columns = columns;
     def.stable = stable;
     return def;
 }
 
+// 形状齐全的声明 = 数学声明 + 输出形状。已知形状的调用方（层/测试）用这两个。
+[[nodiscard]] inline LossDefinition cross_entropy_definition(TargetFormat format,
+                                                             std::size_t classes,
+                                                             std::size_t columns,
+                                                             Precision stable = Precision::F32)
+{
+    LossDefinition def = cross_entropy_math(format, stable);
+    def.classes = classes;
+    def.columns = columns;
+    return def;
+}
+
+[[nodiscard]] inline LossDefinition squared_error_definition(std::size_t rows, std::size_t columns,
+                                                             Precision stable = Precision::F32)
+{
+    LossDefinition def = squared_error_math(stable);
+    def.classes = rows;
+    def.columns = columns;
+    return def;
+}
+
+namespace loss::detail
+{
 // 浮点承载索引的精确上限：超过 2^24 的 id 不可被 f32 精确表示，打包前必须拒绝。
 inline constexpr std::size_t kMaxExactLabel = std::size_t{1} << 24;
 

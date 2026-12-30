@@ -85,8 +85,7 @@ public:
     [[nodiscard]] exstl::Result<LossObjective> forward_sum(ComputeEngine& engine,
                                                            const Tensor& pred, const Tensor& target)
     {
-        const auto def =
-            loss::detail::squared_error_definition(pred.rows(), pred.cols(), p_.stable);
+        const auto def = squared_error_definition(pred.rows(), pred.cols(), p_.stable);
         EX_TRY_CHECK(def.validate(pred));
         const LossTargets targets{
             TargetFormat::DenseTargets, pred.rows() * pred.cols(), target, {}, {}};
@@ -117,7 +116,7 @@ private:
 
     [[nodiscard]] LossDefinition definition_(TargetFormat format, std::size_t classes,
                                              std::size_t columns) const
-    { return loss::detail::cross_entropy_definition(format, classes, columns, p_.stable); }
+    { return cross_entropy_definition(format, classes, columns, p_.stable); }
 
 public:
     // 稀疏目标槽（捕获期用）：与运行期绑定同一实现。

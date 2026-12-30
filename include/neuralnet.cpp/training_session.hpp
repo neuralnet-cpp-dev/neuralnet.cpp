@@ -203,6 +203,24 @@ public:
             step, [&](const TrainingStepOutput& out) { return frame->backward(out.grad); });
     }
 
+    // 捕获/重放共用的**配方门槛**（与具体计划无关的部分）：全 f32、无重算/卸载、
+    // 处在微批组边界。任何要启用计划路径的入口（本会话、TextTrainer、mnist/text
+    // CLI）都查这一个，避免三处各写一份判据而漂移。
+    [[nodiscard]] exstl::Result<void> require_capture_capable() const
+    {
+        if (!detail::capture_f32(cfg_.precision) || cfg_.precision.optimizer != Precision::F32)
+            EX_FAIL("update graph: 需要 FP32 的 param/compute/stable/optimizer 配方（当前为 " +
+                    std::string(precision_name(cfg_.precision.param)) + "/" +
+                    std::string(precision_name(cfg_.precision.compute)) + "/" +
+                    std::string(precision_name(cfg_.precision.stable)) + "/" +
+                    std::string(precision_name(cfg_.precision.optimizer)) + "）");
+        if (cfg_.checkpoint_every || cfg_.activation_offload)
+            EX_FAIL("update graph: 梯度检查点或激活卸载已开启（录制区的激活无法复用）");
+        if (state_.accumulation_dirty)
+            EX_FAIL("update graph: 上一次 update 留下了未清理的累积梯度");
+        return {};
+    }
+
     // First and middle microbatches accumulate gradients and loss only.
     // The last one also binds the clip, optimizer and clear regions.
     [[nodiscard]] exstl::Result<TrainingStepReport>
@@ -212,20 +230,19 @@ public:
     {
         // 入口门槛全部由**声明**判定，不再比优化器名字：
         //   · 计划与 live 优化器必须是同一份配方（算法/槽/衰减/步号语义/结构超参）；
-        //   · 捕获路径目前只支持 FP32 且不开重算/卸载（重算会让录制区的激活失效）；
         //   · 裁剪区必须被捕获过；
         //   · 只有 BiasCorrected 家族要求会话计数与优化器计数同步（无状态算法的
         //     步号由会话持有，`state_step()` 恒 0）。
         const UpdateRecipe live = opt_->recipe();
-        if (!same_update_plan(live, plan.recipe()) || !detail::capture_f32(cfg_.precision) ||
-            cfg_.precision.optimizer != Precision::F32 || cfg_.checkpoint_every ||
-            cfg_.activation_offload || state_.accumulation_dirty ||
+        if (!same_update_plan(live, plan.recipe()) ||
             (options.clip_grad_norm > 0 && !plan.supports_clipping()) ||
             (plan.tracks_state_step() && state_.optimizer_step != opt_->state_step()))
             EX_FAIL("train_program_step: plan/session state mismatch（计划 " +
                     describe_recipe(plan.recipe()) + "，优化器 " + describe_recipe(live) +
                     "，session step " + std::to_string(state_.optimizer_step) +
                     " / optimizer step " + std::to_string(opt_->state_step()) + "）");
+        EX_TRY_CHECK(require_capture_capable());
+
         const auto pending = state_.microsteps_in_update;
         if (state_.pending_loss.valid() != (pending != 0) ||
             (!pending && state_.pending_loss.units()))
@@ -240,9 +257,11 @@ public:
             if (observe) observe(*logits, false);
             EX_TRY(result, plan.loss(e, *frame, *logits));
             if (observe) observe(result->second, true);
-            return TrainingStepOutput{std::move(result->second), frame->units,
-                                      LossObjective{std::move(result->first), frame->units,
-                                                    NumeratorSign::NegativeIsLoss}};
+            // 符号来自计划承载的声明（CE = 负对数似然、MSE = 正平方误差），
+            // 会话不假定"损失一定是负的和"。
+            return TrainingStepOutput{
+                std::move(result->second), frame->units,
+                LossObjective{std::move(result->first), frame->units, plan.definition().sign}};
         };
         return run_micro_step_<TrainingStepOutput>("train_program_step", batch.input,
             std::move(options), step,
