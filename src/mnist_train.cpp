@@ -78,9 +78,12 @@ void print_usage(const char* prog)
     help.opt("--weight-decay <w>", "AdamW 权重衰减系数 (默认: 0.01)");
     help.opt("--max-samples <n>", "限制训练样本数 (默认: 全部，用于快速测试)");
     help.opt("--shuffle-steps <true|false>", "每 epoch 打乱 batch 顺序 (默认: true)");
-    help.opt("--no-warmup",
-             "跳过 JIT 预热（GPU 默认开训前跑一遍代表性 forward，\n"
-             "表达式预编进 kernels.nnk，消除首步 JIT 冷启动）");
+    help.opt("--update-graph", "捕获一次整步更新计划并重放（与 text_train 的同一个编译器）：\n"
+                               "要求 f32 配方、无梯度检查点/激活卸载；默认关（顺序执行）\n"
+                               "GPU 上减少逐算子派发；CPU 上顺序路径更快（计划逐节点派发，\n"
+                               "而顺序路径走编译期模板求值）");
+    help.opt("--no-warmup", "跳过 JIT 预热（GPU 默认开训前跑一遍代表性 forward，\n"
+                            "表达式预编进 kernels.nnk，消除首步 JIT 冷启动）");
     help.opt("--gpu [索引|名称]",
              "启用 GPU 加速 (需要 Vulkan SDK)\n空格形式只收枚举索引；名称子串用 --gpu=<名称>，如 "
              "--gpu=NVIDIA / --gpu=40HX");
@@ -153,6 +156,7 @@ struct TrainConfig
     int max_train_samples = -1;  // -1 表示使用全部
     bool shuffle_steps = true;   // 每 epoch 打乱 batch 顺序
     bool jit_warmup = true;      // --no-warmup：跳过 JIT 预热（P3/D5）
+    bool update_graph = false;   // --update-graph：整步更新计划（B03）
 
     // MLP 参数
     std::vector<std::size_t> layer_dims;
@@ -467,6 +471,7 @@ TrainConfig parse_args(int argc, char* argv[])
         {
             cfg.precision = nn::profile_f16();   // param+compute f16（stable/optimizer f32）
         }
+        else if (arg == "--update-graph") { cfg.update_graph = true; }
         else if (arg == "--no-warmup")
         {
             cfg.jit_warmup = false;
@@ -901,7 +906,8 @@ static exstl::Result<EpochAccuracy> evaluate_epoch(nn::Model& model, nn::Compute
 // 训练主循环：lr 调度 / 损失 / batch 缓冲 / JIT 预热 / epoch×batch /
 // 逐轮评估与进度打印。返回 0 = 正常跑完，非 0 = 退出码。
 static int run_training_loop(nn::TrainingSession& session, nn::ComputeEngine& engine,
-                             const TrainConfig& cfg, const MnistData& data)
+                             const TrainConfig& cfg, const nn::ModelSpec& spec,
+                             const MnistData& data)
 {
     nn::RunDriverConfig run;
     run.lr = cfg.lr;
@@ -959,6 +965,48 @@ static int run_training_loop(nn::TrainingSession& session, nn::ComputeEngine& en
                 "预热失败: ");
     }
 
+    // ── 整步更新计划（`--update-graph`）：与 text_train **同一个编译器** ─────
+    // 捕获入口、计划身份、损失声明都是 `UpdateProgram::capture` / `plan_identity`
+    // 那一套；本入口只提供"哪份模型 + 哪个批形 + 哪个损失声明"。
+    std::optional<nn::UpdateProgram> plan;
+    if (cfg.update_graph)
+    {
+        // 配方门槛与会话共用一份判据（全 f32 / 无重算卸载 / 无脏累积）。
+        if (auto ready = session.require_capture_capable(); !ready)
+        {
+            std::printf("[更新计划] 不满足捕获前提：%s\n", ready.error().message.c_str());
+            return 1;
+        }
+        const nn::UpdateProgram::OptimizerSpec optimizer_spec =
+            nn::optimizer_spec_of(session.optimizer(), session.config().clip_grad_norm > 0);
+        // 影子模型 = 同一份架构工厂（同 spec、同精度、同训练态）。
+        auto factory = [&](nn::ComputeEngine& e) -> exstl::Result<nn::Model>
+        {
+            EX_TRY(model, nn::build_mnist_model_from_spec(e, spec, cfg.precision));
+            (*model).set_training(true);
+            return std::move(*model);
+        };
+        auto captured = nn::UpdateProgram::capture(
+            factory, data.train_x.rows(), cfg.batch_size, 0,
+            nn::cross_entropy_math(nn::TargetFormat::DenseTargets), optimizer_spec);
+        if (!captured)
+        {
+            std::printf("[更新计划] 捕获失败：%s\n", captured.error().message.c_str());
+            return 1;
+        }
+        plan = std::move(*captured);
+        // 结构身份自检：同一 factory 建出的模型必须与计划结构相同。
+        if (auto same = plan->model_program().check(session.model()); !same)
+        {
+            std::printf("[更新计划] 计划与模型结构不符：%s\n", same.error().message.c_str());
+            return 1;
+        }
+        std::cout << "[更新计划] 已捕获（" << nn::describe_recipe(plan->recipe()) << "，损失 "
+                  << (plan->definition().format == nn::TargetFormat::DenseTargets ? "dense CE"
+                                                                                  : "sparse CE")
+                  << "）\n";
+    }
+
     nn::RunHooks hooks;
     std::chrono::steady_clock::time_point ep_start;
     Scalar total_loss = 0;
@@ -989,11 +1037,11 @@ static int run_training_loop(nn::TrainingSession& session, nn::ComputeEngine& en
                     .u("batch", x_batch.cols())
                     .u("features", x_batch.rows())
                     .u("classes", y_batch.rows())
-                    .b("plan", false);
+                    .b("plan", plan.has_value());
                 nn::prof::event("ev.bind", body);
             }
-            return nn::CrossEntropyBatch{ce_loss, std::move(*input), std::move(*target),
-                                         {}, {}, {}, y_batch.rows()};
+            return nn::CrossEntropyBatch{ce_loss, std::move(*input), std::move(*target),     {}, {},
+                                         {},      y_batch.rows(),    plan ? &*plan : nullptr};
         };
         EX_TRY(step, nn::RunDriver::train_update(active, 1, options, prepare));
         if (step->aborted) return nn::UpdateOutcome{false, true, at->samples};
@@ -1101,7 +1149,7 @@ int main(int argc, char* argv[])
     nn::TrainingSession session = build_training_session(*raw_engine, cfg, spec);
 
     const auto t_start = std::chrono::steady_clock::now();
-    if (const int rc = run_training_loop(session, *raw_engine, cfg, data); rc != 0) return rc;
+    if (const int rc = run_training_loop(session, *raw_engine, cfg, spec, data); rc != 0) return rc;
     const auto t_end = std::chrono::steady_clock::now();
     const Scalar total_sec = std::chrono::duration<Scalar>(t_end - t_start).count();
 
