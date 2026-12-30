@@ -77,40 +77,61 @@ public:
 private:
     TrainingProgram model_;
     Targets kind_;
+    LossDefinition definition_;
     Scalar beta1_, beta2_;
     OptimizerSpec spec_;
     Region loss_, update_, clear_, norm_, scale_;
 
-    UpdateProgram(TrainingProgram program, Targets targets, Scalar beta1, Scalar beta2,
-                  OptimizerSpec spec)
-        : model_(std::move(program)), kind_(targets), beta1_(beta1), beta2_(beta2),
-          spec_(spec) {}
+    UpdateProgram(TrainingProgram program, Targets targets, LossDefinition definition, Scalar beta1,
+                  Scalar beta2, OptimizerSpec spec)
+        : model_(std::move(program)), kind_(targets), definition_(definition), beta1_(beta1),
+          beta2_(beta2), spec_(spec)
+    {
+    }
 
+    // 兼容词 → 声明。只翻译目标格式与数学种类，不参与选路（B01-E1/E2）。
+    [[nodiscard]] static exstl::Result<LossDefinition> define_(Targets targets, std::size_t classes,
+                                                               std::size_t columns)
+    {
+        if (classes > loss::detail::kMaxExactLabel && targets == Targets::Sparse)
+            EX_FAIL("update program: vocabulary exceeds FP32 label range");
+        return loss::detail::cross_entropy_definition(
+            targets == Targets::Sparse ? TargetFormat::SparseLabels : TargetFormat::DenseTargets,
+            classes, columns, Precision::F32);
+    }
+
+    // 损失区：声明 → 目标槽 → 唯一数学节点 → 封区。种子与分子都出自同一节点。
     exstl::Result<Region> record_loss_() const
     {
         auto rec = std::make_shared<ModelRecorder>(model_.graph().scratch_policy());
         const auto [classes, count] = model_.graph().output_shape();
-        if (kind_ == Targets::Sparse && classes > (std::size_t{1} << 24))
-            EX_FAIL("update program: vocabulary exceeds FP32 label range");
+        EX_TRY(targets, loss::detail::declare_targets(*rec, definition_));
+        EX_TRY(slot_list, loss::detail::target_slots(*targets));
+        std::vector<Tensor> slots = std::move(*slot_list);
         EX_TRY(y, rec->try_create_tensor(classes, count, Precision::F32));
-        CrossEntropyLoss ce;
-        if (kind_ == Targets::Sparse)
+        // 分母分两类（B01 §2.2）：有效目标数随批变化 ⇒ 必须是运行期参数槽；
+        // 列数/元素数是形状派生值 ⇒ 作为计划常量（同形状必然同分母，无需重绑）。
+        const bool dynamic_units = definition_.denominator == DenominatorRule::ValidTargets;
+        if (dynamic_units)
         {
-            EX_TRY(ids, rec->try_create_tensor(1, count, Precision::F32));
-            EX_TRY(mask, rec->try_create_tensor(1, count, Precision::F32));
-            const Tensor inputs[]{*ids, *mask};
-            EX_TRY_CHECK(rec->begin_kernel(inputs, {&*y, 1}, 1));
-            EX_TRY(sum, ce.sparse_log_sum_(*rec, *y, *ids, *mask, rec->argument(0), &*y));
-            EX_TRY(grad, ce.backward());
-            const Tensor outputs[]{*sum, *grad};
-            return rec->seal_kernel(outputs);
+            // 稀疏：输出槽同时是种子的目的地（原地复用，省一份 (classes,total)）。
+            EX_TRY_CHECK(rec->begin_kernel(slots, {&*y, 1}, 1));
         }
-        EX_TRY(target, rec->try_create_tensor(classes, count, Precision::F32));
-        const Tensor inputs[]{*target, *y};
-        EX_TRY_CHECK(rec->begin_kernel(inputs, {}, 0));
-        EX_TRY(sum, ce.forward_dense_sum(*rec, *y, *target));
-        EX_TRY(grad, ce.backward());
-        const Tensor outputs[]{*sum, *grad};
+        else
+        {
+            slots.push_back(*y);
+            EX_TRY_CHECK(rec->begin_kernel(slots, {}, 0));
+        }
+        const std::size_t fixed_units = definition_.denominator == DenominatorRule::Elements
+                                            ? definition_.classes * definition_.columns
+                                            : definition_.columns;
+        const Scalar seed_scale =
+            dynamic_units ? rec->argument(0) : definition_.seed_scale(fixed_units);
+        Tensor grad;
+        Tensor* const reuse = dynamic_units ? &*y : nullptr;   // 动态参数槽必须落在声明的目的地
+        EX_TRY(eval,
+               loss::detail::evaluate(*rec, definition_, *y, *targets, seed_scale, &grad, reuse));
+        const Tensor outputs[]{eval->sum(), grad};
         return rec->seal_kernel(outputs);
     }
 
@@ -194,7 +215,9 @@ public:
         auto rec = std::make_shared<ModelRecorder>(scratch);
         EX_TRY(shadow, factory(*rec));
         EX_TRY(program, TrainingProgram::record_(*rec, *shadow, rows, cols, doc_count));
-        UpdateProgram result(std::move(*program), targets, beta1, beta2, spec);
+        const auto [classes, count] = program->graph().output_shape();
+        EX_TRY(definition, define_(targets, classes, count));
+        UpdateProgram result(std::move(*program), targets, *definition, beta1, beta2, spec);
         EX_TRY(ce, result.record_loss_());
         result.loss_ = std::move(*ce);
         EX_TRY_CHECK(result.record_optimizer_(*shadow));
@@ -218,27 +241,13 @@ public:
         if (adam->beta1_ != beta1_ ||
             adam->beta2_ != beta2_ || adam->eps_ != Scalar{1e-8} || !std::isfinite(lr))
             EX_FAIL("update program: incompatible optimizer");
-        const auto [classes, count] = model_.graph().output_shape();
         EX_TRY(frame, model_.bind(model, batch.input, batch.documents));
         auto& e = model.engine();
-        std::vector<Tensor> targets;
-        std::size_t units = count;
-        if (kind_ == Targets::Sparse)
-        {
-            if (batch.labels.size() != count || batch.dense.valid())
-                EX_FAIL("update program: sparse target shape mismatch");
-            EX_TRY(t, CrossEntropyLoss::prepare_sparse_(e, batch.labels, batch.mask, classes));
-            targets = {t->labels, t->mask};
-            units = t->units;
-        }
-        else
-        {
-            if (!batch.labels.empty() || !batch.mask.empty() || !batch.dense.valid() ||
-                batch.dense.rows() != classes || batch.dense.cols() != count ||
-                batch.dense.precision() != Precision::F32 || batch.dense.device() != e.device())
-                EX_FAIL("update program: dense target mismatch");
-            targets.push_back(batch.dense);
-        }
+        EX_TRY(bound,
+               loss::detail::bind_targets(e, definition_, batch.dense, batch.labels, batch.mask));
+        EX_TRY(slots, loss::detail::target_slots(*bound));
+        std::vector<Tensor> targets = std::move(*slots);
+        const std::size_t units = bound->units;
         if (!normalization_units || previous_units > normalization_units ||
             units > normalization_units - previous_units ||
             (final && units != normalization_units - previous_units))
@@ -274,10 +283,12 @@ public:
     {
         NN_PROF_SCOPE("program.loss");
         frame.targets.push_back(logits);
-        const Scalar inv[]{frame.units ? Scalar{1} / static_cast<Scalar>(frame.units) : Scalar{0}};
-        const auto args = kind_ == Targets::Sparse ? std::span<const Scalar>(inv)
-                                                   : std::span<const Scalar>{};
-        EX_TRY(ce, ModelFrame::bind(loss_, e, frame.targets, args));
+        // 唯一运行期标量 = 声明的种子归一化因子（系数/单位）；分母形状派生时计划里是常量。
+        const Scalar args[]{definition_.seed_scale(frame.units)};
+        const std::span<const Scalar> bound =
+            definition_.denominator == DenominatorRule::ValidTargets ? std::span<const Scalar>(args)
+                                                                     : std::span<const Scalar>{};
+        EX_TRY(ce, ModelFrame::bind(loss_, e, frame.targets, bound));
         EX_TRY(outputs, ce->execute());
         return std::pair{std::move((*outputs)[0]), std::move((*outputs)[1])};
     }

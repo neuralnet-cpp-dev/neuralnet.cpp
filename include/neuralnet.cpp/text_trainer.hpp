@@ -330,9 +330,8 @@ private:
     {
         std::size_t slot = 0;
         std::size_t step = 0;
-        std::size_t valid = 0;
-        Scalar inv_num_valid = Scalar{0};
-        Tensor keepalive;   // 回读命令引用的张量须活到就绪
+        LossObjective loss; // 分子 + 单位 + 符号朝向（正损失在回读时换算一次）
+        Tensor keepalive; // 回读命令引用的张量须活到就绪
     };
 
     TextTrainer(TrainingSession session, TextSampleSet train, std::optional<TextSampleSet> test,
@@ -585,12 +584,15 @@ inline exstl::Result<void> TextTrainer::FitState::harvest_loss()
         if (!*pr) break;   // 未就绪：留待下次（不阻塞）
         PendingLoss pl = std::move(pending_loss.front());
         pending_loss.pop_front();
-        const Scalar loss = -sum * pl.inv_num_valid;
-        total_weighted += loss * static_cast<Scalar>(pl.valid);
-        total_valid += pl.valid;
+        // 正损失的唯一换算：分子（已回读）+ 单位 + 符号朝向都在票里。
+        const Scalar loss = pl.loss.mean_from_host(sum);
+        total_weighted += loss * static_cast<Scalar>(pl.loss.units());
+        total_valid += pl.loss.units();
         NN_PROF_EVENT("ev.readback_done", {
-            nn_prof_body_.u("slot", pl.slot).u("step", pl.step).u("valid", pl.valid).f(
-                "loss", static_cast<double>(loss), 6);
+            nn_prof_body_.u("slot", pl.slot)
+                .u("step", pl.step)
+                .u("valid", pl.loss.units())
+                .f("loss", static_cast<double>(loss), 6);
         });
         if ((pl.step + 1) % owner.cfg_.log_interval == 0 || pl.step + 1 == owner.steps_per_epoch_)
         {
@@ -619,21 +621,23 @@ inline exstl::Result<void> TextTrainer::FitState::record_loss(const TrainingStep
 {
     EX_TRY_MSG(hv0, "harvest_loss failed", harvest_loss());
     if (pending_loss.size() >= loss_slots) { EX_TRY_MSG(hv1, "drain_loss failed", drain_loss()); }
-    if (!report.loss_sum.valid() || report.loss_units == 0)
-        EX_FAIL("TextTrainer::fit: update 完成但 loss_sum/loss_units 缺失");
-    EX_TRY_MSG(loss_sum_f32_r, "loss 回读 cast 失败", engine.cast(report.loss_sum, Precision::F32));
+    if (!report.loss.valid() || report.loss.units() == 0)
+        EX_FAIL("TextTrainer::fit: update 完成但 loss 分子/单位缺失");
+    EX_TRY_MSG(loss_sum_f32_r, "loss 回读 cast 失败",
+               engine.cast(report.loss.sum(), Precision::F32));
 
     PendingLoss pl;
     pl.slot = loss_slot_next;
     pl.step = step;
-    pl.valid = report.loss_units;
-    pl.inv_num_valid = Scalar{1} / static_cast<Scalar>(report.loss_units);
+    pl.loss = report.loss;
     pl.keepalive = std::move(*loss_sum_f32_r);
     EX_TRY_MSG(sr, "submit_scalar_readback failed",
                engine.submit_scalar_readback(pl.slot, pl.keepalive));
     NN_PROF_EVENT("ev.readback_submit", {
-        nn_prof_body_.u("slot", pl.slot).u("step", pl.step).u("valid", pl.valid).u(
-            "slots", loss_slots);
+        nn_prof_body_.u("slot", pl.slot)
+            .u("step", pl.step)
+            .u("valid", pl.loss.units())
+            .u("slots", loss_slots);
     });
     loss_slot_next = (loss_slot_next + 1) % loss_slots;
     pending_loss.push_back(std::move(pl));

@@ -997,13 +997,13 @@ static int run_training_loop(nn::TrainingSession& session, nn::ComputeEngine& en
         };
         EX_TRY(step, nn::RunDriver::train_update(active, 1, options, prepare));
         if (step->aborted) return nn::UpdateOutcome{false, true, at->samples};
-        EX_TRY(values, nn::download_vector(engine, step->loss_sum));
-        const Scalar loss = -(*values)[0] / static_cast<Scalar>(step->loss_units);
+        // 正损失经票据换算（分子 + 单位 + 符号朝向），此处不翻符号也不除分母。
+        const Scalar loss = EX_UNWRAP(step->loss.mean_value(engine));
         if (nn::prof::tracing())
         {
             nn::prof::EventBody body;
             body.u("step", step->optimizer_step)
-                .u("valid", step->loss_units)
+                .u("valid", step->loss.units())
                 .f("loss", static_cast<double>(loss), 6)
                 .b("async", false);
             nn::prof::event("ev.readback", body);

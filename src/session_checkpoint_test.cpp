@@ -86,7 +86,7 @@ exstl::Result<nn::TrainingStepReport> one_step(nn::TrainingSession& s, const nn:
             auto go = eng.create_tensor(logits->rows(), logits->cols(), nn::Precision::F32,
                                         nn::InitSpec::constant(0.01f));
             if (!go.valid()) EX_FAIL("one_step: go 分配失败");
-            return nn::TrainingStepOutput{std::move(go), 1, {}, 0};
+            return nn::TrainingStepOutput{std::move(go), 1, {}};
         });
 }
 

@@ -77,8 +77,7 @@ void train_one_microstep(nn::TrainingSession& session)
                                return nn::TrainingStepOutput{
                                    .grad = std::move(*grad),
                                    .gradient_units = 2,
-                                   .loss_sum = nn::Tensor{},
-                                   .loss_units = 0,
+                                   .loss = {},
                                };
                            });
     CHECK(report && report->parameters_updated, "group role executes one optimizer update");

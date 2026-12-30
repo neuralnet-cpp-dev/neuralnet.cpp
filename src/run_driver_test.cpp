@@ -189,10 +189,11 @@ void test_target_encodings(nn::ComputeEngine& engine)
             return nn::CrossEntropyBatch{loss, std::move(input), std::move(target), {}, {}, {}, 2};
         };
         auto report = nn::RunDriver::train_update(*session, sparse ? 1 : 2, options, prepare);
-        CHECK_EX(report && report->loss_units == 2 && report->optimizer_step == 1 &&
-                 session->step_count() == 1, "有效单位和优化器步数");
+        CHECK_EX(report && report->loss.units() == 2 && report->optimizer_step == 1 &&
+                     session->step_count() == 1,
+                 "有效单位和优化器步数");
         if (!report) continue;
-        const auto total = download(engine, report->loss_sum);
+        const auto total = download(engine, report->loss.sum());
         CHECK_EX(std::abs(total.span()[0] + 2 * std::log(2.0f)) < 1e-5f, "损失和");
         const auto params = snapshot_params(engine, session->model());
         CHECK_EX(params.size() == 4 && std::abs(params[0] - 0.05f) < 1e-6f &&
@@ -245,8 +246,8 @@ void test_group_boundary()
              "直接调用微步也不能接收失败组梯度");
     CHECK_EX(fx.session->reset_accumulation(), "显式清理残留梯度");
     auto report = run(2);
-    CHECK_EX(report && report->loss_units == 2 && report->parameters_updated &&
-             fx.session->step_count() == 1 && fx.session->state().microsteps_in_update == 0,
+    CHECK_EX(report && report->loss.units() == 2 && report->parameters_updated &&
+                 fx.session->step_count() == 1 && fx.session->state().microsteps_in_update == 0,
              "不足三个微批的尾组恰好提交一次");
 }
 

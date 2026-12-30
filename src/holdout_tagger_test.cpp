@@ -353,9 +353,7 @@ struct Domain
         EX_TRY(rep, nn::RunDriver::train_update(session, parts.size(), options, prepare));
         if (rep->aborted) return nn::UpdateOutcome{false, true, at->samples};
         if (rep->parameters_updated) ++updates;
-        EX_TRY(values, nn::download_vector(engine, rep->loss_sum));
-        const double mean =
-            -static_cast<double>((*values)[0]) / static_cast<double>(rep->loss_units);
+        const double mean = EX_UNWRAP(rep->loss.mean_value(engine));
         step_loss.push_back(mean);
         nn::UpdateOutcome out;
         out.parameters_updated = rep->parameters_updated;

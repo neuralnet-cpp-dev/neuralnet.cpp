@@ -130,22 +130,35 @@ public:
         return derivative->run(engine_, *run, seed);
     }
 
-    // The existing loss owns masking, stable reduction and the local VJP.
+    // The canonical loss node owns masking, stable reduction and the local VJP.
     // Preserve logits for other consumers, including reverse paths through them.
+    // 正损失只经 `LossObjective::mean_tensor`（唯一符号边界），Tape 不再自己乘 −1/units。
     [[nodiscard]] exstl::Result<Objective>
     sparse_cross_entropy(const Value& logits, std::span<const std::size_t> labels,
                          std::span<const Scalar> mask, std::initializer_list<Value> wrt) const
     {
         if (!owns_(logits)) EX_FAIL("TensorTape: foreign logits");
         CrossEntropyLoss loss;
-        std::size_t valid = 0;
-        EX_TRY(total, loss.forward_sparse_sum(engine_, logits.tensor_, labels, mask,
-                                              logits.tensor_.rows(), valid));
+        std::size_t units = 0;
+        EX_TRY_CHECK(loss.forward_sparse_sum(engine_, logits.tensor_, labels, mask,
+                                             logits.tensor_.rows(), units));
         EX_TRY(seed, loss.backward());
         EX_TRY(grads, vjp(logits, *seed, wrt));
-        const Scalar factor = valid ? -Scalar{1} / static_cast<Scalar>(valid) : Scalar{0};
-        EX_TRY(mean, detail::scale_tensor(engine_, *total, factor));
-        return Objective{std::move(*mean), valid, std::move(*grads)};
+        EX_TRY(mean, loss.objective().mean_tensor(engine_));
+        return Objective{std::move(*mean), units, std::move(*grads)};
+    }
+
+    // 第二种损失（MSE）：与 CE 同一张声明/单位/符号票，单位 = 元素数。
+    [[nodiscard]] exstl::Result<Objective> squared_error(const Value& pred, const Tensor& target,
+                                                         std::initializer_list<Value> wrt) const
+    {
+        if (!owns_(pred)) EX_FAIL("TensorTape: foreign prediction");
+        MSELoss loss;
+        EX_TRY(objective, loss.forward_sum(engine_, pred.tensor_, target));
+        EX_TRY(seed, loss.backward());
+        EX_TRY(grads, vjp(pred, *seed, wrt));
+        EX_TRY(mean, objective->mean_tensor(engine_));
+        return Objective{std::move(*mean), objective->units(), std::move(*grads)};
     }
 
 private:

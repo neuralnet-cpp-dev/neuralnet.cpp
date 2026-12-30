@@ -35,10 +35,12 @@ int main(int argc, char** argv)
         else return 2;
     }
     if (scratch != Scratch::Reuse && !full_update) return 2;
-    if ((captured || full_update) && selected == "expressions") return 2;
+    // MSE has no captured update region yet (B01-D2): the update plan captures CE targets.
+    if ((captured || full_update) && (selected == "expressions" || selected == "mse")) return 2;
     if ((captured && full_update) || (steps > 2 && (mode != "reference" || path.empty())))
         return 2;
-    if (selected != "all" && selected != "gpt" && selected != "mnist" && selected != "expressions")
+    if (selected != "all" && selected != "gpt" && selected != "mnist" && selected != "mse" &&
+        selected != "expressions")
         return 2;
     if (mode != "reference" && (!path.empty() || selected == "all" || selected == "expressions"))
         return 2;
@@ -87,6 +89,7 @@ int main(int argc, char** argv)
     };
     run("gpt", g0::GptCase{});
     run("mnist", g0::MnistCase{});
+    if (!captured && !full_update) run("mse", g0::MseCase{});
     if (!captured && !full_update && (selected == "all" || selected == "expressions"))
     {
         g0::References refs(*engine, path);

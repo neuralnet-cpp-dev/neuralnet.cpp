@@ -21,7 +21,7 @@
 //             micro_batch, opts,
 //             [&](nn::Model& model, nn::ComputeEngine& engine, const Batch& batch) {
 //                 ... forward + loss + loss.backward() ...
-//                 return nn::TrainingStepOutput{grad, units, loss_sum, loss_units};
+//                 return nn::TrainingStepOutput{grad, units, loss};   // loss = LossObjective
 //             }));
 //     }
 // ─────────────────────────────────────────────────────────────────────────
@@ -37,6 +37,7 @@
 
 #include "compute_engine.hpp"
 #include "compute_optimizer.hpp"
+#include "loss_definition.hpp"
 #include <exstl/errors.hpp>
 #include "model_container.hpp"
 #include "training_program.hpp"
@@ -71,8 +72,7 @@ struct TrainingSessionState
     Scalar current_lr = 0;
     std::uint64_t optimizer_step = 0;
     std::size_t microsteps_in_update = 0;
-    std::size_t pending_loss_units = 0;
-    Tensor pending_loss_sum;
+    LossObjective pending_loss;
     Scalar update_lr = 0;
     std::size_t update_normalization_units = 0;
     bool accumulation_dirty = false;
@@ -82,14 +82,14 @@ struct TrainingSessionState
 //
 // `grad` 可以按本 micro-batch 的自然单位归一化（例如 CE 按本 micro 的
 // 有效 token 数），但必须通过 `gradient_units` 如实报告该归一化单位数。
-// `loss_sum` 是可选设备侧标量分母量；Text 稀疏 CE 用 NLL sum，使训练热路径
-// 不必在每步同步下载 loss。
+// `loss` 是**同一张票**：设备侧分子 + 逻辑单位 + 符号朝向，正损失只经
+// `LossObjective::mean_*` 换算（单位 0 ⇒ 0）。会话按票累加，不再平行维护
+// 「分子 / 单位」两个字段，也不做第二次符号翻转。
 struct TrainingStepOutput
 {
     Tensor grad;
     std::size_t gradient_units = 0;
-    Tensor loss_sum;
-    std::size_t loss_units = 0;
+    LossObjective loss;
 };
 
 // 具名多输出模型的 micro-step 结果。字段必须覆盖本次 forward 产生的输出端口；
@@ -98,8 +98,7 @@ struct NamedTrainingStepOutput
 {
     GradientBundle gradients;
     std::size_t gradient_units = 0;
-    Tensor loss_sum;
-    std::size_t loss_units = 0;
+    LossObjective loss;
 };
 
 struct TrainingStepOptions
@@ -124,8 +123,8 @@ struct TrainingStepReport
     bool aborted = false;
     std::uint64_t optimizer_step = 0;
     std::size_t microsteps_accumulated = 0;
-    Tensor loss_sum;
-    std::size_t loss_units = 0;
+    // 本组所有微批的规范量（分子相加、单位相加）。正损失 = `loss.mean_value(engine)`。
+    LossObjective loss;
 };
 
 class TrainingSession
@@ -218,13 +217,13 @@ public:
             state_.optimizer_step != opt_->state_step())
             EX_FAIL("train_program_step: incompatible FP32 Adam/AdamW plan or session state");
         const auto pending = state_.microsteps_in_update;
-        if (state_.pending_loss_sum.valid() != (pending != 0) ||
-            (!pending && state_.pending_loss_units))
+        if (state_.pending_loss.valid() != (pending != 0) ||
+            (!pending && state_.pending_loss.units()))
             EX_FAIL("train_program_step: inconsistent pending loss");
         const bool final = options.force_update || pending + 1 >= cfg_.grad_accum_steps;
         const Scalar lr = options.lr.value_or(current_lr());
         EX_TRY(frame, plan.bind(model_, *opt_, batch, lr, options.normalization_units,
-                                state_.pending_loss_units, final));
+                                state_.pending_loss.units(), final));
         auto step = [&](Model&, ComputeEngine& e, const Tensor&) -> exstl::Result<TrainingStepOutput>
         {
             EX_TRY(logits, frame->model.forward());
@@ -232,7 +231,8 @@ public:
             EX_TRY(result, plan.loss(e, *frame, *logits));
             if (observe) observe(result->second, true);
             return TrainingStepOutput{std::move(result->second), frame->units,
-                                      std::move(result->first), frame->units};
+                                      LossObjective{std::move(result->first), frame->units,
+                                                    NumeratorSign::NegativeIsLoss}};
         };
         return run_micro_step_<TrainingStepOutput>("train_program_step", batch.input,
             std::move(options), step,
@@ -482,22 +482,15 @@ private:
         NN_PROF_EVENT("ev.backward", {
             nn_prof_body_.u("micro", state_.microsteps_in_update)
                 .u("grad_units", out.gradient_units)
-                .u("loss_units", out.loss_units)
+                .u("loss_units", out.loss.units())
                 .u("step", state_.optimizer_step);
         });
 
-        if (out.loss_sum.valid())
+        // 分子相加、单位相加：换算（正损失）只在 LossObjective 里，会话不碰符号。
+        if (auto ar = state_.pending_loss.accumulate(engine(), out.loss); !ar)
         {
-            if (!state_.pending_loss_sum.valid())
-            {
-                state_.pending_loss_sum = std::move(out.loss_sum);
-            }
-            else if (auto ar = engine().accumulate(state_.pending_loss_sum, out.loss_sum); !ar)
-            {
-                state_.accumulation_dirty = true;
-                EX_FAIL(ar.error());
-            }
-            state_.pending_loss_units += out.loss_units;
+            state_.accumulation_dirty = true;
+            EX_FAIL(ar.error());
         }
 
         if (auto end_r = rec.finish(); !end_r)
@@ -509,7 +502,7 @@ private:
         NN_PROF_EVENT("ev.micro_done", {
             nn_prof_body_.u("micro", state_.microsteps_in_update)
                 .u("grad_units", out.gradient_units)
-                .u("loss_units", state_.pending_loss_units)
+                .u("loss_units", state_.pending_loss.units())
                 .u("norm_units", options.normalization_units)
                 .u("step", state_.optimizer_step)
                 .b("force_update", options.force_update);
@@ -565,12 +558,11 @@ private:
         report.parameters_updated = true;
         report.optimizer_step = state_.optimizer_step;
         report.microsteps_accumulated = state_.microsteps_in_update;
-        report.loss_sum = std::move(state_.pending_loss_sum);
-        report.loss_units = state_.pending_loss_units;
+        report.loss = std::move(state_.pending_loss);
         NN_PROF_EVENT("ev.report", {
             nn_prof_body_.u("microsteps", report.microsteps_accumulated)
                 .u("step", report.optimizer_step)
-                .u("loss_units", report.loss_units)
+                .u("loss_units", report.loss.units())
                 .b("updated", true)
                 .b("aborted", false);
         });
@@ -652,7 +644,7 @@ private:
             nn_prof_body_.u("microsteps", state_.microsteps_in_update)
                 .u("step_before", state_.optimizer_step - 1)
                 .u("step_after", state_.optimizer_step)
-                .u("loss_units", state_.pending_loss_units)
+                .u("loss_units", state_.pending_loss.units())
                 .b("program", frame != nullptr)
                 .f("lr", static_cast<double>(state_.current_lr), 8);
         });
@@ -686,8 +678,7 @@ private:
     void clear_accumulation_state_() noexcept
     {
         state_.microsteps_in_update = 0;
-        state_.pending_loss_units = 0;
-        state_.pending_loss_sum = {};
+        state_.pending_loss = {};
         state_.update_lr = state_.current_lr;
         state_.update_normalization_units = 0;
     }

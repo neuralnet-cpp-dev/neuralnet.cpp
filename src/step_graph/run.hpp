@@ -13,12 +13,14 @@
 namespace g0
 {
 // As in TextTrainer, readback slots retain their source until the device is done.
-// Dense CE returns its scalar synchronously and does not use the queue.
+// The queue knows nothing about the loss kind: the numerator comes with its own
+// units and sign (`nn::LossObjective`), so a positive-numerator MSE needs no branch.
 class LossQueue
 {
     struct Pending
     {
-        std::size_t slot, units;
+        std::size_t slot;
+        nn::LossObjective loss;
         nn::Tensor source;
     };
     nn::ComputeEngine& engine_;
@@ -32,7 +34,7 @@ class LossQueue
         auto& p = pending_.front();
         float sum = 0;
         if (!EX_UNWRAP(engine_.poll_scalar_readback(p.slot, sum))) return false;
-        latest_ = -sum * (1.f / static_cast<float>(p.units));
+        latest_ = static_cast<float>(p.loss.mean_from_host(sum));   // 唯一符号/分母换算
         EX_UNWRAP(std::isfinite(latest_));
         pending_.pop_front();
         return true;
@@ -41,21 +43,16 @@ class LossQueue
 public:
     explicit LossQueue(nn::ComputeEngine& engine) : engine_(engine) {}
 
-    void submit(const nn::TrainingStepReport& report, float synchronous)
+    void submit(const nn::TrainingStepReport& report)
     {
-        if (!report.loss_sum.valid())
-        {
-            EX_UNWRAP(std::isfinite(synchronous));
-            latest_ = synchronous;
-            return;
-        }
+        EX_UNWRAP(report.loss.valid() && report.loss.units());
         const auto capacity = engine_.scalar_readback_slots();
-        EX_UNWRAP(capacity && report.loss_units);
+        EX_UNWRAP(capacity != 0);
         while (harvest()) {}
         if (pending_.size() == capacity) drain();
-        auto t = EX_UNWRAP(engine_.cast(report.loss_sum, nn::Precision::F32));
+        auto t = EX_UNWRAP(engine_.cast(report.loss.sum(), nn::Precision::F32));
         EX_UNWRAP(engine_.submit_scalar_readback(slot_, t));
-        pending_.push_back({slot_, report.loss_units, std::move(t)});
+        pending_.push_back({slot_, report.loss, std::move(t)});
         slot_ = (slot_ + 1) % capacity;
     }
 
@@ -80,7 +77,7 @@ class Run
     LossQueue losses_;
     std::optional<nn::TrainingProgram> program_;
     std::optional<nn::UpdateProgram> update_plan_;
-    float dense_loss_sum_ = 0;
+
 
     static nn::TrainingSession create(const TrainingCase& fixture, nn::ComputeEngine& engine,
                                       bool adamw, bool clip, bool accumulate)
@@ -279,12 +276,11 @@ public:
                 return false;
             };
         }
-        float synchronous = std::numeric_limits<float>::quiet_NaN();
         auto loss = [&](nn::ComputeEngine& e, nn::Tensor& logits) -> exstl::Result<nn::TrainingStepOutput>
         {
             if (refs) logits_copy = EX_UNWRAP(e.clone(logits));
             nn::prof::Scope scope("loss");
-            EX_TRY(out, fixture_.loss(e, logits, b, target, synchronous));
+            EX_TRY(out, fixture_.loss(e, logits, b, target));
             if (refs) loss_grad = out->grad;
             return std::move(*out);
         };
@@ -315,15 +311,6 @@ public:
             return session_.train_step(input, std::move(options), step);
         };
         auto report = EX_UNWRAP(execute());
-        if (std::isfinite(synchronous) && session_.config().grad_accum_steps > 1)
-        {
-            dense_loss_sum_ += synchronous * static_cast<float>(b.units);
-            if (final)
-            {
-                synchronous = dense_loss_sum_ * (1.f / static_cast<float>(denominator));
-                dense_loss_sum_ = 0;
-            }
-        }
         if (!final)
         {
             if (refs)
@@ -339,8 +326,9 @@ public:
                   report.optimizer_step == index + 1);
         EX_UNWRAP(session_.optimizer().state_step() == index + 1 && session_.current_lr() == schedule.lr);
         EX_UNWRAP(engine.release_idle_pool_blocks());
-        if (report.loss_sum.valid()) EX_UNWRAP(report.loss_units == denominator);
-        losses_.submit(report, synchronous);
+        // 组内有效单位必须等于归一化分母；损失本身由票（分子+单位+符号）给出。
+        EX_UNWRAP(report.loss.valid() && report.loss.units() == denominator);
+        losses_.submit(report);
     }
 
     float synchronize()

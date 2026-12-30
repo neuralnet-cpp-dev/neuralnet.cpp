@@ -163,10 +163,18 @@ struct CrossEntropyBatch
     {
         if (logits.rows() != classes)
             EX_FAIL("CrossEntropyBatch: 模型 logits 行数与标签类别数不匹配");
-        std::size_t units = logits.cols();
-        EX_TRY(sum, labels.empty()
-                        ? loss.forward_dense_sum(engine, logits, dense)
-                        : loss.forward_sparse_sum(engine, logits, labels, mask, classes, units, &logits));
+        // 分子落在规范量里（`loss.objective()`）；这里只取单位数，不另存一份。
+        std::size_t units = 0;
+        if (labels.empty())
+        {
+            EX_TRY_CHECK(loss.forward_dense_sum(engine, logits, dense));
+            units = loss.objective().units(); // 稠密分母 = 列数（声明决定，不在此重算）
+        }
+        else
+        {
+            EX_TRY_CHECK(
+                loss.forward_sparse_sum(engine, logits, labels, mask, classes, units, &logits));
+        }
         EX_TRY(grad, loss.backward());
         NN_PROF_EVENT("ev.loss", {
             nn_prof_body_.s("targets", labels.empty() ? "dense" : "sparse")
@@ -176,7 +184,7 @@ struct CrossEntropyBatch
                 .u("documents", documents.size())
                 .b("reuse_logits", !labels.empty());
         });
-        return TrainingStepOutput{std::move(*grad), units, std::move(*sum), units};
+        return TrainingStepOutput{std::move(*grad), units, loss.objective()};
     }
 };
 

@@ -220,9 +220,9 @@ MicroOutcome run_micro(Fixture& f, const std::vector<Scalar>& h, std::size_t in,
     nn::CrossEntropyBatch batch{loss, std::move(input), {}, {}, labels, mask, classes};
     nn::TrainingStepReport report = take(batch.execute(*f.session, opts), "micro-batch 执行");
     obs.updated = report.parameters_updated;
-    obs.loss_units = report.loss_units;
+    obs.loss_units = report.loss.units();
     obs.microsteps = report.microsteps_accumulated;
-    if (report.loss_sum.valid()) obs.loss_sum = values_of(f.eng(), report.loss_sum);
+    if (report.loss.valid()) obs.loss_sum = values_of(f.eng(), report.loss.sum());
     return obs;
 }
 

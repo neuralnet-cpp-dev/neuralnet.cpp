@@ -10,7 +10,14 @@ module;
 export module nn.loss;
 export import nn.core;
 export namespace nn {
-    using nn::TensorTape;
-    using nn::CrossEntropyLoss;
-    using nn::MSELoss;
+using nn::CrossEntropyLoss;
+using nn::DenominatorRule;
+using nn::LossDefinition;
+using nn::LossKind;
+using nn::LossObjective;
+using nn::LossTargets;
+using nn::MSELoss;
+using nn::NumeratorSign;
+using nn::TargetFormat;
+using nn::TensorTape;
 }

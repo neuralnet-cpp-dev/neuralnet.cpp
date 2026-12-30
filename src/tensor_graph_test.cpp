@@ -1845,16 +1845,16 @@ exstl::Result<void> shared_weight(nn::ComputeEngine& e)
                 {
                     EX_TRY(logits, inner.forward(in));
                     std::size_t units = 0;
-                    EX_TRY(loss_sum, loss.forward_sparse_sum(
-                                         eng, *logits, std::span<const std::size_t>(labels),
-                                         std::span<const nn::Scalar>(mask), d, units));
+                    EX_TRY_CHECK(
+                        loss.forward_sparse_sum(eng, *logits, std::span<const std::size_t>(labels),
+                                                std::span<const nn::Scalar>(mask), d, units));
                     // 交出的是**种子**：模型的反向由会话按自己的事务顺序调用，
                     // 测试不从回调里干预（A01 的接入契约）。
                     EX_TRY(seed, loss.backward());
-                    return nn::TrainingStepOutput{std::move(*seed), 1, std::move(*loss_sum), units};
+                    return nn::TrainingStepOutput{std::move(*seed), 1, loss.objective()};
                 }));
             if (report.microsteps_accumulated != 1) EX_FAIL("[12] accumulation count");
-            if (!report.loss_sum.valid()) EX_FAIL("[12] the session dropped the loss");
+            if (!report.loss.valid()) EX_FAIL("[12] the session dropped the loss");
             return download(e, session.model().parameters()[0].get());
         };
 
