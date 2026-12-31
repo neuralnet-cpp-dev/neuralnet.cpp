@@ -163,6 +163,7 @@ git status -v
 | B03 | A03、B02 | OPEN | 规范整步、常规与编译同义、迁移与恢复 | G1～G2，41 §3 |
 | C01 | B03 | OPEN | 捕获覆盖、动态形状、别名和解释回退 | 41 P2 覆盖 |
 | C02 | B03 | OPEN | 可复现散加及完整数值策略 | 41 P2 确定性 |
+| C02A | C02 | ACTIVE | 同义实现归并、注意力单路、掩码单源与直调面收口 | 41 §4 第五项、R15、§13.1 |
 | C03 | C01、C02 | OPEN | 多输入/输出、训练随机状态、继续训练 | G4 |
 | C04 | C03 | OPEN | 混精度、重算、卸载及组合门禁 | G4 |
 | D01 | B03、C01 | OPEN | 依赖、内存预算、分区与全局资源证明 | G3、G5 |
@@ -309,6 +310,22 @@ D05、D06 保留暂缓指令。生命期错误、早释放或双提交属于正�
 3. 对打包 half 验证读改写两个半字的所有权。独立线程即使写不同半字也可能争用同一存储字。必须保证目标元素顺序与其它位置保持。快路可允许不同顺序，按 §11 独立预算检查。遇到不支持的精度必须明确选择正确路线或拒绝。
 4. 复查其它有重复写的算子，包括重叠窗口、共享参数、索引梯度、跨块部分和、梯度裁剪、归约和多输出。重放同输入多次，比较完整字节和下一步的影响。确认环境开关实际生效和候选命中。记录范围仅限测试过的组合。
 
+### C02A　架构重复清理：直调面收口、注意力单路与掩码单源
+
+本卡排列在 C03 之前：C03/C04 会新增多输出、随机状态与精度组合，先归并同义实现，新能力才只有一处落点。**授权边界**：只做「同义实现归并 + 无主重复定义移除」。公开头里已存在的符号（`AttnScoreMask` 策略族、`detail::ContextAttention`）先合并实现、保留符号与语义；永久删除另按 F01 第 5 条与发布治理单独取得授权。任何处置不得出现按模型名、形状名、文件名、测试名选路的特判，也不得为整齐新增无职责的抽象层。
+
+**A 组：计算类直调残留归并到表达式**。逐元素、归约与矩乘族已由 `dsl` 承担（12 号盘点 §2.1 的口径），但仍残留十处同义直调，可归为四个语义：累加 `compute_layer_bundle.hpp:349`、`compute_layer_expression.hpp:141`、`loss_definition.hpp:119`、`rl_policy.hpp:824`、`rl_policy.hpp:939`（`accumulate`）；原地缩放 `training_session.hpp:624`、`training_session.hpp:633`、`compute_layer_bitlinear.hpp:446`（`scale_inplace`）；列最大归约 `compute_layer_bitlinear.hpp:445`（`col_reduce_max`）；分组归约 `compute_layer_rla.hpp:898`（`grouped_reduce_sum`）。四处语义一律改用 `dsl::compute_into`（零分配原地写；标量缩放走 `dsl::rparam`，值不进结构键）。判据：输出字节**逐位不变**、位级锚不动；改完按实测更新 `bench/doc_inventory.ps1` 的 Layer 直调计数，并把 12 号盘点和代码不符的两句（§2.1 的"`accumulate`/`scale_inplace` 一律不经 Layer 直调"、§2.2 指向已不存在的 `compute_layer_rapt.hpp:839-851`）改写为当前点位。`compute_optimizer.hpp` 与 `compute_layer_mlp.hpp` 现无算法侧直调，不得借本卡改回直调。
+
+**B 组：注意力前向三条实现收敛为一条默认路径加一条受门禁的合法降低**。同一数学现有三条路径：fold（`compute_layer_attention.hpp:1485-1490`）、`use_tiles_` 为真时的密集分块（`compute_layer_attention.hpp:1460-1467` → `context_attention.hpp` 的 `batched_matmul`）、策略类 `masked_scores`（唯一消费者是 `CrossAttention::recompute_W_pair_`，`compute_layer_attention.hpp:2393`）。三条各写各的掩码判据，而 `context_attention_test` 只测分块 gather、**没有与 fold 对拍**。处置：① `masked_scores` 只保留"反向重算 W"这一用途，掩码链改由 C 组的同一份描述生成；② 分块路径先测量后裁定——保留就必须作为长序列合法降低登记在案，并补同 `(seq, d_k, mask, ctx)` 下的前向与梯度对拍（至少含 `seq=513` 跨过 `use_tiles_` 判据的一格）。没有对拍门禁的两条并行实现按未整改处理。
+
+**C 组：掩码单源**。`NN_ATTN_MASK_KIND_LIST`（`compute_layer_attention.hpp:57-60`）今天**只展开枚举**（唯一展开点 `:62-67`），行为不在其上：因果判据 `col > row` 手写六处（`:152` 前向 body、`:336` 反向发射、`:734`、`:819`、`:878`、`:928` 四个策略类），文档块对角比较手写四处（`:171`、`:347`、`:820`、`:930`），上下文可见性手写六处（`:190-217`、`:357-379`、`:879-885`、`:932-938`、`model_spec.hpp:238` 的 `ContextPolicy::visible`、`context_attention.hpp:118`），RLA 的因果加文档边界重置是第三族（`compute_layer_rla.hpp:95-104` 建边界，引擎 CPU 参考 `compute_cpu_engine.hpp` 的 `scan_prefix_outer_impl` 内 `has_bnd` 分支，GPU 侧 `engine/engine/shaders/scan_prefix_outer.comp:119-130`）。后果是"加一种掩码改七处以上、漏改无报错"，与 18 号路线图"新增掩码只改定义方"的表述不符。处置：把"掩码种类 → 可见性"收敛成一份事实（是否因果、是否文档块对角、是否上下文锚）加一张由 X 宏展开的表，前向 body、反向发射、策略类、密集分块四处一律从它取判据，不再各自 `if (mask == X)` 推导；`AttnMaskKind` 与 `ContextPolicy` 的职责边界写清（现状掩码身份有两个载体：枚举与独立入参 `context_`）。判据：新增或删除一种掩码的改动点由七处以上降到表一处加至多一个 body 片段（用仅测试用的第四种掩码做实证，验完删除或登记）；四处逐位对拍，独立标量参考扩到上下文与多文档边界；`mask_kind`、`tri_skip` 与结构键的关系写成当前事实并与 `AGENTS.md` §7 一致（该处两句与代码不符，见 E 组）。
+
+**D 组：无主重复定义与漏网判据**。① `ModelProgram::parameter_counts` 的 `default: return {0,0}`（`model_program.hpp:164`）把带参算子的漏登记推迟到 `seal` 期才报，改为对未知算子立即拒绝。② 三值/int8 位布局在六个 shader 里手写字面量（`trit_pack.comp:26-51`、`matmul_q.comp:85-88`、`matmul_q_gemv.comp:75`、`matmul_q_i8.comp:76-84`、`quantize_i8.comp:26-52`、`unpack_i8.comp:26-28`）与 `ternary_pack.hpp`/`int8_pack.hpp` 的常量同义，加一条常量一致性门禁（GLSL 无 include，不强行合并）。③ 名单与键名的第二份真源：优化器名单在 `gui_web/schema.py:214` 的 `_OPTIMIZER_FALLBACK` 与 `compute_optimizer.hpp` 的 `kOptimizerTable` 各一份，而 `bench/gui_cli_audit.py` 只比 `gui.py`；`TrainState` 键写读两侧各手写一遍；`ModelSpec` 键名三处；训练配方三处定义加四处手写映射加一处运行期校验（`text_trainer.hpp:397-426`）。能委托的委托到唯一真源，不能的扩门禁覆盖到 Web UI。
+
+**E 组：文档与代码对齐**。更正与现行代码不符的句子（属当前事实，不是历史记录）：`AGENTS.md` §7 的"X 宏同时展开枚举与登记表"与"`AttnScoreMask::mask_kind()` 必须进结构键"；`docs/internal/02-operator-fusion.md` 的"X 宏同时驱动枚举与组合表"；`docs/internal/18-roadmap.md` 的"新增掩码只改定义方…结构数不丢"；12 号盘点的两处（见 A 组）。
+
+**准出**。每组独立提交、各自可回退；每组合并前先取位级锚（`gpu_stability_probe --init-hash` 与 `--steps`，CPU 与实机 GPU 各一份），合并后必须逐位相同；若确需改变累加或求和序，先按 §12 取得授权并记录新旧值。每组必须交"能失败"的证据（合并前后的负例，例如把 `dsl::rparam` 缩放误写成常量、把文档块对角比较写反，须被检出），不得以 ctest 全绿代替。`bench/doc_inventory.ps1`、`scripts/doc_audit.py`、`bench/gui_cli_audit.py`、`bench/gui_web_audit.py` 与全量 ctest 全通过。报告给出每组的合并前后点位表、逐位证据、被删定义的原所有者与新所有者、仍保留的直调面与保留理由（对应 §2 R04 的底层专家接口）、未做项与原因。
+
 ### C03　多输出、随机性、故障和续训状态
 
 - 复用 `train_named_step`、模型具名输出与当前输出 schema。检查必需/可选、名称、形状、设备、目标从属关系。前向可有只读指标和多个可微输出。反向只为已声明的可微输出接受种子。误拼、重复键、额外或缺失必需键在写入前拒绝。共享 trunk 既不能漏加也不能重复 step。训练组、具名训练和策略类消费者需检查实际兼容范围。
@@ -418,6 +435,8 @@ D05、D06 保留暂缓指令。生命期错误、早释放或双提交属于正�
 5. 850M、40HX、V100 逐台确认实际 Vulkan 枚举和合法访问。Qwen 服务所在的 GPU 可用来推理，不能据此认定项目能在该机运行 Vulkan。记录没有可用驱动、机器离线、能力缺失、未获执行条件等具体原因。每个设备运行相同形状集合并单列结果。增加其它厂商设备后独立复验，跨厂商证明需要实际异厂商数据。
 
 ### F01　公共 API、旧路径和重复数学的清退
+
+本卡的内部归并前置批是 C02A：先按它把同义实现收成一处，再谈公开符号的委托与退役；C02A 已登记的组不再在 F01 里重复清点。
 
 - 生成调用清单，范围包括 `include`、`src`、`modules`、`examples`、研究程序、GUI/CLI 默认配方、引擎和文档示例。按同一种数学/职责分组，不按文件个数判断。列出旧入口、实际调用者、当前数学、迁移目标、维护者、回归、默认开关、兼容期及移除条件。逐项审查直接低层 session 调用、表达式规则、层内手工缓存、共享权重、人工融合提示和 Loss/Optimizer 分支。
 - 先把旧入口委托至共同机制，再用对照保住历史行为。先接公开示例的表达与自动求导，再迁移产品使用的基础层、组合层、损失和更新。保留合法的独立推理和低层原语能力。序列化 ID、外部模型规格、CLI、具名输出、模型导入和公开头的兼容要各自验证。
@@ -834,6 +853,7 @@ CPU、真实 Vulkan、实际命中、拒绝和跳过：
 | P2 确定性 | C02、C04 | 长表、边界、混合精度、共享写、同设备各模式对拍 |
 | P2 其它训练语义 | C03～C04 | 输出、RNG、断点、精度、重算和卸载的单项及组合证据 |
 | P2 实验口径 | F02、§12 | 历史数字范围、对称计时、未见形状和各设备保留结果 |
+| 41 §4 第五项，重复语义迁移 | C02A、F01 | 同义实现的合并前后点位表、逐位与负例证据、掩码改动点计数、仍保留的直调面及保留理由 |
 
 对新功能和优化分别逐一填写 41 §5 的七项门禁。表中 V 编号是最小索引。其它卡的依赖和负例继续适用。
 
