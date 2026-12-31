@@ -1572,6 +1572,11 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
     # 重放 == 顺序执行逐位；转置/奇数尺寸/尾维/别名/广播；不可证明组合在录制期拒绝。
     nn_add_test_target(primitive_record_test)
 
+    # ── C02：散加的复现性与长表（42 号 §7）───────────────────────────────────
+    # 重复执行逐位相同 + 有序宿主参考逐位一致；长度边界 1…8193；索引模式含
+    # 全相同/交替/首尾重复/非法值；f16 跨行共享打包字的半字所有权哨兵。
+    nn_add_test_target(scatter_add_determinism_test)
+
     # ── issue #31：epoch/step 学习率调度（multistep / step_cosine / 统一 warmup）─
     # [1] constant 兜底；[2] cosine warmup+退火+越界钳；[3] multistep ×gamma；
     # [4] step_cosine 分段重启（SGDR）+ 末段吸收余数；[5] warmup 对所有 schedule；
@@ -1695,6 +1700,7 @@ if(NN_ENABLE_TESTS)
     nn_add_test_variant(update_recipe_test_gpu update_recipe_test --gpu)
     nn_add_test_variant(plan_parity_test_gpu plan_parity_test --gpu)
     nn_add_test_variant(primitive_record_test_gpu primitive_record_test --gpu)
+    nn_add_test_variant(scatter_add_determinism_test_gpu scatter_add_determinism_test --gpu)
     nn_add_test_variant(autodiff_session_gpu autodiff_session_test --gpu)
     nn_add_test_variant(tensor_graph_test_gpu tensor_graph_test --gpu)
     nn_add_test_variant(text_trainer_update_gpu text_trainer_test --update-gpu)
