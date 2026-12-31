@@ -483,6 +483,234 @@ void section_rejections2()
         "语义图模式的 reshape（不可证明的别名）");
 }
 
+// ── [7] 窗口展开与其伴随：宿主标量参考对拍 ────────────────────────────────
+// 参考实现完全不调用引擎。累加序必须与引擎一致：col2im 按 kh 升序、kw 升序
+// 串行累加，不合格的 tap 直接跳过（写成 += 0 会把 -0.0 变成 +0.0，并吞掉
+// NaN 传播）。im2col 是纯拷贝，逐位无损。
+void im2col_ref(std::span<const float> x, std::span<float> out, std::size_t C, std::size_t H,
+                std::size_t W, std::size_t k, std::size_t stride, std::size_t pad, std::size_t OH,
+                std::size_t OW, std::size_t B)
+{
+    for (std::size_t r = 0; r < C * k * k; ++r)
+    {
+        const std::size_t ci = r / (k * k), kh = (r / k) % k, kw = r % k;
+        for (std::size_t oh = 0; oh < OH; ++oh)
+        {
+            const long ih = static_cast<long>(oh * stride + kh) - static_cast<long>(pad);
+            for (std::size_t ow = 0; ow < OW; ++ow)
+            {
+                const long iw = static_cast<long>(ow * stride + kw) - static_cast<long>(pad);
+                float* dst = out.data() + r * (B * OH * OW) + (oh * OW + ow) * B;
+                if (ih < 0 || ih >= static_cast<long>(H) || iw < 0 || iw >= static_cast<long>(W))
+                {
+                    for (std::size_t b = 0; b < B; ++b)
+                        dst[b] = 0.f;
+                    continue;
+                }
+                const float* src = x.data() + (ci * H * W + static_cast<std::size_t>(ih) * W +
+                                               static_cast<std::size_t>(iw)) *
+                                                  B;
+                for (std::size_t b = 0; b < B; ++b)
+                    dst[b] = src[b];
+            }
+        }
+    }
+}
+
+void col2im_ref(std::span<const float> col, std::span<float> out, std::size_t C, std::size_t H,
+                std::size_t W, std::size_t k, std::size_t stride, std::size_t pad, std::size_t OH,
+                std::size_t OW, std::size_t B)
+{
+    for (auto& v : out)
+        v = 0.f;
+    const std::size_t P = OH * OW;
+    for (std::size_t row = 0; row < C * H * W; ++row)
+    {
+        const std::size_t ci = row / (H * W), rem = row % (H * W);
+        const long ih = static_cast<long>(rem / W), iw = static_cast<long>(rem % W);
+        float* dst = out.data() + row * B;
+        for (std::size_t kh = 0; kh < k; ++kh)
+        {
+            const long t = ih + static_cast<long>(pad) - static_cast<long>(kh);
+            if (t < 0 || t % static_cast<long>(stride) != 0) continue;
+            const long oh = t / static_cast<long>(stride);
+            if (oh >= static_cast<long>(OH)) continue;
+            for (std::size_t kw = 0; kw < k; ++kw)
+            {
+                const long s = iw + static_cast<long>(pad) - static_cast<long>(kw);
+                if (s < 0 || s % static_cast<long>(stride) != 0) continue;
+                const long ow = s / static_cast<long>(stride);
+                if (ow >= static_cast<long>(OW)) continue;
+                const float* src =
+                    col.data() + ((ci * k + kh) * k + kw) * (B * P) +
+                    (static_cast<std::size_t>(oh) * OW + static_cast<std::size_t>(ow)) * B;
+                for (std::size_t b = 0; b < B; ++b)
+                    dst[b] += src[b];
+            }
+        }
+    }
+}
+
+// 与宿主参考逐位比较（参考不做任何引擎调用）。
+void require_bits_values(nn::ComputeEngine& engine, const nn::Tensor& got,
+                         std::span<const float> want, const std::string& what)
+{
+    const auto m = download(engine, got);
+    const auto s = m.span();
+    const bool same =
+        s.size() == want.size() &&
+        std::equal(s.begin(), s.end(), want.begin(), [](float a, float b)
+                   { return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b); });
+    if (same)
+    {
+        std::printf("[ OK ] %s\n", what.c_str());
+        return;
+    }
+    std::printf("[FAIL] %s：与宿主标量参考逐位不同（%zu vs %zu 元素）\n", what.c_str(), s.size(),
+                want.size());
+    ++g_fail;
+}
+
+void section_window(nn::ComputeEngine& engine)
+{
+    std::puts("── [7] im2col / col2im：宿主标量参考 + 卷积对拍");
+    struct Geometry
+    {
+        std::size_t C, H, W, k, stride, pad;
+        const char* tag;
+    };
+    // pad>0 的角点、stride 不可整除、重叠窗口（stride<k）三种几何。
+    const Geometry geometries[] = {
+        {2, 4, 4, 2, 1, 1, "C2 H4 W4 k2 s1 p1（padding 角点）"},
+        {1, 5, 6, 2, 2, 0, "C1 H5 W6 k2 s2 p0（H 不可整除）"},
+        {2, 4, 5, 3, 1, 0, "C2 H4 W5 k3 s1 p0（重叠窗口）"},
+    };
+    constexpr std::size_t B = 2;   // 批 > 1：batch-major 列序（i = b*seq + t）才可测
+    for (const auto& g : geometries)
+    {
+        const std::size_t OH = (g.H + 2 * g.pad - g.k) / g.stride + 1;
+        const std::size_t OW = (g.W + 2 * g.pad - g.k) / g.stride + 1;
+        const std::size_t rows = g.C * g.H * g.W;
+        const auto x = make_witness(engine, rows, B, 0.15f, 0.017f);
+
+        const nn::Tensor xh[] = {x.host};
+        const auto rec_col = EX_UNWRAP(record_kernel(
+            xh, {}, 0, [&](nn::ComputeEngine& rec)
+            { return rec.im2col(x.host, g.C, g.H, g.W, g.k, g.stride, g.pad, OH, OW); }));
+        const nn::Tensor xl[] = {x.live};
+        const auto cols = replay(engine, rec_col, xl);
+        const auto direct =
+            EX_UNWRAP(engine.im2col(x.live, g.C, g.H, g.W, g.k, g.stride, g.pad, OH, OW));
+        require_bits(engine, cols.front(), direct, std::string("im2col 重放 ") + g.tag);
+
+        const auto host_x = read_back(engine, x.live);
+        std::vector<float> want_col(g.C * g.k * g.k * B * OH * OW);
+        im2col_ref(host_x, want_col, g.C, g.H, g.W, g.k, g.stride, g.pad, OH, OW, B);
+        require_bits_values(engine, direct, want_col, std::string("im2col 参考 ") + g.tag);
+
+        // 伴随：<im2col(x), c> == <x, col2im(c)>，纯数学不变量（不需参考实现）。
+        const auto c = make_witness(engine, g.C * g.k * g.k, B * OH * OW, -0.3f, 0.004f);
+        const nn::Tensor ch[] = {c.host};
+        const auto rec_back = EX_UNWRAP(record_kernel(
+            ch, {}, 0, [&](nn::ComputeEngine& rec)
+            { return rec.col2im(c.host, g.C, g.H, g.W, g.k, g.stride, g.pad, OH, OW); }));
+        const nn::Tensor cl[] = {c.live};
+        const auto back = replay(engine, rec_back, cl);
+        const auto direct_back =
+            EX_UNWRAP(engine.col2im(c.live, g.C, g.H, g.W, g.k, g.stride, g.pad, OH, OW));
+        require_bits(engine, back.front(), direct_back, std::string("col2im 重放 ") + g.tag);
+
+        const auto host_c = read_back(engine, c.live);
+        std::vector<float> want_back(rows * B);
+        col2im_ref(host_c, want_back, g.C, g.H, g.W, g.k, g.stride, g.pad, OH, OW, B);
+        require_bits_values(engine, direct_back, want_back, std::string("col2im 参考 ") + g.tag);
+
+        double lhs = 0.0, rhs = 0.0;
+        for (std::size_t i = 0; i < want_col.size(); ++i)
+            lhs += static_cast<double>(want_col[i]) * static_cast<double>(host_c[i]);
+        for (std::size_t i = 0; i < want_back.size(); ++i)
+            rhs += static_cast<double>(host_x[i]) * static_cast<double>(want_back[i]);
+        const double scale = std::max(1.0, std::fabs(lhs));
+        if (std::fabs(lhs - rhs) <= 1e-5 * scale) std::printf("[ OK ] 伴随恒等式 %s\n", g.tag);
+        else
+        {
+            std::printf("[FAIL] 伴随恒等式 %s：%.9g vs %.9g\n", g.tag, lhs, rhs);
+            ++g_fail;
+        }
+
+        // 卷积 = W · im2col(x)：以直接卷积的标量参考对拍（容差，见下）。
+        const std::size_t couts = 3;
+        const auto w = make_witness(engine, couts, g.C * g.k * g.k, 0.25f, -0.003f);
+        const auto y = EX_UNWRAP(engine.matmul(w.live, direct));
+        const auto host_w = read_back(engine, w.live);
+        std::vector<float> want_y(couts * B * OH * OW, 0.f);
+        for (std::size_t co = 0; co < couts; ++co)
+            for (std::size_t pos = 0; pos < B * OH * OW; ++pos)
+            {
+                double acc = 0.0;
+                for (std::size_t r = 0; r < g.C * g.k * g.k; ++r)
+                    acc += static_cast<double>(host_w[co * g.C * g.k * g.k + r]) *
+                           static_cast<double>(want_col[r * (B * OH * OW) + pos]);
+                want_y[co * (B * OH * OW) + pos] = static_cast<float>(acc);
+            }
+        // 容差 1e-5 相对：卷积与参考的**归约序不同**（分块 GEMM vs 标量升序），
+        // 逐位不可比；这是把 im2col 的索引语义接到真实消费者上的证明。
+        const auto y_host = read_back(engine, y);
+        double max_rel = 0.0;
+        for (std::size_t i = 0; i < y_host.size(); ++i)
+        {
+            const double d = std::fabs(static_cast<double>(y_host[i]) - want_y[i]);
+            max_rel = std::max(max_rel, d / (1.0 + std::fabs(want_y[i])));
+        }
+        if (max_rel <= 1e-5)
+            std::printf("[ OK ] 卷积 = W·im2col 参考 %s（max_rel %.3g）\n", g.tag, max_rel);
+        else
+        {
+            std::printf("[FAIL] 卷积 = W·im2col 参考 %s：max_rel %.3g\n", g.tag, max_rel);
+            ++g_fail;
+        }
+    }
+}
+
+// ── [8] 批次 3 的录制期拒绝：窗口几何与引擎公式不符 ──────────────────────
+void section_rejections3()
+{
+    std::puts("── [8] 批次 3 录制期拒绝");
+    const auto x = make_tensor(*g_host, 2 * 4 * 4, 2);
+    require_rejected(
+        [&]
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            const nn::Tensor in[] = {x};
+            if (!rec->begin_kernel(in, {}, 0)) return false;
+            // H=4,k=2,pad=1,stride=1 的真实 OH 是 5，这里谎报 4。
+            return bool(rec->im2col(x, 2, 4, 4, 2, 1, 1, 4, 5));
+        },
+        "im2col 输出尺寸与 (H,W,k,stride,pad) 不符");
+    require_rejected(
+        [&]
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            const nn::Tensor in[] = {x};
+            if (!rec->begin_kernel(in, {}, 0)) return false;
+            // k=6 大于 H+2*pad=6 时为等号（合法），这里用 k=7 越过。
+            return bool(rec->im2col(x, 2, 4, 4, 7, 1, 1, 1, 1));
+        },
+        "im2col 窗口大于填充后的输入");
+
+    const auto col = make_tensor(*g_host, 2 * 2 * 2, 8);
+    require_rejected(
+        [&]
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            const nn::Tensor in[] = {col};
+            if (!rec->begin_kernel(in, {}, 0)) return false;
+            // (C*k*k, B*OH*OW) 要求 cols 能被 OH*OW 整除；这里 8 配 OH*OW=5。
+            return bool(rec->col2im(col, 2, 4, 4, 2, 1, 1, 5, 1));
+        },
+        "col2im 输入不是 (C*k*k, B*OH*OW)");
+}
+
 // ── [7] 诊断：直接原语 vs 前端表达式（不作通过判据）──────────────────────
 void report_expression_relation(nn::ComputeEngine& engine)
 {
@@ -508,6 +736,8 @@ int main(int argc, char** argv)
     section_movement(*engine);
     section_reduction(*engine);
     section_rejections2();
+    section_window(*engine);
+    section_rejections3();
     report_expression_relation(*engine);
     if (g_fail != 0)
     {
