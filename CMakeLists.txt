@@ -660,6 +660,7 @@ set(NN_MOD_LAYER_HEADERS
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
     include/neuralnet.cpp/compute_layer_rla.hpp
+    include/neuralnet.cpp/tensor_math.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_position_encoding.hpp
@@ -675,6 +676,8 @@ set(NN_MOD_LOSS_HEADERS
     engine/abstraction/include/neuralnet.cpp/precision.hpp
     exstl/include/exstl/error_macros.hpp
     include/neuralnet.cpp/compute_layer_base.hpp
+    include/neuralnet.cpp/tensor_math.hpp
+    include/neuralnet.cpp/tensor_tape.hpp
     include/neuralnet.cpp/compute_loss.hpp
     ${NN_KVREC_INC}/kvrecord.hpp
     include/neuralnet.cpp/model_spec.hpp
@@ -719,6 +722,7 @@ set(NN_MOD_MODEL_HEADERS
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
     include/neuralnet.cpp/compute_layer_rla.hpp
+    include/neuralnet.cpp/tensor_math.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_optimizer.hpp
@@ -757,6 +761,7 @@ set(NN_MOD_TRAIN_HEADERS
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
     include/neuralnet.cpp/compute_layer_rla.hpp
+    include/neuralnet.cpp/tensor_math.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_loss.hpp
@@ -805,6 +810,7 @@ set(NN_MOD_DOMAIN_HEADERS
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
     include/neuralnet.cpp/compute_layer_rla.hpp
+    include/neuralnet.cpp/tensor_math.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_position_encoding.hpp
@@ -863,6 +869,7 @@ set(NN_MOD_CLI_HEADERS
     include/neuralnet.cpp/compute_layer_gpt.hpp
     include/neuralnet.cpp/compute_layer_mlp.hpp
     include/neuralnet.cpp/compute_layer_rla.hpp
+    include/neuralnet.cpp/tensor_math.hpp
     include/neuralnet.cpp/compute_layer_softmax.hpp
     include/neuralnet.cpp/compute_layer_transformer.hpp
     include/neuralnet.cpp/compute_loss.hpp
@@ -1521,7 +1528,54 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
     nn_add_test_target(batch_source_test)
 
     # ── issue #39 RFC 32 阶段 C：RunDriver 领域无关训练骨架 ────────────────
+    nn_add_test_target(tensor_tape_test)
     nn_add_test_target(run_driver_test)
+    # ── S01·第 4 项：仅用既有层的留出任务（声明层 = src/holdout_tagger_decl.hpp）──
+    # 断言 = 数据规则自洽 / double+中心差分对拍整链梯度 / 产品事务训练与留出准确率 /
+    # 断点续跑逐位一致 / 形状变化与拒绝；GPU 变体证明后端。
+    nn_add_test_target(holdout_tagger_test)
+
+    # ── A01：投影 → CE → 自动梯度 → 正式会话更新（层兼容边界 = ExpressionLayer）──
+    # 断言 = 手算固定输入（W=0/H=[2,3,4]/mask{1,0,1} ⇒ ln2、dW=[−0.5,+0.5]、dH=0、
+    # SGD lr0.1 ⇒ W=[+0.05,−0.05]）/ double 参考 + 中心差分（W(3,2)×H(2,3) 非对称）/
+    # 判据红灯 / 第二个更新 / 失败清理；训练断言全部走 RunDriver→Session 产品路径。
+    nn_add_test_target(autodiff_session_test)
+
+    # ── A02：即时 Tape → 可派生 / 可解释 / 可捕获的表达（TensorGraph）──────
+    # 断言 = 同一建模语句"只记录"与"即时求值"产生同一结构 / 同一输出 / 同一导数程序 /
+    # 逐位相同的梯度；四种转置组合对 double 参考 + 中心差分；扇出与重复操作数稳定累加；
+    # 保存集由拉回规则推导；一次建图一次求导后 A/B 两组绑定重放（计数零增量）；
+    # 外图值 / 形状 / 精度 / 保存值被改写 / 断开目标 / 终态后再发射全部拒绝；
+    # Tape 入口委托（求导不重发射前向图，与图 API 逐位一致）。
+    nn_add_test_target(tensor_graph_test)
+
+    # ── B01：声明的损失（一份数值、一个种子、一处符号）──────────────────────
+    # [1] 一热稠密 ↔ 稀疏等价（分子/单位/种子/正损失）；[2] 软标签不重归一化 +
+    # 掩码只改稀疏声明的分母；[3] 越界标签不贡献、不越界 gather、不改写成有效类别；
+    # [4] 目标错长/类别数不符/vocab 越界/MSE 形状的拒绝分类；[5] 零有效单位（无 0/0）；
+    # [6] ±1e4 极端有限 logits 的稳定形式；[7] MSE（单位 = 元素数，与 CE 同一票据）；
+    # [8] Tape 委托同一节点（恒等权重下与直调逐位同级 + MSE dW 对中心差分）；
+    # [9] 多目标 λ₁L₁+λ₂L₂（分母独立：逐头梯度/共同输入导数/共享参数总导数）；
+    # [10] 票据累积与回读独立性（单位相加、均值不依赖回读槽）。
+    nn_add_test_target(loss_definition_test)
+
+    # ── B02：更新配方声明 / 帧内系数 / 断点载入两阶段（42 号 §6）────────────
+    # 判据：声明与实现同源、槽表精度不受调用顺序影响、多参数槽名不越界且
+    # 载入失败零写、系数推导唯一、四个算法对独立 double 参考（含 wd 与顺序敏感性）。
+    nn_add_test_target(update_recipe_test)
+
+    # ── B03：计划执行 == 顺序执行 / 损失是声明（42 号 §6）─────────────────────
+    # 无偏置修正家族（SGD / Momentum）逐位对拍；MSE 走同一捕获入口；声明不符在录制期拒绝。
+    nn_add_test_target(plan_parity_test)
+
+    # ── C01：直接原语按族录制（42 号 §7）─────────────────────────────────────
+    # 重放 == 顺序执行逐位；转置/奇数尺寸/尾维/别名/广播；不可证明组合在录制期拒绝。
+    nn_add_test_target(primitive_record_test)
+
+    # ── C02：散加的复现性与长表（42 号 §7）───────────────────────────────────
+    # 重复执行逐位相同 + 有序宿主参考逐位一致；长度边界 1…8193；索引模式含
+    # 全相同/交替/首尾重复/非法值；f16 跨行共享打包字的半字所有权哨兵。
+    nn_add_test_target(scatter_add_determinism_test)
 
     # ── issue #31：epoch/step 学习率调度（multistep / step_cosine / 统一 warmup）─
     # [1] constant 兜底；[2] cosine warmup+退火+越界钳；[3] multistep ×gamma；
@@ -1634,7 +1688,21 @@ if(NN_ENABLE_TESTS)
     nn_add_test_variant(step_graph_model_gpu step_graph_test --model-graph --gpu)
     nn_add_test_variant(step_graph_update_cpu step_graph_test --update-graph)
     nn_add_test_variant(step_graph_update_gpu step_graph_test --update-graph --gpu)
+    nn_add_test_variant(step_graph_accum_cpu step_graph_test --update-graph --adamw --clip --accumulate)
+    nn_add_test_variant(step_graph_accum_gpu step_graph_test --update-graph --adamw --clip --accumulate --gpu)
     nn_add_test_variant(session_checkpoint_update_gpu session_checkpoint_test --update-gpu)
+    nn_add_test_variant(tensor_tape_test_gpu tensor_tape_test --gpu)
+    nn_add_test_variant(run_driver_test_gpu run_driver_test --gpu)
+    nn_add_test_variant(holdout_tagger_test_gpu holdout_tagger_test --gpu)
+    # 损失声明/单位/符号边界在 GPU 上走不同内核（fold logsumexp、稀疏 RowGather），
+    # 同一套判据必须在 Vulkan 上复验；无设备返回 77 = SKIP。
+    nn_add_test_variant(loss_definition_test_gpu loss_definition_test --gpu)
+    nn_add_test_variant(update_recipe_test_gpu update_recipe_test --gpu)
+    nn_add_test_variant(plan_parity_test_gpu plan_parity_test --gpu)
+    nn_add_test_variant(primitive_record_test_gpu primitive_record_test --gpu)
+    nn_add_test_variant(scatter_add_determinism_test_gpu scatter_add_determinism_test --gpu)
+    nn_add_test_variant(autodiff_session_gpu autodiff_session_test --gpu)
+    nn_add_test_variant(tensor_graph_test_gpu tensor_graph_test --gpu)
     nn_add_test_variant(text_trainer_update_gpu text_trainer_test --update-gpu)
     # Keep checkpoint files and mapped training fixtures local to this build.
     if(WIN32)
@@ -1661,6 +1729,11 @@ if(NN_ENABLE_TESTS)
     nn_add_test_variant(cnn_test_f16_gpu cnn_test --f16 --gpu)
     nn_add_test_variant(rapt_test_f16 rapt_test --f16)
     nn_add_test_variant(cla_test_gpu cla_test --gpu)
+    # tile 路径数值对拍变体：seq>512 且缓存容量不超过序列一半时 Full 注意力改走
+    # context_attention.hpp 的分块实现（与 fold 路径是两套独立实现）；--seq 513
+    # 使 §6 的 forward≡增量解码对拍覆盖 tile 路径（CPU 与 GPU 各一条）。
+    nn_add_test_variant(cla_test_tile cla_test --seq 513)
+    nn_add_test_variant(cla_test_tile_gpu cla_test --gpu --seq 513)
     nn_add_test_variant(rapt_test_f16_gpu rapt_test --f16 --gpu)
     # BatchNorm 的 GPU 变体：推理态/EMA 表达式的 ExprSpec 校验只在 GPU
     # 路径发生（CPU 模板路径不校验），且表达式现编/缓存只在 GPU 运行期暴露。

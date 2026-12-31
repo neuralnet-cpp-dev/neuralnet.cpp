@@ -21,7 +21,7 @@
 //             micro_batch, opts,
 //             [&](nn::Model& model, nn::ComputeEngine& engine, const Batch& batch) {
 //                 ... forward + loss + loss.backward() ...
-//                 return nn::TrainingStepOutput{grad, units, loss_sum, loss_units};
+//                 return nn::TrainingStepOutput{grad, units, loss};   // loss = LossObjective
 //             }));
 //     }
 // ─────────────────────────────────────────────────────────────────────────
@@ -37,6 +37,7 @@
 
 #include "compute_engine.hpp"
 #include "compute_optimizer.hpp"
+#include "loss_definition.hpp"
 #include <exstl/errors.hpp>
 #include "model_container.hpp"
 #include "training_program.hpp"
@@ -71,8 +72,7 @@ struct TrainingSessionState
     Scalar current_lr = 0;
     std::uint64_t optimizer_step = 0;
     std::size_t microsteps_in_update = 0;
-    std::size_t pending_loss_units = 0;
-    Tensor pending_loss_sum;
+    LossObjective pending_loss;
     Scalar update_lr = 0;
     std::size_t update_normalization_units = 0;
     bool accumulation_dirty = false;
@@ -82,14 +82,14 @@ struct TrainingSessionState
 //
 // `grad` 可以按本 micro-batch 的自然单位归一化（例如 CE 按本 micro 的
 // 有效 token 数），但必须通过 `gradient_units` 如实报告该归一化单位数。
-// `loss_sum` 是可选设备侧标量分母量；Text 稀疏 CE 用 NLL sum，使训练热路径
-// 不必在每步同步下载 loss。
+// `loss` 是**同一张票**：设备侧分子 + 逻辑单位 + 符号朝向，正损失只经
+// `LossObjective::mean_*` 换算（单位 0 ⇒ 0）。会话按票累加，不再平行维护
+// 「分子 / 单位」两个字段，也不做第二次符号翻转。
 struct TrainingStepOutput
 {
     Tensor grad;
     std::size_t gradient_units = 0;
-    Tensor loss_sum;
-    std::size_t loss_units = 0;
+    LossObjective loss;
 };
 
 // 具名多输出模型的 micro-step 结果。字段必须覆盖本次 forward 产生的输出端口；
@@ -98,8 +98,7 @@ struct NamedTrainingStepOutput
 {
     GradientBundle gradients;
     std::size_t gradient_units = 0;
-    Tensor loss_sum;
-    std::size_t loss_units = 0;
+    LossObjective loss;
 };
 
 struct TrainingStepOptions
@@ -124,8 +123,8 @@ struct TrainingStepReport
     bool aborted = false;
     std::uint64_t optimizer_step = 0;
     std::size_t microsteps_accumulated = 0;
-    Tensor loss_sum;
-    std::size_t loss_units = 0;
+    // 本组所有微批的规范量（分子相加、单位相加）。正损失 = `loss.mean_value(engine)`。
+    LossObjective loss;
 };
 
 class TrainingSession
@@ -204,36 +203,70 @@ public:
             step, [&](const TrainingStepOutput& out) { return frame->backward(out.grad); });
     }
 
-    // Single normalized microbatch. Preflight failures leave the regular step
-    // available. Once execution begins, run_micro_step_ owns all failure state.
+    // 捕获/重放共用的**配方门槛**（与具体计划无关的部分）：全 f32、无重算/卸载、
+    // 处在微批组边界。任何要启用计划路径的入口（本会话、TextTrainer、mnist/text
+    // CLI）都查这一个，避免三处各写一份判据而漂移。
+    [[nodiscard]] exstl::Result<void> require_capture_capable() const
+    {
+        if (!detail::capture_f32(cfg_.precision) || cfg_.precision.optimizer != Precision::F32)
+            EX_FAIL("update graph: 需要 FP32 的 param/compute/stable/optimizer 配方（当前为 " +
+                    std::string(precision_name(cfg_.precision.param)) + "/" +
+                    std::string(precision_name(cfg_.precision.compute)) + "/" +
+                    std::string(precision_name(cfg_.precision.stable)) + "/" +
+                    std::string(precision_name(cfg_.precision.optimizer)) + "）");
+        if (cfg_.checkpoint_every || cfg_.activation_offload)
+            EX_FAIL("update graph: 梯度检查点或激活卸载已开启（录制区的激活无法复用）");
+        if (state_.accumulation_dirty)
+            EX_FAIL("update graph: 上一次 update 留下了未清理的累积梯度");
+        return {};
+    }
+
+    // First and middle microbatches accumulate gradients and loss only.
+    // The last one also binds the clip, optimizer and clear regions.
     [[nodiscard]] exstl::Result<TrainingStepReport>
     train_program_step(const UpdateProgram& plan, const UpdateProgram::Batch& batch,
                        TrainingStepOptions options,
                        std::function<void(const Tensor&, bool)> observe = {})
     {
-        if (cfg_.optimizer != "adam" || !detail::capture_f32(cfg_.precision) ||
-            cfg_.precision.optimizer != Precision::F32 || cfg_.checkpoint_every ||
-            cfg_.activation_offload || cfg_.grad_accum_steps != 1 ||
-            cfg_.clip_grad_norm != 0 || options.clip_grad_norm != 0 ||
-            state_.microsteps_in_update || state_.accumulation_dirty ||
-            state_.optimizer_step != opt_->state_step())
-            EX_FAIL("train_program_step: expected a clean FP32 Adam update without clipping");
-        if (state_.pending_loss_sum.valid() || state_.pending_loss_units)
-            EX_FAIL("train_program_step: pending loss from an unfinished update");
+        // 入口门槛全部由**声明**判定，不再比优化器名字：
+        //   · 计划与 live 优化器必须是同一份配方（算法/槽/衰减/步号语义/结构超参）；
+        //   · 裁剪区必须被捕获过；
+        //   · 只有 BiasCorrected 家族要求会话计数与优化器计数同步（无状态算法的
+        //     步号由会话持有，`state_step()` 恒 0）。
+        const UpdateRecipe live = opt_->recipe();
+        if (!same_update_plan(live, plan.recipe()) ||
+            (options.clip_grad_norm > 0 && !plan.supports_clipping()) ||
+            (plan.tracks_state_step() && state_.optimizer_step != opt_->state_step()))
+            EX_FAIL("train_program_step: plan/session state mismatch（计划 " +
+                    describe_recipe(plan.recipe()) + "，优化器 " + describe_recipe(live) +
+                    "，session step " + std::to_string(state_.optimizer_step) +
+                    " / optimizer step " + std::to_string(opt_->state_step()) + "）");
+        EX_TRY_CHECK(require_capture_capable());
+
+        const auto pending = state_.microsteps_in_update;
+        if (state_.pending_loss.valid() != (pending != 0) ||
+            (!pending && state_.pending_loss.units()))
+            EX_FAIL("train_program_step: inconsistent pending loss");
+        const bool final = options.force_update || pending + 1 >= cfg_.grad_accum_steps;
         const Scalar lr = options.lr.value_or(current_lr());
-        EX_TRY(frame, plan.bind(model_, *opt_, batch, lr, options.normalization_units));
+        EX_TRY(frame, plan.bind(model_, *opt_, batch, lr, options.normalization_units,
+                                state_.pending_loss.units(), final));
         auto step = [&](Model&, ComputeEngine& e, const Tensor&) -> exstl::Result<TrainingStepOutput>
         {
             EX_TRY(logits, frame->model.forward());
             if (observe) observe(*logits, false);
             EX_TRY(result, plan.loss(e, *frame, *logits));
             if (observe) observe(result->second, true);
-            return TrainingStepOutput{std::move(result->second), frame->units,
-                                      std::move(result->first), frame->units};
+            // 符号来自计划承载的声明（CE = 负对数似然、MSE = 正平方误差），
+            // 会话不假定"损失一定是负的和"。
+            return TrainingStepOutput{
+                std::move(result->second), frame->units,
+                LossObjective{std::move(result->first), frame->units, plan.definition().sign}};
         };
         return run_micro_step_<TrainingStepOutput>("train_program_step", batch.input,
             std::move(options), step,
-            [&](const TrainingStepOutput& out) { return frame->model.backward(out.grad); }, &*frame);
+            [&](const TrainingStepOutput& out) { return frame->model.backward(out.grad); },
+            frame->finish ? &*frame->finish : nullptr);
     }
 
     // 具名多输出版本：`step_fn` 返回 GradientBundle，走 Model::backward_named。
@@ -246,9 +279,16 @@ public:
             [this](const NamedTrainingStepOutput& out) { return model_.backward_named(out.gradients); });
     }
 
+    // A failed data upload can interrupt an update between two train_step calls.
+    void invalidate_pending_update() noexcept
+    {
+        if (state_.microsteps_in_update) state_.accumulation_dirty = true;
+    }
+
     // 失败后显式丢弃不完整 update。正常情况下 train_step 在 update 边界自动清零。
     [[nodiscard]] exstl::Result<void> reset_accumulation()
     {
+        state_.accumulation_dirty = true;
         clear_accumulation_state_();
         EX_TRY_CHECK(engine().begin_batch());
         RecordingGuard rec{engine()};
@@ -339,9 +379,14 @@ public:
         EX_TRY(lm, load_model(path, model_, nullptr, nullptr, WeightLoadIntent::Trainable));
         opt_->set_state_step(loaded->state->optimizer_step);
         EX_TRY(ls, opt_->load_state(loaded->optimizer_blobs));
-        // 会话镜像 = 优化器权威 t（不是 TrainState.counters.global_step：后者是
-        // "下一步位置"的绝对步号，与 Adam 的偏置修正计数不是同一量——issue #42）。
-        state_.optimizer_step = opt_->state_step();
+        // 步号来源按**声明**分流（不是按优化器名）：
+        //   · BiasCorrected 家族：优化器 `t` 是偏置修正的权威计数 ⇒ 会话镜像它
+        //     （不是 counters.global_step：后者是调度索引，warm start 时可能领先）；
+        //   · 无状态算法（SGD / Momentum / Muon）：`state_step()` 恒 0，把会话计数
+        //     镜像成它等于清零 ⇒ 取断点里会话自己的绝对步号 `counters.global_step`。
+        if (opt_->recipe().step == StepRule::BiasCorrected)
+            state_.optimizer_step = opt_->state_step();
+        else state_.optimizer_step = loaded->state->counters.global_step;
         if (loaded->state->counters.lr > 0) set_lr(static_cast<Scalar>(loaded->state->counters.lr));
         clear_accumulation_state_();
         return std::move(loaded->state);
@@ -382,7 +427,7 @@ private:
     template <class GradOutput, class Batch, class StepFn, class Backward>
     [[nodiscard]] exstl::Result<TrainingStepReport>
     run_micro_step_(const char* entry, const Batch& batch, TrainingStepOptions options,
-                    StepFn&& step_fn, Backward&& backward, UpdateProgram::Frame* frame = nullptr)
+                    StepFn&& step_fn, Backward&& backward, UpdateProgram::Finish* frame = nullptr)
     {
         if (state_.accumulation_dirty)
             EX_FAIL(entry_error_(entry, "上一次失败留下了不完整梯度；请先 reset_accumulation()"));
@@ -390,6 +435,16 @@ private:
             EX_FAIL(entry_error_(entry, "normalization_units 必须 > 0"));
 
         const bool starts_update = state_.microsteps_in_update == 0;
+        NN_PROF_EVENT("ev.preflight", {
+            nn_prof_body_.s("plan", entry)
+                .u("starts_update", starts_update ? 1u : 0u)
+                .u("micro", state_.microsteps_in_update)
+                .u("norm_units", options.normalization_units)
+                .u("step", state_.optimizer_step)
+                .b("force_update", options.force_update)
+                .b("progress_hook", static_cast<bool>(options.before_update))
+                .f("lr_req", static_cast<double>(options.lr.value_or(current_lr())), 8);
+        });
         if (starts_update)
         {
             if (options.lr) set_lr(*options.lr);
@@ -412,6 +467,8 @@ private:
         // accumulation_dirty 拦截到 reset。begin_and_zero_ 每步多打一轮
         // ~N 次 fill（forward 内 140 次/步的来源之一），成功路径恒冗余。
 
+        NN_PROF_SCOPE("train.micro");
+        EX_TRY_CHECK(engine().begin_batch());
         RecordingGuard rec{engine()};
         auto out_r = step_fn(model_, engine(), batch);
         if (!out_r)
@@ -443,6 +500,12 @@ private:
                 state_.accumulation_dirty = true;
                 EX_FAIL(sr.error());
             }
+            NN_PROF_EVENT("ev.scale", {
+                nn_prof_body_.u("micro", state_.microsteps_in_update)
+                    .u("grad_units", out.gradient_units)
+                    .u("norm_units", options.normalization_units)
+                    .f("factor", static_cast<double>(scale), 8);
+            });
         }
 
         if (auto bwd = backward(out); !bwd)
@@ -450,19 +513,18 @@ private:
             state_.accumulation_dirty = true;
             EX_FAIL(bwd.error());
         }
+        NN_PROF_EVENT("ev.backward", {
+            nn_prof_body_.u("micro", state_.microsteps_in_update)
+                .u("grad_units", out.gradient_units)
+                .u("loss_units", out.loss.units())
+                .u("step", state_.optimizer_step);
+        });
 
-        if (out.loss_sum.valid())
+        // 分子相加、单位相加：换算（正损失）只在 LossObjective 里，会话不碰符号。
+        if (auto ar = state_.pending_loss.accumulate(engine(), out.loss); !ar)
         {
-            if (!state_.pending_loss_sum.valid())
-            {
-                state_.pending_loss_sum = std::move(out.loss_sum);
-            }
-            else if (auto ar = engine().accumulate(state_.pending_loss_sum, out.loss_sum); !ar)
-            {
-                state_.accumulation_dirty = true;
-                EX_FAIL(ar.error());
-            }
-            state_.pending_loss_units += out.loss_units;
+            state_.accumulation_dirty = true;
+            EX_FAIL(ar.error());
         }
 
         if (auto end_r = rec.finish(); !end_r)
@@ -471,6 +533,14 @@ private:
             EX_FAIL(end_r.error());
         }
         ++state_.microsteps_in_update;
+        NN_PROF_EVENT("ev.micro_done", {
+            nn_prof_body_.u("micro", state_.microsteps_in_update)
+                .u("grad_units", out.gradient_units)
+                .u("loss_units", state_.pending_loss.units())
+                .u("norm_units", options.normalization_units)
+                .u("step", state_.optimizer_step)
+                .b("force_update", options.force_update);
+        });
 
         const bool update_ready = state_.microsteps_in_update >= cfg_.grad_accum_steps;
         if (!update_ready && !options.force_update)
@@ -478,6 +548,12 @@ private:
             TrainingStepReport report;
             report.optimizer_step = state_.optimizer_step;
             report.microsteps_accumulated = state_.microsteps_in_update;
+            NN_PROF_EVENT("ev.report", {
+                nn_prof_body_.u("microsteps", report.microsteps_accumulated)
+                    .u("step", report.optimizer_step)
+                    .b("updated", false)
+                    .b("aborted", false);
+            });
             return report;
         }
 
@@ -489,12 +565,23 @@ private:
                 state_.accumulation_dirty = true;
                 EX_FAIL(stop_r.error());
             }
+            NN_PROF_EVENT("ev.before_update", {
+                nn_prof_body_.u("micro", state_.microsteps_in_update)
+                    .u("step", state_.optimizer_step)
+                    .b("abort", *stop_r);
+            });
             if (*stop_r)
             {
                 EX_TRY_CHECK(reset_accumulation());
                 TrainingStepReport report;
                 report.aborted = true;
                 report.optimizer_step = state_.optimizer_step;
+                NN_PROF_EVENT("ev.report", {
+                    nn_prof_body_.u("microsteps", state_.microsteps_in_update)
+                        .u("step", report.optimizer_step)
+                        .b("updated", false)
+                        .b("aborted", true);
+                });
                 return report;
             }
         }
@@ -505,8 +592,14 @@ private:
         report.parameters_updated = true;
         report.optimizer_step = state_.optimizer_step;
         report.microsteps_accumulated = state_.microsteps_in_update;
-        report.loss_sum = std::move(state_.pending_loss_sum);
-        report.loss_units = state_.pending_loss_units;
+        report.loss = std::move(state_.pending_loss);
+        NN_PROF_EVENT("ev.report", {
+            nn_prof_body_.u("microsteps", report.microsteps_accumulated)
+                .u("step", report.optimizer_step)
+                .u("loss_units", report.loss.units())
+                .b("updated", true)
+                .b("aborted", false);
+        });
         clear_accumulation_state_();
         return report;
     }
@@ -543,23 +636,54 @@ private:
     }
 
     [[nodiscard]] exstl::Result<void> finish_update_(const TrainingStepOptions& options,
-                                                     UpdateProgram::Frame* frame)
+                                                     UpdateProgram::Finish* frame)
     {
-        EX_TRY_CHECK(engine().begin_batch());
+        NN_PROF_SCOPE("train.update");
+        auto begin = engine().begin_batch();
+        if (!begin)
+        {
+            state_.accumulation_dirty = true;
+            EX_FAIL(begin.error());
+        }
         RecordingGuard rec{engine()};
 
         const Scalar max_norm = options.clip_grad_norm;
-        if (max_norm > 0) EX_TRY_CHECK(opt_->clip_grad_norm(max_norm));
+        NN_PROF_EVENT("ev.clip", {
+            nn_prof_body_.f("max_norm", static_cast<double>(max_norm), 8)
+                .b("applied", max_norm > 0)
+                .s("route", frame ? "program" : "optimizer")
+                .u("step_before", state_.optimizer_step);
+        });
+        if (max_norm > 0)
+        {
+            auto clipped = frame ? frame->clip_gradients(engine(), max_norm)
+                                 : opt_->clip_grad_norm(max_norm);
+            if (!clipped)
+            {
+                state_.accumulation_dirty = true;
+                EX_FAIL(clipped.error());
+            }
+        }
 
-        if (auto s = frame ? UpdateProgram::Frame::submit(frame->adam, "program.adam")
+        if (auto s = frame ? UpdateProgram::Finish::submit(frame->adam, "program.adam")
                            : opt_->step(); !s)
         {
             state_.accumulation_dirty = true;
             EX_FAIL(s.error());
         }
         ++state_.optimizer_step;
+        // 计划路径不调用 `opt_->step()`，偏置修正计数由会话推回优化器
+        // （无状态算法不覆写 set_state_step ⇒ 自然 no-op）。
         if (frame) opt_->set_state_step(state_.optimizer_step);
         state_.current_lr = state_.update_lr;
+        NN_PROF_EVENT("ev.param_write", {
+            nn_prof_body_.u("microsteps", state_.microsteps_in_update)
+                .u("step_before", state_.optimizer_step - 1)
+                .u("step_after", state_.optimizer_step)
+                .u("loss_units", state_.pending_loss.units())
+                .b("program", frame != nullptr)
+                .f("lr", static_cast<double>(state_.current_lr), 8);
+        });
 
         if (options.after_update)
         {
@@ -569,12 +693,16 @@ private:
                 EX_FAIL(h.error());
             }
         }
-        if (auto z = frame ? UpdateProgram::Frame::submit(frame->clear, "program.clear")
+        if (auto z = frame ? UpdateProgram::Finish::submit(frame->clear, "program.clear")
                            : model_.zero_grad(); !z)
         {
             state_.accumulation_dirty = true;
             EX_FAIL(z.error());
         }
+        NN_PROF_EVENT("ev.zero_grad", {
+            nn_prof_body_.u("step", state_.optimizer_step)
+                .b("program", frame != nullptr);
+        });
         if (auto end_r = rec.finish(); !end_r)
         {
             state_.accumulation_dirty = true;
@@ -586,8 +714,7 @@ private:
     void clear_accumulation_state_() noexcept
     {
         state_.microsteps_in_update = 0;
-        state_.pending_loss_units = 0;
-        state_.pending_loss_sum = {};
+        state_.pending_loss = {};
         state_.update_lr = state_.current_lr;
         state_.update_normalization_units = 0;
     }

@@ -13,12 +13,14 @@
 // ─────────────────────────────────────────────────────────────────────────
 
 #include <any>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -26,6 +28,7 @@
 #include "test_common.hpp"
 import nn.model;
 import nn.train;
+import nn.loss;
 import nn.engine;
 import nn.expr;
 import nn.layer;
@@ -42,7 +45,7 @@ struct Fixture
     std::shared_ptr<nn::ComputeEngine> engine;   // CpuEngine::create() 返回 shared_ptr
     std::unique_ptr<nn::TrainingSession> session;
 
-    static Fixture make()
+    static Fixture make(std::size_t accumulation = 1)
     {
         Fixture f;
         f.engine = nn::create_cpu_engine();
@@ -52,6 +55,7 @@ struct Fixture
         (void)model.add<nn::Linear>(3, 2);
         nn::TrainingConfig cfg;
         cfg.lr = 0.01f;
+        cfg.grad_accum_steps = accumulation;
         auto s = nn::TrainingSession::create(std::move(model), cfg);
         if (s) f.session = std::make_unique<nn::TrainingSession>(std::move(*s));
         return f;
@@ -152,6 +156,99 @@ static nn::RunHooks rec_empty_hooks()
                      const nn::UpdateRequest&) -> exstl::Result<nn::UpdateOutcome>
     { return nn::UpdateOutcome{}; };
     return h;
+}
+
+void test_target_encodings(nn::ComputeEngine& engine)
+{
+    // At zero logits p=(1/2,1/2). Valid pairs (2,1), (4,0) give
+    // dW=(-1/2,+1/2), db=0. SGD exposes any extra or missing batch divisor.
+    const std::size_t labels[] = {1, 0, 0};
+    const nn::Scalar mask[] = {1, 0, 1};
+    for (bool sparse : {false, true})
+    {
+        nn::Model model(engine);
+        EX_ASSERT_ALWAYS(model.add<nn::Linear>(1, 2), "linear");
+        for (auto& p : model.parameters())
+            EX_ASSERT_ALWAYS(engine.zero(p.get()), "zero parameter");
+        nn::TrainingConfig cfg;
+        cfg.optimizer = "sgd";
+        cfg.lr = 0.1f;
+        cfg.weight_decay = 0;
+        cfg.grad_accum_steps = 2;
+        auto session = nn::TrainingSession::create(std::move(model), cfg);
+        EX_ASSERT_ALWAYS(session, "create session");
+        nn::CrossEntropyLoss loss;
+        nn::TrainingStepOptions options;
+        options.normalization_units = 2;
+        auto prepare = [&](std::size_t i) -> exstl::Result<nn::CrossEntropyBatch>
+        {
+            if (sparse)
+                return nn::CrossEntropyBatch{loss, make_tensor(engine, 1, 3, 2, 1), {}, {}, labels, mask, 2};
+            auto input = make_tensor(engine, 1, 1, i ? 4 : 2);
+            auto target = make_tensor(engine, 2, 1, i ? 1 : 0, i ? -1 : 1);
+            return nn::CrossEntropyBatch{loss, std::move(input), std::move(target), {}, {}, {}, 2};
+        };
+        auto report = nn::RunDriver::train_update(*session, sparse ? 1 : 2, options, prepare);
+        CHECK_EX(report && report->loss.units() == 2 && report->optimizer_step == 1 &&
+                     session->step_count() == 1,
+                 "有效单位和优化器步数");
+        if (!report) continue;
+        const auto total = download(engine, report->loss.sum());
+        CHECK_EX(std::abs(total.span()[0] + 2 * std::log(2.0f)) < 1e-5f, "损失和");
+        const auto params = snapshot_params(engine, session->model());
+        CHECK_EX(params.size() == 4 && std::abs(params[0] - 0.05f) < 1e-6f &&
+                 std::abs(params[1] + 0.05f) < 1e-6f && std::abs(params[2]) < 1e-6f &&
+                 std::abs(params[3]) < 1e-6f, "按有效单位归一化的 SGD 更新");
+    }
+}
+
+void test_group_boundary()
+{
+    std::vector<std::size_t> seen;
+    auto collect = [&](std::span<const std::size_t> ids)
+        -> exstl::Result<std::pair<std::any, std::size_t>>
+    {
+        seen.insert(seen.end(), ids.begin(), ids.end());
+        return std::pair{std::any{}, ids.size()};
+    };
+    auto src = nn::IndexedBatchSource::create(5, 2, 42, collect, false, true);
+    CHECK_EX(src && src->steps_per_epoch() == 2 && src->rewind(3, 0) &&
+             src->next(0) && src->next(1) && !src->next(2), "完整批次数和边界");
+    const std::vector<std::size_t> expected{0, 1, 2, 3};
+    CHECK_EX(seen == expected, "顺序读取并丢弃尾批");
+    CHECK_EX(!nn::IndexedBatchSource::create(1, 2, 42, collect, false, true), "拒绝空 epoch");
+
+    auto fx = Fixture::make(3);
+    CHECK_EX(fx.session != nullptr, "建 Session");
+    if (!fx.session) return;
+    nn::CrossEntropyLoss loss;
+    nn::TrainingStepOptions opts;
+    opts.normalization_units = 2;
+    std::size_t calls = 0;
+    bool fail = true;
+    const std::size_t label[] = {1};
+    auto prepare = [&](std::size_t i) -> exstl::Result<nn::CrossEntropyBatch>
+    {
+        ++calls;
+        if (fail && i == 1) EX_FAIL("模拟第二个微批上传失败");
+        auto input = fx.engine->create_tensor(4, 1, nn::Precision::F32, nn::InitSpec::zero());
+        return nn::CrossEntropyBatch{loss, std::move(input), {}, {}, label, {}, 2};
+    };
+    auto run = [&](std::size_t count)
+    { return nn::RunDriver::train_update(*fx.session, count, opts, prepare); };
+    CHECK_EX(!run(0) && !run(4) && calls == 0, "非法微批数在上传前拒绝");
+    CHECK_EX(!run(2) && fx.session->state().microsteps_in_update == 1 &&
+             fx.session->state().accumulation_dirty && fx.session->step_count() == 0, "失败组不提交");
+    fail = false;
+    CHECK_EX(!run(2) && calls == 2, "新组不得接收残留梯度");
+    auto next = prepare(0);
+    CHECK_EX(next && !next->execute(*fx.session, opts) && fx.session->step_count() == 0,
+             "直接调用微步也不能接收失败组梯度");
+    CHECK_EX(fx.session->reset_accumulation(), "显式清理残留梯度");
+    auto report = run(2);
+    CHECK_EX(report && report->loss.units() == 2 && report->parameters_updated &&
+                 fx.session->step_count() == 1 && fx.session->state().microsteps_in_update == 0,
+             "不足三个微批的尾组恰好提交一次");
 }
 
 // ── [1] epoch×step 循环 ────────────────────────────────────────────────
@@ -483,8 +580,22 @@ void test_resume_start()
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--gpu")
+    {
+#ifdef NN_GPU_ENGINE
+        auto engine = nn::create_gpu_engine("");
+        if (engine)
+        {
+            test_target_encodings(*engine);
+            return g_fail ? 1 : 0;
+        }
+#endif
+        return 77;
+    }
+    test_target_encodings(*create_cpu_engine());
+    test_group_boundary();
     test_epoch_loop();
     test_lr_wiring();
     test_checkpoint_cadence();

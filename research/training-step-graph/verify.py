@@ -60,11 +60,10 @@ def softmax(scores):
     return [v / total for v in values], maximum + math.log(total)
 
 
-def cross_entropy(s: Snapshot, prefix: str) -> tuple[dict, Tensor]:
-    """Reference sum gradient before division, and actual mean gradient after CE."""
+def ce_terms(s: Snapshot, prefix: str) -> tuple[float, int, Tensor]:
     logits, labels, mask = (s[f"{prefix}.{k}"] for k in ("logits", "labels", "mask"))
     valid = int(sum(mask.data))
-    require(valid > 0 and logits.cols == len(labels.data) == len(mask.data), prefix)
+    require(logits.cols == len(labels.data) == len(mask.data), prefix)
     if prefix != "head":
         require(valid == s[prefix + ".units"].scalar(), "wrong normalization count")
     raw = [0.] * len(logits.data)
@@ -75,7 +74,15 @@ def cross_entropy(s: Snapshot, prefix: str) -> tuple[dict, Tensor]:
         total += (lse - logits.at(label, i)) * keep
         for j, prob in enumerate(probs):
             raw[j * logits.cols + i] = (prob - (j == label)) * keep
-    mean = Tensor(logits.rows, logits.cols, tuple(x / valid for x in raw))
+    return total, valid, Tensor(logits.rows, logits.cols, tuple(raw))
+
+
+def cross_entropy(s: Snapshot, prefix: str) -> tuple[dict, Tensor]:
+    """Reference sum gradient before division, and actual mean gradient after CE."""
+    total, valid, gradient = ce_terms(s, prefix)
+    require(valid > 0, prefix)
+    raw = gradient.data
+    mean = Tensor(gradient.rows, gradient.cols, tuple(x / valid for x in raw))
     observed = s[prefix + ".dlogits"].data
     return {
         "loss": s[prefix + ".loss"].scalar(),
@@ -83,8 +90,19 @@ def cross_entropy(s: Snapshot, prefix: str) -> tuple[dict, Tensor]:
         "loss_error": error(s[prefix + ".loss"].data, [total / valid], prefix + ".loss"),
         "gradient_error": error(observed, mean.data, prefix + ".dlogits"),
         "sum_gradient_error": error([v * valid for v in observed], raw, prefix + ".sum_gradient"),
-        "sum_gradient_sha256": hashlib.sha256(Tensor(logits.rows, logits.cols, tuple(raw)).raw()).hexdigest(),
+        "sum_gradient_sha256": hashlib.sha256(gradient.raw()).hexdigest(),
     }, mean
+
+
+def accumulated_ce(s: Snapshot, step: str) -> dict:
+    parts = {k: ce_terms(s, k) for k in (step + "_first", step + "_middle", step)}
+    units = sum(count for _, count, _ in parts.values())
+    require(units > 0, "empty update")
+    loss = sum(value for value, _, _ in parts.values()) / units
+    for key, (_, _, gradient) in parts.items():
+        observed = s[key + ".dlogits"].data
+        error([x * units for x in observed], gradient.data, key + ".sum_gradient")
+    return {"units": units, "loss_error": error(s[step + ".loss"].data, [loss], step + ".loss")}
 
 
 def projection(s: Snapshot) -> dict:
@@ -128,22 +146,28 @@ def attention(s: Snapshot) -> dict:
     return report
 
 
-def adam(s: Snapshot, step: str, previous: str, n: int) -> dict:
+def adam(s: Snapshot, step: str, previous: str, n: int, *, decay=0., max_norm=0.) -> dict:
     """Check every parameter, both persistent moments and the post-update clear."""
     lr = s[step + ".lr"].scalar()
     b1, b2 = struct.unpack("<ff", struct.pack("<ff", .9, .999))
     require(s[step + ".step"].scalar() == n, "wrong update count")
     count = sum(key.startswith("initial.p.") for key in s)
     require(count > 0, "no parameters")
+    scale = 1.
+    if max_norm:
+        norm = math.sqrt(math.fsum(x*x for i in range(count) for x in s[f"{step}.grad.{i}"].data))
+        require(norm > max_norm, f"{step}: expected an active clipping constraint")
+        scale = max_norm / norm
     max_errors = {"m": 0., "v": 0., "p": 0.}
     changed = False
     for i in range(count):
         g = s[f"{step}.grad.{i}"]
         require(not any(s[f"{step}.cleared.{i}"].data), "stale gradient")
         m, v, p = (s[f"{previous}.{field}.{i}"].data for field in ("m", "v", "p"))
-        m1 = [b1*a + (1-b1)*b for a, b in zip(m, g.data, strict=True)]
-        v1 = [b2*a + (1-b2)*b*b for a, b in zip(v, g.data, strict=True)]
-        p1 = [a - lr * (b / (1-b1**n)) / (math.sqrt(c / (1-b2**n)) + 1e-8)
+        scaled = [scale * x for x in g.data]
+        m1 = [b1*a + (1-b1)*b for a, b in zip(m, scaled, strict=True)]
+        v1 = [b2*a + (1-b2)*b*b for a, b in zip(v, scaled, strict=True)]
+        p1 = [a * (1 - lr * decay) - lr * (b / (1-b1**n)) / (math.sqrt(c / (1-b2**n)) + 1e-8)
               for a, b, c in zip(p, m1, v1, strict=True)]
         for field, expected in (("m", m1), ("v", v1), ("p", p1)):
             key = f"{step}.{field}.{i}"
@@ -156,7 +180,7 @@ def adam(s: Snapshot, step: str, previous: str, n: int) -> dict:
     return max_errors
 
 
-def verify(case: str, s: Snapshot) -> dict:
+def verify(case: str, s: Snapshot, *, decay=0., max_norm=0., accumulated=False) -> dict:
     if case == "expressions":
         return {"projection": projection(s), "attention": attention(s)}
     require(s["initial.step"].scalar() == 0, "expected fresh state")
@@ -165,8 +189,11 @@ def verify(case: str, s: Snapshot) -> dict:
         require(s["A.docs"] != s["B.docs"] and s["A.units"] != s["B.units"], "static GPT inputs")
     result = {}
     for n, (step, prev) in enumerate((("A", "initial"), ("B", "A")), 1):
-        report, _ = cross_entropy(s, step)
-        report["adam_error"] = adam(s, step, prev, n)
+        if accumulated and step == "A":
+            report = accumulated_ce(s, step)
+        else:
+            report, _ = cross_entropy(s, step)
+        report["adam_error"] = adam(s, step, prev, n, decay=decay, max_norm=max_norm)
         result[step] = report
     return result
 

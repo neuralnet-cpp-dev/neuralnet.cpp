@@ -687,7 +687,8 @@ kernel（§12.6），失败负缓存后回退基类 NVI 边界 cast。要点：
 
 - 共享 tile / vec4 外积累加 / BM/BN/BK / 双缓冲 / barrier 节奏**完全同构**，只有**全局加载与写出**的元素类型变了 → 语义 = §7.2「f32 参考累加 + 输出舍入」。
 - f16 下不提供 `C` 的 vec4 别名视图（逐标量 `float16_t(...)` 写出，与 f32 的 `N%4!=0` 回退分支同构）；对齐判据**完全复用** f32 的（f16 `uvec2` 需 8B 对齐 ⇔ 元素下标 %4==0，与 f32 `vec4` 需 16B 对齐是同一条件）。
-- CMake：`nn_embed_shader(matmul_tiled_f16 ... -DNN_SHADER_F16=1)`（同法已扩展到 `reduce` / `transpose` / `gather` / `rearrange_3d` / `scan_*` / `outer_col` / `group_reduce` / `scatter_add` / `im2col` / `col2im` / `elementwise_v2` 等 op 级 shader，清单见 `CMakeLists.txt`）。
+- CMake：`nn_embed_shader(matmul_tiled_f16 ... -DNN_SHADER_F16=1)`（同法已扩展到 `reduce` / `transpose` / `gather` / `rearrange_3d` / `scan_*` / `outer_col` / `group_reduce` / `im2col` / `col2im` / `elementwise_v2` 等 op 级 shader，清单见 `CMakeLists.txt`）。
+- `scatter_add_rows` 的 f16 路径由引擎在 f32 中有序累加并在输出边界一次舍入，不使用原生打包 CAS shader。
 
 #### ② 后端 / 引擎接线（当前）
 

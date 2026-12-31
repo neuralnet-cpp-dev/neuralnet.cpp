@@ -151,8 +151,7 @@ void test_named_rl_session_update()
                 return nn::NamedTrainingStepOutput{
                     .gradients = std::move(ppo_report->gradients),
                     .gradient_units = 2,
-                    .loss_sum = nn::Tensor{},
-                    .loss_units = 0,
+                    .loss = {},
                 };
             });
         const bool expect_update = (step % 2) == 1;

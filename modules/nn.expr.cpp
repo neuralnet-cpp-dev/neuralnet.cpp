@@ -12,6 +12,7 @@ module;
 #include <neuralnet.cpp/expr_fold.hpp>
 #include <neuralnet.cpp/expr_registry.hpp>
 #include <neuralnet.cpp/compute_tensor.hpp>
+#include <neuralnet.cpp/tensor_graph.hpp>
 #include <neuralnet.cpp/tensor_schema.hpp>
 #include <neuralnet.cpp/named_tensor_set.hpp>
 export module nn.expr;
@@ -48,6 +49,11 @@ export namespace nn {
     using nn::Scalar;
     using nn::Tensor;
     using nn::TensorFieldSpec;
+    using nn::TensorGraph;
+    using nn::TensorGraphCounters;
+    using nn::TensorGraphDerivative;
+    using nn::TensorGraphRecorder;
+    using nn::TensorGraphRun;
     using nn::TensorPlacement;
     using nn::TensorRef;
     using nn::TensorSchema;
@@ -55,10 +61,12 @@ export namespace nn {
     using nn::VecAccSpec;
     using nn::canonicalize_expr_spec;
     using nn::check_precision_supported;
+    using nn::visibility_lower_bounds;
     using nn::decode_tensor_name_list;
     using nn::decode_tensor_schema;
     using nn::dst_order_constraints;
     using nn::elem;
+    using nn::execute_graph;
     using nn::expr_op_is_reduce;
     using nn::expr_spec_equal;
     using nn::expr_spec_has_matmul;

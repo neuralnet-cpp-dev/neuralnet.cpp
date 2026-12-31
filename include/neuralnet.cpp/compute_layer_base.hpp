@@ -386,6 +386,13 @@ public:
     // 诊断只能靠 file:line）。各层 override 返回自己的名字；复合层返回自身名。
     [[nodiscard]] virtual const char* layer_name() const noexcept { return "Layer"; }
 
+    // ── 结构令牌（计划身份，`plan_identity.hpp`）────────────────────────
+    // 计划里烘死了算子序列与常量，只能对**结构相同**的模型执行。形状与动态类型
+    // 看不出的数学声明（声明式前向的函数体、掩码种类等）必须在这里自报一个令牌，
+    // 否则"同名同形但数学不同"的层会被绑定到别人的计划上且不报错。
+    // 默认 0 = 未声明（形状 + 类型已足以判定）。令牌只在本进程内比较。
+    [[nodiscard]] virtual std::size_t structure_token() const noexcept { return 0; }
+
     // 仅允许新建结果的 DSL 前向。含宿主访问、视图重排、原地更新或其他
     // 设备原语的层保持默认值。录制期间的激活允许保存在成员中供反向使用。
     [[nodiscard]] virtual bool expression_forward_only() const noexcept { return false; }

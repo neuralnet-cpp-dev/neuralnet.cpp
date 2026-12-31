@@ -26,6 +26,7 @@ export namespace nn {
     using nn::CrossAttention;
     using nn::DecoderAttention;
     using nn::Embedding;
+    using nn::ExpressionLayer;
     using nn::FeedForward;
     using nn::format_gpt_layout;
     using nn::GeLU;

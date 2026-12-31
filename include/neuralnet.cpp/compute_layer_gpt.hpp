@@ -204,7 +204,14 @@ public:
     void discard_offloaded_activations() noexcept { offloader_.discard(); }
 
     // ── CLA 接线（GPTModel 构造后调用；仅跟随层需要）──────────────────
-    void full_cache_layout() { full_->use_dense_slots(); }
+    void full_cache_layout()
+    {
+        // 前置校验（RV-01 口径）：dense 槽位映射只对 Full 块有意义；
+        // 当前调用方保证组长必为 Full，RLA 永不当组长——此处兜底防构造不变量变动。
+        EX_ASSERT_ALWAYS(full_ != nullptr,
+                         "GPTBlock: full_cache_layout requires a Full attention block");
+        full_->use_dense_slots();
+    }
     void set_kv_leader(GPTBlock* leader)
     {
         EX_ASSERT_ALWAYS(leader != nullptr && full_ && leader->full_,
@@ -447,6 +454,16 @@ public:
         for (std::size_t i = 0; i < num_layers; ++i)
         {
             GptLayerEntry& e = layout_[i];
+            if (e.attention == AttentionKind::RLA)
+            {
+                // RLA 三约束的构造期兜底（L4 build_gpt_model 已校验；此处覆盖
+                // 直接构造 GPTModel 的库外路径——偶数每头维在 RLA 层内另有断言）
+                EX_ASSERT_ALWAYS(pos_enc_type == PosEncodingType::RoPE,
+                                 "GPTModel: RLA layers require RoPE positional encoding");
+                EX_ASSERT_ALWAYS(precision.param != Precision::T1_58 &&
+                                     weight_quant_ != WeightQuant::T1_58,
+                                 "GPTModel: RLA layers do not support ternary (T1_58) weights");
+            }
             if (e.share_kv)
             {
                 EX_ASSERT_ALWAYS(last_own != kNoLeader,

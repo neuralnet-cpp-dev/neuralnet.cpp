@@ -6,9 +6,22 @@
 // 路径不可见（实测）。宏不可导出（消费方 include <exstl/error_macros.hpp>）。
 module;
 #include <neuralnet.cpp/compute_loss.hpp>
+#include <neuralnet.cpp/tensor_tape.hpp>
 export module nn.loss;
 export import nn.core;
 export namespace nn {
-    using nn::CrossEntropyLoss;
-    using nn::MSELoss;
+using nn::CrossEntropyLoss;
+using nn::DenominatorRule;
+using nn::LossDefinition;
+using nn::LossKind;
+using nn::LossObjective;
+using nn::LossTargets;
+using nn::MSELoss;
+using nn::NumeratorSign;
+using nn::TargetFormat;
+using nn::TensorTape;
+using nn::cross_entropy_definition;
+using nn::cross_entropy_math;
+using nn::squared_error_definition;
+using nn::squared_error_math;
 }

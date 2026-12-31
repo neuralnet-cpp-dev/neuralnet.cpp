@@ -124,14 +124,15 @@ struct Fixture
 }
 
 [[nodiscard]] nn::TrainingSession make_session(Fixture& f, nn::Scalar lr = 1e-2f,
-                                               nn::Scalar clip = 0, std::size_t accum_steps = 1)
+                                               nn::Scalar clip = 0, std::size_t accum_steps = 1,
+                                               bool adamw = false)
 {
     auto built = nn::build_gpt_model_from_spec(*f.engine, f.spec);
     EX_ASSERT_ALWAYS(built, "text_trainer_test: 构建小 GPT 失败");
     nn::TrainingConfig tcfg;
-    tcfg.optimizer = "adam";
+    tcfg.optimizer = adamw ? "adamw" : "adam";
     tcfg.lr = lr;
-    tcfg.weight_decay = 0.0f;
+    tcfg.weight_decay = adamw ? 0.125f : 0.f;
     tcfg.clip_grad_norm = clip;
     tcfg.grad_accum_steps = accum_steps;
     auto s = nn::TrainingSession::create(std::move(*built), tcfg);
@@ -185,14 +186,15 @@ void test_fit_end_to_end(const std::string& dir, std::shared_ptr<nn::ComputeEngi
     std::size_t recorded = 0;
     if (replay)
     {
-        // Force a short last batch to exercise the boundary with the regular step.
+        // Capture the full width and any distinct short tail before fit.
         auto plan_r = trainer.enable_update_graph([&](nn::ComputeEngine& engine)
         {
             ++recorded;
             return nn::build_gpt_model_from_spec(engine, f.spec);
         });
         if (!plan_r) std::fprintf(stderr, "%s\n", plan_r.error().message.c_str());
-        CHECK(plan_r && recorded == 1, "one detached update capture");
+        CHECK(plan_r && recorded == 1 + trainer.sample_count() % cfg.batch_size,
+              "one capture per distinct width");
         if (!plan_r) return;
     }
 
@@ -212,8 +214,8 @@ void test_fit_end_to_end(const std::string& dir, std::shared_ptr<nn::ComputeEngi
     const auto report_r = trainer.fit();
     if (!report_r) std::fprintf(stderr, "%s\n", report_r.error().message.c_str());
     if (replay)
-        CHECK(recorded == 1 && trainer.replayed_updates() == samples / cfg.batch_size &&
-              trainer.replayed_updates() > 0, "one replay per full batch without recapture");
+        CHECK(recorded == 1 + samples % cfg.batch_size && trainer.replayed_updates() == steps,
+              "one replay per update including the short tail without recapture");
     CHECK(report_r, "TextTrainer::fit");
     if (!report_r) return;
     const nn::TextTrainReport& report = *report_r;
@@ -281,18 +283,31 @@ void test_step_range(const std::string& dir)
 }
 
 // ── [3a] global batch / micro batch / Session 内置累积 ────────────────────
-void test_global_batch_accumulation(const std::string& dir)
+void test_global_batch_accumulation(const std::string& dir,
+                                  std::shared_ptr<nn::ComputeEngine> device = {})
 {
     Fixture f = make_fixture(dir);
+    const bool replay = static_cast<bool>(device);
+    if (replay) f.engine = std::move(device);
     auto ds = nn::Dataset::open(f.dataset_path);
     CHECK(ds, "accum: Dataset::open");
     if (!ds) return;
 
-    nn::TrainingSession session = make_session(f, 1e-2f, 0.0f, /*accum_steps=*/2);
+    nn::TrainingSession session = make_session(f, 1e-2f, replay ? 0.01f : 0.f, 2, replay);
     nn::TextTrainConfig cfg = default_cfg(session);
-    cfg.batch_size = 4;
     cfg.accum_steps = 2;
     cfg.log_interval = 100;
+    std::size_t width = 2;
+    if (replay)
+    {
+        // Choose a grid with one full update and a full + short pair.
+        auto corpus = ds->load_text(nn::DatasetSubset::Train);
+        CHECK(corpus && corpus->token_flow.size() >= 14, "accum: fixture too small");
+        if (!corpus || corpus->token_flow.size() < 14) return;
+        cfg.stride = 1;
+        width = (corpus->token_flow.size() - 2) / 3;
+    }
+    cfg.batch_size = width * cfg.accum_steps;
 
     std::size_t micro_batches = 0;
     std::size_t updates = 0;
@@ -306,12 +321,28 @@ void test_global_batch_accumulation(const std::string& dir)
     auto trainer_r = nn::TextTrainer::create(std::move(session), *ds, cfg, hooks);
     CHECK(trainer_r, "accum: create");
     if (!trainer_r) return;
-    CHECK(trainer_r->micro_batch_size() == 2, "accum: micro = global / accum");
+    CHECK(trainer_r->micro_batch_size() == width, "accum: micro = global / accum");
     const std::size_t samples = trainer_r->sample_count();
-    const std::size_t expected_steps = (samples + 3) / 4;
+    const std::size_t expected_steps = (samples + cfg.batch_size - 1) / cfg.batch_size;
     CHECK(trainer_r->steps_per_epoch() == expected_steps, "accum: steps_per_epoch 按 global batch");
-
+    if (replay)
+    {
+        CHECK(samples > 3 * width && samples < 4 * width, "accum: mixed tail grid");
+        std::size_t captures = 0;
+        auto plan = trainer_r->enable_update_graph([&](nn::ComputeEngine& e)
+        {
+            ++captures;
+            return nn::build_gpt_model_from_spec(e, f.spec);
+        });
+        CHECK(plan && captures == 2, "accum: capture full and short AdamW plans");
+        if (!plan) return;
+    }
     auto report = trainer_r->fit();
+    if (replay)
+    {
+        CHECK(trainer_r->replayed_updates() == expected_steps,
+              "accum: replay every update including the last partial group");
+    }
     CHECK(report && report->steps_executed == expected_steps, "accum: update step 数正确");
     CHECK(report && report->samples_executed == samples, "accum: 样本数正确");
     CHECK(trainer_r->session().step_count() == expected_steps,
@@ -320,7 +351,7 @@ void test_global_batch_accumulation(const std::string& dir)
     CHECK(micro_batches == samples, "accum: micro-batch 样本列数总和");
     CHECK(trainer_r->train_state().recipe.batch_size_is_global,
           "accum: 状态标记 global batch 语义");
-    CHECK(trainer_r->train_state().recipe.micro_batch_size == 2, "accum: 状态记录派生 micro-batch");
+    CHECK(trainer_r->train_state().recipe.micro_batch_size == width, "accum: 状态记录派生 micro-batch");
 }
 
 // ── [3b] 高性能入口（CLI 实际路径）：样本集 + nullopt test ─────────────────
@@ -805,7 +836,8 @@ int main(int argc, char** argv)
         if (!engine) return 77;
         auto dir = std::filesystem::temp_directory_path() / "nn_text_trainer_update_gpu_test";
         std::filesystem::create_directories(dir);
-        test_fit_end_to_end(dir.string(), std::move(engine));
+        test_fit_end_to_end(dir.string(), engine);
+        test_global_batch_accumulation(dir.string(), std::move(engine));
         return g_failures ? 1 : 0;
 #else
         return 77;

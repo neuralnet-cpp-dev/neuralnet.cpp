@@ -65,8 +65,11 @@ export namespace nn {
         using nn::i8_pack::words_per_row;
     }
     namespace prof {
+        using nn::prof::EventBody;
+        using nn::prof::event;
         using nn::prof::Scope;
         using nn::prof::dump;
         using nn::prof::enabled;
+        using nn::prof::tracing;
     }
 }

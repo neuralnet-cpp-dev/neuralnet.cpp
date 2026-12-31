@@ -1,6 +1,7 @@
 #pragma once
 
 #include "references.hpp"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -12,12 +13,14 @@
 namespace g0
 {
 // As in TextTrainer, readback slots retain their source until the device is done.
-// Dense CE returns its scalar synchronously and does not use the queue.
+// The queue knows nothing about the loss kind: the numerator comes with its own
+// units and sign (`nn::LossObjective`), so a positive-numerator MSE needs no branch.
 class LossQueue
 {
     struct Pending
     {
-        std::size_t slot, units;
+        std::size_t slot;
+        nn::LossObjective loss;
         nn::Tensor source;
     };
     nn::ComputeEngine& engine_;
@@ -31,7 +34,7 @@ class LossQueue
         auto& p = pending_.front();
         float sum = 0;
         if (!EX_UNWRAP(engine_.poll_scalar_readback(p.slot, sum))) return false;
-        latest_ = -sum * (1.f / static_cast<float>(p.units));
+        latest_ = static_cast<float>(p.loss.mean_from_host(sum));   // 唯一符号/分母换算
         EX_UNWRAP(std::isfinite(latest_));
         pending_.pop_front();
         return true;
@@ -40,21 +43,16 @@ class LossQueue
 public:
     explicit LossQueue(nn::ComputeEngine& engine) : engine_(engine) {}
 
-    void submit(const nn::TrainingStepReport& report, float synchronous)
+    void submit(const nn::TrainingStepReport& report)
     {
-        if (!report.loss_sum.valid())
-        {
-            EX_UNWRAP(std::isfinite(synchronous));
-            latest_ = synchronous;
-            return;
-        }
+        EX_UNWRAP(report.loss.valid() && report.loss.units());
         const auto capacity = engine_.scalar_readback_slots();
-        EX_UNWRAP(capacity && report.loss_units);
+        EX_UNWRAP(capacity != 0);
         while (harvest()) {}
         if (pending_.size() == capacity) drain();
-        auto t = EX_UNWRAP(engine_.cast(report.loss_sum, nn::Precision::F32));
+        auto t = EX_UNWRAP(engine_.cast(report.loss.sum(), nn::Precision::F32));
         EX_UNWRAP(engine_.submit_scalar_readback(slot_, t));
-        pending_.push_back({slot_, report.loss_units, std::move(t)});
+        pending_.push_back({slot_, report.loss, std::move(t)});
         slot_ = (slot_ + 1) % capacity;
     }
 
@@ -80,19 +78,24 @@ class Run
     std::optional<nn::TrainingProgram> program_;
     std::optional<nn::UpdateProgram> update_plan_;
 
-    static nn::TrainingSession create(const TrainingCase& fixture, nn::ComputeEngine& engine)
+
+    static nn::TrainingSession create(const TrainingCase& fixture, nn::ComputeEngine& engine,
+                                      bool adamw, bool clip, bool accumulate)
     {
         auto model = EX_UNWRAP(fixture.model(engine));
         initialize(model);
         nn::TrainingConfig config;
-        config.optimizer = "adam";
-        config.weight_decay = 0;
+        config.optimizer = adamw ? "adamw" : "adam";
+        config.weight_decay = adamw ? 0.125f : 0.f;
+        config.clip_grad_norm = clip ? 0.01f : 0.f;
+        config.grad_accum_steps = accumulate ? 3 : 1;
         return EX_UNWRAP(nn::TrainingSession::create(std::move(model), config));
     }
 
 public:
-    Run(const TrainingCase& fixture, nn::ComputeEngine& engine)
-        : fixture_(fixture), session_(create(fixture, engine)),
+    Run(const TrainingCase& fixture, nn::ComputeEngine& engine, bool adamw, bool clip,
+        bool accumulate)
+        : fixture_(fixture), session_(create(fixture, engine, adamw, clip, accumulate)),
           batches_{fixture.batch(false), fixture.batch(true)}, losses_(engine)
     {
     }
@@ -100,13 +103,20 @@ public:
     void capture_update(nn::ModelProgram::Scratch scratch)
     {
         const auto& b = batches_[0];
-        using Targets = nn::UpdateProgram::Targets;
-        const auto targets = b.target.size() ? Targets::Dense : Targets::Sparse;
+        // 目标布局决定目标格式；数学种类是固定的交叉熵（本用例的声明）。
+        const nn::LossDefinition loss_math = nn::cross_entropy_math(
+            b.target.size() ? nn::TargetFormat::DenseTargets : nn::TargetFormat::SparseLabels);
         const auto& cfg = session_.config();
         unsigned visits = 0;
+        const nn::UpdateProgram::OptimizerSpec spec =
+            nn::optimizer_spec_of(session_.optimizer(), cfg.clip_grad_norm > 0);
         update_plan_.emplace(EX_UNWRAP(nn::UpdateProgram::capture(
-            [&](nn::ComputeEngine& e) { ++visits; return fixture_.model(e); },
-            b.input.rows(), b.input.cols(), b.docs.size(), targets, cfg.beta1, cfg.beta2, scratch)));
+            [&](nn::ComputeEngine& e)
+            {
+                ++visits;
+                return fixture_.model(e);
+            },
+            b.input.rows(), b.input.cols(), b.docs.size(), loss_math, spec, scratch)));
         const auto& memory = update_plan_->model_program().graph().workspace();
         std::printf("workspace peak_bytes=%zu reuses=%zu reused_bytes=%zu "
                     "frame_slots=%zu frame_bytes=%zu\n",
@@ -121,10 +131,24 @@ public:
         nn::TrainingStepOptions options;
         options.lr = next.lr;
         options.normalization_units = next.units + 1;
+        options.force_update = true;
         const auto lr0 = session_.current_lr();
         EX_UNWRAP(!session_.train_program_step(*update_plan_, invalid, std::move(options)));
         EX_UNWRAP(!session_.state().accumulation_dirty && session_.current_lr() == lr0 &&
                   session_.step_count() == 0 && session_.optimizer().state_step() == 0);
+        if (!y.valid())
+        {
+            // An entirely masked update has no denominator. Reject it before
+            // touching the session, unlike a masked microbatch inside a group.
+            std::vector<float> mask(next.labels.size(), 0.f);
+            const nn::UpdateProgram::Batch empty{x, next.docs, next.labels, mask, {}};
+            nn::TrainingStepOptions zero;
+            zero.lr = next.lr;
+            zero.force_update = true;
+            EX_UNWRAP(!session_.train_program_step(*update_plan_, empty, zero));
+            EX_UNWRAP(!session_.state().accumulation_dirty && session_.current_lr() == lr0 &&
+                      session_.step_count() == 0 && session_.state().microsteps_in_update == 0);
+        }
         EX_UNWRAP(visits == 1);
         std::puts("captured update");
     }
@@ -144,6 +168,7 @@ public:
         unsigned hooks = 0;
         nn::TrainingStepOptions opts;
         opts.normalization_units = b.units;
+        opts.force_update = true;
         opts.lr = b.lr;
         opts.after_update = [&]() -> exstl::Result<void>
         {
@@ -206,9 +231,34 @@ public:
 
     void update(References* refs = nullptr)
     {
+        const auto& b = batches_[session_.step_count() % 2];
+        // Alternate a three-microbatch window with a short forced update.
+        // Sparse CE includes a fully masked middle window. Dense CE uses
+        // the same column count per microbatch and a distinct target.
+        const auto& first = batches_[1];
+        if (session_.config().grad_accum_steps == 1 || session_.step_count() % 2)
+        {
+            micro(b, b.units, true, refs);
+            return;
+        }
+        auto middle = first;
+        if (!middle.target.size())
+        {
+            std::fill(middle.mask.begin(), middle.mask.end(), 0.f);
+            middle.units = 0;
+        }
+        const auto total = first.units + middle.units + b.units;
+        micro(first, total, false, refs);
+        micro(middle, total, false, refs);
+        micro(b, total, true, refs);
+    }
+
+    void micro(const Batch& b, std::size_t denominator, bool final, References* refs)
+    {
         const auto index = session_.step_count();
-        const Batch& b = batches_[index % 2];
-        const auto key = step_key(index);
+        const auto& schedule = batches_[index % 2];
+        auto key = step_key(index);
+        if (!final) key += session_.state().microsteps_in_update ? "_middle" : "_first";
         auto& engine = session_.engine();
         if (!program_ && !update_plan_) session_.model().set_doc_ids(b.docs);
         auto input = EX_UNWRAP(engine.from_matrix(b.input));
@@ -216,9 +266,10 @@ public:
         if (b.target.size()) target = EX_UNWRAP(engine.from_matrix(b.target));
 
         nn::TrainingStepOptions options;
-        options.normalization_units = b.units;
-        options.force_update = true;
-        options.lr = b.lr;
+        options.normalization_units = denominator;
+        options.force_update = final;
+        options.lr = schedule.lr;
+        options.clip_grad_norm = session_.config().clip_grad_norm;
         if (refs)
         {
             refs->batch(key, b);
@@ -230,12 +281,11 @@ public:
                 return false;
             };
         }
-        float synchronous = std::numeric_limits<float>::quiet_NaN();
         auto loss = [&](nn::ComputeEngine& e, nn::Tensor& logits) -> exstl::Result<nn::TrainingStepOutput>
         {
             if (refs) logits_copy = EX_UNWRAP(e.clone(logits));
             nn::prof::Scope scope("loss");
-            EX_TRY(out, fixture_.loss(e, logits, b, target, synchronous));
+            EX_TRY(out, fixture_.loss(e, logits, b, target));
             if (refs) loss_grad = out->grad;
             return std::move(*out);
         };
@@ -266,11 +316,24 @@ public:
             return session_.train_step(input, std::move(options), step);
         };
         auto report = EX_UNWRAP(execute());
+        if (!final)
+        {
+            if (refs)
+            {
+                refs->tensor(key + ".logits", logits_copy);
+                refs->tensor(key + ".dlogits", loss_grad);
+            }
+            EX_UNWRAP(!report.parameters_updated && !report.aborted &&
+                      session_.optimizer().state_step() == index && session_.step_count() == index);
+            return;
+        }
         EX_UNWRAP(report.parameters_updated && !report.aborted &&
                   report.optimizer_step == index + 1);
-        EX_UNWRAP(session_.optimizer().state_step() == index + 1 && session_.current_lr() == b.lr);
+        EX_UNWRAP(session_.optimizer().state_step() == index + 1 && session_.current_lr() == schedule.lr);
         EX_UNWRAP(engine.release_idle_pool_blocks());
-        losses_.submit(report, synchronous);
+        // 组内有效单位必须等于归一化分母；损失本身由票（分子+单位+符号）给出。
+        EX_UNWRAP(report.loss.valid() && report.loss.units() == denominator);
+        losses_.submit(report);
     }
 
     float synchronize()

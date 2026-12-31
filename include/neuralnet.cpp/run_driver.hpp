@@ -8,8 +8,8 @@
 // 分层（不变 vs 可变）：
 //   · **RunDriver（本头）拥有"不变"**：外层循环、`compute_epoch_lr`/`compute_step_lr`
 //     接线、断点触发时机（epoch 边界 + save_interval）、计数器归一化、报告；
-//   · **域拥有"可变"**：通过 `RunHooks::do_update` 注入"取一批 + micro 切分 +
-//     `TrainingSession::train_step`"（batch 类型是域定的 —— `train_step` 是模板）。
+//   · 域通过 RunHooks::do_update 取数据、切分微批、提供损失绑定与指标回读。
+//     RunDriver::train_update 组织一次更新，TrainingSession 持有梯度和优化器状态。
 //
 // 必选核心 vs 可选能力（自由度不损失，RFC §5.1）：
 //   · 必选：epoch/step 计数、断点时机、lr 接线、报告聚合 —— 保证库口径统一；
@@ -19,7 +19,7 @@
 // 用法（域只写 do_update，不碰外层循环）：
 //     auto driver = EX_UNWRAP(nn::RunDriver::create(session, source, state, cfg));
 //     driver.set_hooks({.do_update = [&](nn::TrainingSession& s, const nn::UpdateRequest& r) {
-//         ... 取批 / micro 切分 / s.train_step(...) ...
+//         ... 取批 / micro 切分 / nn::RunDriver::train_update(s, count, options, prepare) ...
 //         return nn::UpdateOutcome{...};
 //     }});
 //     auto report = EX_UNWRAP(driver.fit());
@@ -39,6 +39,7 @@
 #include "compute_engine.hpp"                 // nn::ComputeEngine
 #include "lr_scheduler.hpp"                   // compute_epoch_lr / compute_step_lr
 #include "train_state.hpp"                    // nn::TrainState
+#include "compute_loss.hpp"
 #include "training_session.hpp"               // nn::TrainingSession
 
 namespace nn
@@ -128,6 +129,65 @@ struct RunDriverConfig
 // ═══════════════════════════════════════════════════════════════════════
 //  RunDriver：领域无关训练骨架
 // ═══════════════════════════════════════════════════════════════════════
+// Own device tensors until the micro-step returns. Host spans borrow the prepared batch.
+struct CrossEntropyBatch
+{
+    CrossEntropyLoss& loss;
+    Tensor input;
+    Tensor dense;
+    std::span<const std::size_t> documents;
+    std::span<const std::size_t> labels;
+    std::span<const Scalar> mask;
+    std::size_t classes;
+    const UpdateProgram* program = nullptr;
+
+    [[nodiscard]] exstl::Result<TrainingStepReport>
+    execute(TrainingSession& session, const TrainingStepOptions& options) const
+    {
+        if (program)
+        {
+            const UpdateProgram::Batch bindings{input, documents,
+                                                labels, mask, dense};
+            return session.train_program_step(*program, bindings, options);
+        }
+        return session.train_step(*this, options,
+            [](Model& model, ComputeEngine& engine, const auto& data)
+                -> exstl::Result<TrainingStepOutput>
+            {
+                EX_TRY(logits, model.forward(data.input));
+                return data.evaluate(engine, *logits);
+            });
+    }
+
+    [[nodiscard]] exstl::Result<TrainingStepOutput> evaluate(ComputeEngine& engine, Tensor& logits) const
+    {
+        if (logits.rows() != classes)
+            EX_FAIL("CrossEntropyBatch: 模型 logits 行数与标签类别数不匹配");
+        // 分子落在规范量里（`loss.objective()`）；这里只取单位数，不另存一份。
+        std::size_t units = 0;
+        if (labels.empty())
+        {
+            EX_TRY_CHECK(loss.forward_dense_sum(engine, logits, dense));
+            units = loss.objective().units(); // 稠密分母 = 列数（声明决定，不在此重算）
+        }
+        else
+        {
+            EX_TRY_CHECK(
+                loss.forward_sparse_sum(engine, logits, labels, mask, classes, units, &logits));
+        }
+        EX_TRY(grad, loss.backward());
+        NN_PROF_EVENT("ev.loss", {
+            nn_prof_body_.s("targets", labels.empty() ? "dense" : "sparse")
+                .u("classes", classes)
+                .u("cols", logits.cols())
+                .u("units", units)
+                .u("documents", documents.size())
+                .b("reuse_logits", !labels.empty());
+        });
+        return TrainingStepOutput{std::move(*grad), units, loss.objective()};
+    }
+};
+
 class RunDriver
 {
 public:
@@ -141,6 +201,49 @@ public:
         if (cfg.stop_after_epoch > cfg.epochs && cfg.epochs > 0)
             EX_FAIL("RunDriver::create: stop_after_epoch 超出 epochs");
         return RunDriver(session, source, std::move(state), std::move(cfg));
+    }
+
+    // A prepared group is one optimizer transaction. Never adopt partial gradients
+    // from an earlier failed group or commit before the final micro-batch.
+    template <class Prepare>
+    [[nodiscard]] static exstl::Result<TrainingStepReport>
+    train_update(TrainingSession& session, std::size_t count, TrainingStepOptions options,
+                 Prepare&& prepare)
+    {
+        if (!count || count > session.config().grad_accum_steps || !options.normalization_units ||
+            session.state().microsteps_in_update || session.state().accumulation_dirty)
+            EX_FAIL("RunDriver::train_update: 无效微批组或存在未清理的累积梯度");
+
+        auto run_micro = [&](std::size_t i) -> exstl::Result<TrainingStepReport>
+        {
+            EX_TRY(batch, prepare(i));
+            options.force_update = i + 1 == count;
+            return batch->execute(session, options);
+        };
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            auto report = run_micro(i);
+            if (!report)
+            {
+                session.invalidate_pending_update();
+                EX_FAIL(report.error());
+            }
+            // Release the uploaded inputs before trimming the device pool.
+            auto released = session.engine().release_idle_pool_blocks();
+            if (!released)
+            {
+                session.invalidate_pending_update();
+                EX_FAIL(released.error());
+            }
+            if (report->aborted) return std::move(*report);
+            if (report->parameters_updated != options.force_update)
+            {
+                session.invalidate_pending_update();
+                EX_FAIL("RunDriver::train_update: 参数更新与微批组边界不一致");
+            }
+            if (report->parameters_updated) return std::move(*report);
+        }
+        EX_FAIL("RunDriver::train_update: 未完成更新");
     }
 
     // 注入钩子（生命周期：活到下一次 fit 返回；fit 结束会清空）。

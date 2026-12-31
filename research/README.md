@@ -147,18 +147,18 @@
 * **重跑**　运行 [model.py](training-step-graph/model.py)，设备、探针和计时参数见[复跑说明](training-step-graph/REPLAY.md#4-复跑)。
 * **边界**　固定形状 FP32。本 G1 模式的模型外损失、归一化、优化器与回读由原会话管理；G2 整步实验见下一节。
 
-### 2.10 [交叉熵和 Adam 整步重放](training-step-graph/UPDATE.md)
+### 2.10 [交叉熵、梯度累积与 Adam 系列整步重放](training-step-graph/UPDATE.md)
 
 * **结论**　40HX 上 GPT 和 MNIST 各重放 100 步，关闭融合和可复现模式的两份完整状态流都与当前逐层路径逐字节相同。
 * **证据**　每步重绑输入与有效单位，分别比对参数、梯度和 Adam 两个矩。跟踪检查每步只提交一个 Adam 表达式段。[核对脚本](training-step-graph/update.py)
 * **重跑**　按[构建与复跑](training-step-graph/UPDATE.md#4-复跑)分别执行探针、普通 Release 和独立 CPU 构建。
-* **边界**　固定形状、FP32、单微批、Adam。文本训练器显式选择，尾批在执行前切回常规训练。
+* **边界**　FP32，支持 Adam 或 AdamW、可选全局范数裁剪和微批累积。[文本尾批分桶及百步对拍](training-step-graph/UPDATE.md#6-g4-训练覆盖)覆盖同一更新中的不同微批大小。
 
 ### 2.11 [整步重放的临时缓冲区复用](training-step-graph/WORKSPACE.md)
 
 * **结论**　40HX 上每步瞬态池子分配从 GPT 的 109 次降到 86 次，从 MNIST 的 28 次降到 23 次。
 * **证据**　同一构建开关复用，交替运行六轮，每个进程预热 20 步再测 200 步。对比临时池累计申请字节、活跃峰值及同步步耗时。
-* **重跑**　[整步核对脚本](training-step-graph/update.py)用 `--memory` 测量帧内复用，追加 `--frames` [单测跨帧缓存](training-step-graph/WORKSPACE.md#5-vulkan-跨帧临时区)。GPT 和 MNIST 每步申请进一步降至 80 和 15 次，两者临时池峰值均有上升。
+* **重跑**　[整步核对脚本](training-step-graph/update.py)用 `--memory` 测量帧内复用，追加 `--frames` [单测跨帧缓存](training-step-graph/WORKSPACE.md#5-vulkan-跨帧临时区)。新版相较旧跨帧策略，GPT 和 MNIST 的临时池活跃峰值中位数分别下降了 10.2% 和 1.0%。用 `--compare-frames` 指定旧版构建目录复跑。
 * **边界**　固定形状 FP32、小型合成样例。峰值受在途帧数量影响，命令录制成本仍在每步计时内。
 
 ## 3. 目录约定
@@ -182,3 +182,7 @@
 
 尚未执行的研究可以先用 `TODO` 状态入库，但必须明确：它不提供效果结论，不可被代码/设计稿
 当作已有证据引用。算法定义与实测结果应分文件，避免后续把“设计意图”误读成“实测结论”。
+
+### 2.12 [声明式训练与 C01/C02 验收](training-step-graph/UPDATE.md#7-已验证的声明式训练与捕获)
+
+- 共用捕获入口、声明损失与更新、原语记录重放和有序散加的已测范围、验证快照及未完成边界。

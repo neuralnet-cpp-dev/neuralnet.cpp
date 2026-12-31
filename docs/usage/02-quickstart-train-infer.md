@@ -196,7 +196,7 @@ Remove-Item Env:NN_CAPTURE_BLOCK
 |------|------|------|
 | `@N` | window=N | 只访问最近 N 个 token（含当前 token），更早的不可见 |
 | `@N:P:S` | prefix=P | 开头 P 个 token 永久保留（Attention Sink），不受滑窗淘汰 |
-| `@N:P:S` | stride=S | 每隔 S 个 token 保留一个全局锚点（S>=2 才有意义；S=1 等价于全上下文） |
+| `@N:P:S` | stride=S | 每隔 S 个 token 保留一个全局锚点（S>=2 才有意义；S=1 等价于全上下文；S=0 表示不保留任何锚点） |
 
 边界与口径：
 
@@ -204,6 +204,12 @@ Remove-Item Env:NN_CAPTURE_BLOCK
   等同全上下文（此时不施加任何限制）。
 - Full 可与 ALiBi 一起使用。RLA 依然要求 RoPE。窗口、前缀和锚点取并集，因果约束和文档边界始终优先。
   位置从当前序列的 0 开始，超出模型序列长度后随生成窗口重建，前缀不会跨重建永久保留。
+  **文档边界（doc 掩码）只在训练端施加**：增量解码不做 doc 掩码，带 doc 的 batch>1 生成
+  与训练不一致，请避免对带文档边界的数据做生成。
+- **超过 `--seq-len` 的生成是近似语义**：总序列长度达到 `--seq-len` 时 KV cache 清零并以
+  最近 `seq_len-1` 个 token 重建；此时 **Sink 前缀 / 周期锚点的真实内容不保留**（pinned 槽
+  被重建 token 占据）。纯 `@window` 策略重建前后大体等价；`@N:P:S` custom 策略建议
+  `prompt + max_new_tokens ≤ --seq-len`（完整支持列入后续版本）。
 - 训练时，Full 在长度至少 64 且缓存容量不超过序列一半时按块取可见键，其余情况由融合计算施加掩码。
   RLA 全上下文沿用前缀扫描，受限上下文按块对可见键做线性归一化。
 - 增量解码使用环形 KV 缓存，前缀和周期锚点单独保留。CLA 组成员策略不同时共享完整缓存，

@@ -11,6 +11,7 @@ import nn.core;
 import nn.domain;
 import nn.engine;
 import nn.expr;
+import nn.layer;
 import nn.loss;
 import nn.model;
 
@@ -37,9 +38,10 @@ public:
     virtual Batch batch(bool second) const = 0;
     virtual void check_replay(const nn::TrainingProgram&, nn::Model&, const Batch&,
                               const Batch&) const {}
-    virtual exstl::Result<nn::TrainingStepOutput> loss(nn::ComputeEngine&, nn::Tensor& logits,
-                                                       const Batch&, const nn::Tensor& target,
-                                                       float& synchronous_loss) const = 0;
+    // One declaration per case: the loss returns the same ticket (numerator + units +
+    // sign) the production paths carry, so the runner never learns the loss kind.
+    virtual exstl::Result<nn::TrainingStepOutput>
+    loss(nn::ComputeEngine&, nn::Tensor& logits, const Batch&, const nn::Tensor& target) const = 0;
 };
 
 class GptCase final : public TrainingCase
@@ -96,17 +98,16 @@ public:
     }
 
     exstl::Result<nn::TrainingStepOutput> loss(nn::ComputeEngine& e, nn::Tensor& logits,
-                                               const Batch& batch, const nn::Tensor&,
-                                               float&) const override
+                                               const Batch& batch, const nn::Tensor&) const override
     {
         nn::CrossEntropyLoss ce;
         std::size_t valid = 0;
-        EX_TRY(sum,
-               ce.forward_sparse_sum(e, logits, batch.labels, batch.mask, vocab, valid, &logits));
+        EX_TRY_CHECK(
+            ce.forward_sparse_sum(e, logits, batch.labels, batch.mask, vocab, valid, &logits));
         EX_TRY(grad, ce.backward());
         if (valid != batch.units || !grad->same_storage(logits))
             EX_FAIL("sparse CE units or logits reuse changed");
-        return nn::TrainingStepOutput{std::move(*grad), valid, std::move(*sum), valid};
+        return nn::TrainingStepOutput{std::move(*grad), valid, ce.objective()};
     }
 };
 
@@ -137,14 +138,55 @@ public:
     }
 
     exstl::Result<nn::TrainingStepOutput> loss(nn::ComputeEngine& e, nn::Tensor& logits,
-                                               const Batch&, const nn::Tensor& target,
-                                               float& synchronous_loss) const override
+                                               const Batch&,
+                                               const nn::Tensor& target) const override
     {
         nn::CrossEntropyLoss ce;
-        EX_TRY(value, ce.forward(e, logits, target));
+        EX_TRY_CHECK(ce.forward_dense_sum(e, logits, target));
         EX_TRY(grad, ce.backward());
-        synchronous_loss = *value;
-        return nn::TrainingStepOutput{std::move(*grad), samples, {}, 0};
+        // 稠密分母 = 列数，由声明给出；这里不重算也不翻符号。
+        return nn::TrainingStepOutput{std::move(*grad), samples, ce.objective()};
+    }
+};
+
+// Second loss (B01 §3): element-wise squared error through the same declaration and
+// ticket. The dense target is an arbitrary finite matrix - only MSE can express that,
+// so the sparse/dense CE layouts cannot stand in for it.
+class MseCase final : public TrainingCase
+{
+    static constexpr std::size_t features = 5, rows = 3, samples = 4;
+
+public:
+    exstl::Result<nn::Model> model(nn::ComputeEngine& engine) const override
+    {
+        nn::Model model(engine);
+        EX_TRY_CHECK(model.add<nn::Linear>(features, rows));
+        return model;
+    }
+
+    Batch batch(bool second) const override
+    {
+        Batch b;
+        b.lr = second ? 0.00025f : 0.001f;
+        b.units = rows * samples;   // 分母 = 元素数（不是批数）
+        b.input = nn::Matrix(features, samples);
+        b.target = nn::Matrix(rows, samples);
+        for (std::size_t i = 0; i < b.input.size(); ++i)
+            b.input.span()[i] =
+                static_cast<float>((i * 37 + i / 5 + second * 11) % 61) / 64.f - 0.5f;
+        for (std::size_t i = 0; i < b.target.size(); ++i)
+            b.target.span()[i] = static_cast<float>((i * 23 + 7 * second) % 29) / 32.f - 0.4f;
+        return b;
+    }
+
+    exstl::Result<nn::TrainingStepOutput> loss(nn::ComputeEngine& e, nn::Tensor& logits,
+                                               const Batch&,
+                                               const nn::Tensor& target) const override
+    {
+        nn::MSELoss mse;
+        EX_TRY(objective, mse.forward_sum(e, logits, target));
+        EX_TRY(grad, mse.backward());
+        return nn::TrainingStepOutput{std::move(*grad), objective->units(), *objective};
     }
 };
 

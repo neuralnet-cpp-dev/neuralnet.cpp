@@ -730,7 +730,7 @@ std::printf("steps=%zu samples=%zu final_lr=%.3e\n",
 
 #### 实验性整步训练图（显式启用）
 
-Vulkan 文本训练使用 `TextTrainer::enable_update_graph(factory)`（在 `fit()` 之前），工厂接受引擎并构造与会话规格一致的模型；捕获时只调用一次。返回错误要检查。 `replayed_updates()` 为实际完成重放的更新数。支持固定形状、FP32、单微批 Adam，短尾批执行前切回常规训练；裁剪、AdamW、多微批、重算、卸载及混合精度暂不支持该实验路径。普通训练入口仍可按其原有支持范围使用。
+文本训练使用 `TextTrainer::enable_update_graph(factory)`（在 `fit()` 之前），工厂接受引擎并构造与会话规格一致的模型；MNIST 的 `--update-graph` 与其共用捕获入口。返回错误要检查，`replayed_updates()` 为实际完成的重放更新数。已验收可捕获的 FP32 Adam/AdamW、SGD/Momentum、裁剪、微批累积以及文本尾批分桶；未匹配形状在执行前回退。重算、卸载与混合精度暂不支持该实验路径。CPU 小模型计划可能比顺序路径慢，默认仍为顺序执行。
 
 自定义任务可使用 `UpdateProgram::capture` / `UpdateProgram::Batch` 和 `TrainingSession::train_program_step`。默认 `ModelProgram::Scratch::Reuse` 规划帧内临时缓冲；Vulkan 可显式选择 `ModelProgram::Scratch::FrameLocal`，不保证性能或峰值显存更优。具体参数及工厂样例以 [整步图实测及接口说明](../../research/training-step-graph/UPDATE.md) 和 [临时区说明](../../research/training-step-graph/WORKSPACE.md) 为准。
 

@@ -17,17 +17,17 @@ ENGINE = ROOT / "engine/abstraction/include/neuralnet.cpp/compute_engine.hpp"
 POLICY = {
     "record": """begin_expr end_expr try_create_tensor create_tensor reshape cast clone
         gather_rows scatter_add_rows rearrange_3d transpose zero eval_expr eval_expr_reduce
-        eval_expr_into""",
+        eval_expr_into matmul batched_matmul matmul_with_bias slice_rows insert_rows
+        accumulate add_inplace scale_inplace row_reduce_sum col_reduce_sum col_reduce_max
+        grouped_reduce_sum grouped_reduce_max im2col col2im\n        scan_prefix_outer scan_suffix_outer outer_col""",
     "outside": """domain keepalive device describe begin_batch end_batch batch_active flush_batch
         try_begin_saved_expr
         release_idle_pool_blocks pool_stats submit_scalar_readback poll_scalar_readback
         scalar_readback_slots from_matrix to_matrix import read write copy_from get_index
         set_index temp_stats dump_temp_stats reset_temp_stats""",
     "reject": """create_offload_buffer offload_save offload_restore cast_into copy_into
-        slice_rows insert_rows im2col col2im matmul batched_matmul matmul_with_bias
-        accumulate add_inplace scale_inplace trit_pack trit_pack_into matmul_q matmul_q_t
-        quantize_i8 unpack_i8 matmul_q_i8 quantized_adamw_step scan_prefix_outer scan_suffix_outer
-        outer_col row_reduce_sum col_reduce_sum col_reduce_max grouped_reduce_sum grouped_reduce_max
+        trit_pack trit_pack_into matmul_q matmul_q_t
+        quantize_i8 unpack_i8 matmul_q_i8 quantized_adamw_step
         eval_expr_reduce_into eval_expr_multi_into""",
 }
 CLASS = {op: group for group, names in POLICY.items() for op in names.split()}

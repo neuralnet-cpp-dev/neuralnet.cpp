@@ -374,18 +374,18 @@ sequenceDiagram
 
 ### 实验性整步训练图（显式开启）
 
-常规逐层训练与下图的实验入口共存，后者不改变 L0–L5 依赖方向。它捕获已有 Layer 前反向而非从数学表达式自动求导。
+常规逐层训练与下图的实验入口共存，后者不改变 L0–L5 依赖方向。它可捕获已有 Layer 前反向；高层张量图和表达式层另有已验证的一阶自动微分路径，尚未迁移任意模型。
 
 ```mermaid
 flowchart LR
     A["模型工厂 / 离线捕获"] --> B["前向与反向计划"]
-    B --> C["整步计划：前向 → 损失 → 反向 → Adam → 清梯度"]
+    B --> C["整步计划：前向 → 声明的损失 → 反向 → 声明的更新 → 清梯度"]
     D["会话：批次/参数/梯度/矩/动态标量"] --> C
     C --> E["生命周期规划与 ComputeEngine 执行"]
     E --> F["CPU / Vulkan"]
 ```
 
-实施边界为固定形状 FP32、单微批 Adam。计划是规格和逻辑槽，真实张量及优化器状态仍归会话；绑定不兼容时在执行前拒绝或回退。默认帧内临时缓冲复用；可选跨帧 Vulkan 缓存须等待相应围栏完成，不缓存逃逸值。Vulkan 仍逐步录制命令。常规路线上已有的混合精度、累积、重算和卸载不意味着整步图也支持。自动微分与全图融合属于目标，未完成。验收与实测见 [G2](../../research/training-step-graph/UPDATE.md)、[G3](../../research/training-step-graph/WORKSPACE.md) 与 [实施台账](../internal/40-training-step-graph.md)。
+实施边界为可捕获的 FP32 配方；已验证 Adam/AdamW、SGD/Momentum、裁剪、微批累积和文本尾批分桶，MSE 有独立声明式计划用例。计划是规格和逻辑槽，真实张量及优化器状态仍归会话；绑定不兼容时在执行前拒绝或回退。默认帧内临时缓冲复用；可选跨帧 Vulkan 缓存须等待相应围栏完成，不缓存逃逸值。Vulkan 仍逐步录制命令。常规路线已有的混合精度、重算和卸载不意味着整步图也支持。高层自动微分局部验收通过；任意模型覆盖与全图融合仍未完成。验收与实测见 [G2](../../research/training-step-graph/UPDATE.md)、[G3](../../research/training-step-graph/WORKSPACE.md) 与 [实施台账](../internal/40-training-step-graph.md)。
 
 ## 构建与编译
 

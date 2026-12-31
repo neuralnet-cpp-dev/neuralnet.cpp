@@ -19,10 +19,12 @@
 
 #include <cmath>
 #include <cstdint>   // RV-04：OptimizerMeta::state_bufs
+#include <limits>
 #include <optional>
 #include <span>      // RV-04：optimizer_table()
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -31,6 +33,7 @@
 #include "compute_tensor.hpp"
 #include "expr_dsl.hpp"
 #include "int8_pack.hpp"   // AdamWInt8：int8 打包状态的布局/编解码（1 B/元素）
+#include "update_recipe.hpp"   // 更新配方：槽/系数/规则声明（唯一真源）
 
 namespace nn
 {
@@ -39,9 +42,12 @@ namespace nn
 // Optimizer — 引擎化优化器基类
 //
 // 职责：
-//   - 持有 engine / params / grads 三元组（所有子类共享）
+//   - 持有 engine / params / grads / lr 四元组（所有子类共享）
 //   - 提供 zero_grad() 默认实现
-//   - 提供 validate_sizes_() / create_zero_buffers_() 公共辅助方法
+//   - 提供 validate_bindings_() / create_zero_buffers_() 公共辅助方法
+//   - **单步协议只写一次**（step）：先做读/写集合与别名校验，再由
+//     `recipe()` 的声明推导帧内系数（偏置修正 / 衰减因子），最后逐参数发射。
+//     子类只声明配方 + 状态槽 + 单参数发射，不再各写一份 step/保存/载入。
 // ══════════════════════════════════════════════════════════════════════════
 class Optimizer
 {
@@ -52,6 +58,10 @@ protected:
     ComputeEngine& engine_;
     std::vector<TensorRef> params_;      // 非拥有引用（永不为空）
     std::vector<TensorRef> grads_;       // 非拥有引用（永不为空）
+
+    // 学习率：所有算法共用的帧内系数（`Coefficient::Lr`）。放在基类是为了让
+    // "谁定义 lr"只有一处；算法各自的 β/eps/wd 仍归各自持有（它们进配方身份）。
+    Scalar lr_ = 0;
 
     // 多精度（§9.1 / D8）：优化器**状态**（m / v / momentum）的存储精度。
     // 默认全 F32。f16 训练下状态留在 f32 是更稳的配方
@@ -66,6 +76,32 @@ protected:
         if (params_.size() != grads_.size()) EX_FAIL("Optimizer: params/grads size mismatch");
         return {};
     }
+
+    // 读/写集合与别名验证（持久写之前）。
+    // 参数与梯度是**互不相交的存储**：同一存储出现在两个角色上会被写两次
+    // （共享参数的 dW 必须由层自己累加进同一缓冲，而不是交给优化器遍历两次）。
+    [[nodiscard]] exstl::Result<void> validate_bindings_() const
+    {
+        EX_TRY_CHECK(validate_sizes_());
+        std::unordered_set<std::uintptr_t> writes;
+        for (auto& p : params_)
+        {
+            if (!p.get().valid()) EX_FAIL("Optimizer: invalid parameter tensor");
+            if (!writes.insert(p.get().storage_id()).second)
+                EX_FAIL("Optimizer: 两个参数共享同一存储（会被更新两次）");
+        }
+        std::unordered_set<std::uintptr_t> reads;
+        for (auto& g : grads_)
+        {
+            if (!g.get().valid()) EX_FAIL("Optimizer: invalid gradient tensor");
+            if (writes.contains(g.get().storage_id()))
+                EX_FAIL("Optimizer: 参数与其梯度共享同一存储");
+            if (!reads.insert(g.get().storage_id()).second)
+                EX_FAIL("Optimizer: 两个梯度共享同一存储");
+        }
+        return {};
+    }
+
 
     // 为每个参数创建同形状的零初始化 Tensor（供 Momentum/Adam/Muon 复用）
     // 精度 = p_.optimizer（状态存储精度，§9.1）
@@ -111,9 +147,9 @@ protected:
 
 public:
     Optimizer(ComputeEngine& engine, std::vector<TensorRef> params, std::vector<TensorRef> grads,
-              PrecisionProfile precision = PrecisionProfile{})
+              Scalar lr, PrecisionProfile precision = PrecisionProfile{})
         : engine_owner_(), engine_(bind_engine_(engine, engine_owner_)), params_(std::move(params)),
-          grads_(std::move(grads)), p_(precision)
+          grads_(std::move(grads)), lr_(lr), p_(precision)
     {
     }
 
@@ -123,10 +159,37 @@ public:
     void set_precision_profile(const PrecisionProfile& p) { p_ = p; }
     [[nodiscard]] const PrecisionProfile& precision_profile() const noexcept { return p_; }
 
-    // 动态调整学习率（供 OscillationGuard 等自适应调度器使用）
-    virtual void set_lr(Scalar lr) = 0;
+    // 动态调整学习率（供 OscillationGuard 等自适应调度器使用）。
+    // lr 是帧内系数：改它不改变计划身份，编译执行与顺序执行都从帧里取。
+    void set_lr(Scalar lr) { lr_ = lr; }
+    [[nodiscard]] Scalar lr() const noexcept { return lr_; }
 
-    [[nodiscard]] virtual exstl::Result<void> step() = 0;
+    // ── 更新配方（声明）：槽/系数/规则/捕获能力的唯一真源 ───────────────
+    [[nodiscard]] virtual UpdateRecipe recipe() const = 0;
+    // 状态槽（顺序 = 断点契约 = `recipe().slots` 的顺序；数量必须一致，
+    // `validate_state` 会把这条不一致当成实现缺陷报出来）。
+    [[nodiscard]] virtual exstl::Result<void> state_slots(std::vector<Tensor>& out) const = 0;
+    // 单参数更新发射：eager 与编译捕获共用这一份数学。
+    [[nodiscard]] virtual exstl::Result<void> emit_parameter_(std::size_t i,
+                                                              const UpdateCoefficients& c) = 0;
+
+    // ── 单步协议（只写一次）────────────────────────────────────────────
+    // 顺序即契约：就绪/读写集合校验 → 由配方推导帧内系数（偏置修正用**将要
+    // 提交的步号**）→ 逐参数发射 → 成功后推进外部步号（仅 BiasCorrected）。
+    [[nodiscard]] virtual exstl::Result<void> step()
+    {
+        EX_TRY_CHECK(check_ready_());
+        EX_TRY_CHECK(validate_bindings_());
+        const UpdateRecipe r = recipe();
+        std::uint64_t committed = state_step() + 1;
+        if (r.step == StepRule::BiasCorrected &&
+            state_step() == std::numeric_limits<std::uint64_t>::max())
+            EX_FAIL("Optimizer: 步号溢出（偏置修正计数）");
+        const UpdateCoefficients c = coefficients_for(r, lr_, committed);
+        EX_TRY_CHECK(emit_all_(c));
+        if (r.step == StepRule::BiasCorrected) set_state_step(committed);
+        return {};
+    }
 
     // ── 梯度裁剪（max_norm）：全局 L2 范数裁剪 ─────────────────────
     // 计算所有梯度张量的全局 L2 范数，若超过 max_norm 则等比例缩放。
@@ -134,28 +197,38 @@ public:
     [[nodiscard]] exstl::Result<void> clip_grad_norm(Scalar max_norm)
     {
         if (max_norm <= 0 || grads_.empty()) return {};
+        EX_TRY(sum, gradient_square_sum_(engine_, grads_));
+        EX_TRY(norm, read_global_norm_(engine_, *sum));
+        if (*norm <= max_norm) return {};
+        return scale_gradients_(engine_, grads_, max_norm / *norm);
+    }
 
-        // 计算全局梯度平方和：每个梯度张量归约到 (1,1) 标量后在设备端累加，
-        // 最后仅下载一次（而非每张量一次 PCIe 往返）。
+private:
+    friend class UpdateProgram;
+
+    // Keep the same reduction order for eager execution and detached capture.
+    static exstl::Result<Tensor> gradient_square_sum_(ComputeEngine& engine,
+                                                     std::span<const TensorRef> gradients)
+    {
         Tensor acc;
-        for (auto& g_ref : grads_)
+        for (auto& g_ref : gradients)
         {
             auto& g = g_ref.get();
             // g² = g * g（逐元素乘法）
-            auto g_sq_r = dsl::compute(engine_, dsl::leaf(g) * dsl::leaf(g), g.rows(), g.cols());
+            auto g_sq_r = dsl::compute(engine, dsl::leaf(g) * dsl::leaf(g), g.rows(), g.cols());
             EX_TRY_CHECK(g_sq_r);
             // 按行求和 → (rows, 1)（dsl::compute_reduce）
-            auto row_sums_r = dsl::compute_reduce(engine_, dsl::row_reduce_sum(dsl::leaf(*g_sq_r)),
+            auto row_sums_r = dsl::compute_reduce(engine, dsl::row_reduce_sum(dsl::leaf(*g_sq_r)),
                                                   g_sq_r->rows(), g_sq_r->cols());
             EX_TRY_CHECK(row_sums_r);
             // 按列求和 → (1, 1) 标量张量（dsl::compute_reduce）
             auto col_sum_r =
-                dsl::compute_reduce(engine_, dsl::col_reduce_sum(dsl::leaf(*row_sums_r)),
+                dsl::compute_reduce(engine, dsl::col_reduce_sum(dsl::leaf(*row_sums_r)),
                                     row_sums_r->rows(), row_sums_r->cols());
             EX_TRY_CHECK(col_sum_r);
             if (acc.valid())
             {
-                auto sum_r = dsl::compute(engine_, dsl::leaf(acc) + dsl::leaf(*col_sum_r),
+                auto sum_r = dsl::compute(engine, dsl::leaf(acc) + dsl::leaf(*col_sum_r),
                                           acc.rows(), acc.cols());
                 EX_TRY_CHECK(sum_r);
                 acc = std::move(*sum_r);
@@ -165,26 +238,29 @@ public:
                 acc = std::move(*col_sum_r);
             }
         }
+        return acc;
+    }
 
-        // 仅一次下载获取全局平方和（宿主桥，17 §3 D11）
-        std::vector<Scalar> total_buf(acc.rows() * acc.cols());
-        auto dl_r = nn::download_span(engine_, acc, std::span(total_buf));
-        EX_TRY_CHECK(dl_r);
-        const Scalar total_sq = total_buf[0];
+    static exstl::Result<Scalar> read_global_norm_(ComputeEngine& engine, const Tensor& sum)
+    {
+        Scalar value{};
+        EX_TRY_CHECK(nn::download_span(engine, sum, std::span<Scalar>(&value, 1)));
+        return std::sqrt(value);
+    }
 
-        Scalar norm = std::sqrt(total_sq);
-        if (norm <= max_norm) return {};
-
-        // 等比例缩放所有梯度（目标传递：原地、单 dispatch）
-        Scalar scale = max_norm / norm;
-        for (auto& g_ref : grads_)
+    static exstl::Result<void> scale_gradients_(ComputeEngine& engine,
+                                               std::span<const TensorRef> gradients, Scalar scale)
+    {
+        for (auto& g_ref : gradients)
         {
-            auto r = dsl::compute_into(engine_, dsl::leaf(g_ref.get()) * dsl::rparam(scale),
+            auto r = dsl::compute_into(engine, dsl::leaf(g_ref.get()) * dsl::rparam(scale),
                                        g_ref.get());
             EX_TRY_CHECK(r);
         }
         return {};
     }
+
+public:
 
     // 默认实现：将所有梯度清零（所有子类行为一致）
     [[nodiscard]] virtual exstl::Result<void> zero_grad()
@@ -198,28 +274,75 @@ public:
     }
 
     // ══ 断点状态导出/载入（P1-2，docs/internal/18 §4.2 / docs/internal/23 §2.1.1）══
-    // 契约（改这四个函数前先读）：
+    // 契约（改这块前先读）：
     //   · 张量**顺序**是格式契约：一旦随版本发布就不得改变（要改 = 升
-    //     `TRAIN_STATE_VERSION` 并在载入侧分支）。当前顺序：
+    //     `TRAIN_STATE_VERSION` 并在载入侧分支）。顺序的唯一来源 =
+    //     `state_slots()`，且必须与 `recipe().slots` 逐项一致。当前顺序：
     //       sgd            → 无状态（空列表）
     //       sgd_momentum   → 每参数 1 个：velocities_[i]
     //       muon           → 每参数 1 个：velocities_[i]
     //       adam / adamw   → 每参数 2 个：m_[i], v_[i]（交替）
     //       adamwquant     → 每参数 4 个：m16_[i], v16_[i], sm_[i], sv_[i]
+    //       adamwint8      → 每参数 4 个：m_packed_[i], v_packed_[i], sm_[i], sv_[i]
     //   · 数量/形状不符 → **明确报错**（不静默接受部分状态，也不冷启动兜过去）；
+    //     校验收在 `validate_state`，**持久写之前**完成（旧实现逐槽回写，
+    //     第 k 槽形状不符时前 k−1 槽已被改写 = 半个断点）。
     //   · 张量的精度由文件按张量记录（序列化层），这里按目标缓冲精度回写
     //     （同精度零转换、异精度经引擎 cast；与参数形态协议同口径）；
     //   · `state_step()` = 偏置修正计数器（Adam 家族的 `t`）。**丢它 = 重启后
     //     前几百步更新量偏小**（18 §4.2 的"loss 轨迹连续"验收就卡在这里）。
-    [[nodiscard]] virtual exstl::Result<void> save_state(std::vector<Tensor>& out) const
+    //     StepRule::None 的算法（SGD / Momentum / Muon）恒 0：它们的步号由
+    //     会话持有，不得强求与优化器计数相同。
+    [[nodiscard]] exstl::Result<void> save_state(std::vector<Tensor>& out) const
     {
-        (void)out;   // 默认：无状态（SGD）
+        EX_TRY(r, check_ready_());
+        EX_TRY_CHECK(state_slots(out));
         return {};
     }
-    [[nodiscard]] virtual exstl::Result<void> load_state(std::span<const Tensor> in)
+
+    // 载入第一阶段：只校验（数量 + 槽名 + 形状），不写任何存储。
+    [[nodiscard]] exstl::Result<void> validate_state(std::span<const Tensor> in) const
     {
-        if (!in.empty())
-            EX_FAIL("该优化器没有状态，但文件里的状态张量数 = " + std::to_string(in.size()));
+        EX_TRY(ready, check_ready_());
+        std::vector<Tensor> slots;
+        EX_TRY_CHECK(state_slots(slots));
+        const UpdateRecipe declared = recipe();
+        const auto declared_slots = declared.slots();
+        const std::size_t per_param = declared_slots.size();
+        // `recipe().slots` 是**每参数**的槽表；`state_slots()` 是展开后的全量。
+        if (per_param == 0 ? !slots.empty() : slots.size() != per_param * params_.size())
+            EX_FAIL("优化器状态槽与配方声明不一致（" +
+                    std::string(optimizer_kind_name(declared.kind)) + "）：实现给出 " +
+                    std::to_string(slots.size()) + " 个，声明每参数 " + std::to_string(per_param) +
+                    " 个 × " + std::to_string(params_.size()) + " 参数");
+        if (in.size() != slots.size())
+            EX_FAIL("优化器状态张量数不匹配（" + std::string(optimizer_kind_name(declared.kind)) +
+                    " 需要 " + std::to_string(slots.size()) + " 个 = 每参数 " +
+                    std::to_string(per_param) + " × " + std::to_string(params_.size()) +
+                    " 参数，实际 " + std::to_string(in.size()) + "）");
+        for (std::size_t i = 0; i < slots.size(); ++i)
+        {
+            if (slots[i].rows() == in[i].rows() && slots[i].cols() == in[i].cols()) continue;
+            EX_FAIL(std::string("优化器状态形状不匹配（") +
+                    std::string(state_role_name(declared_slots[i % per_param].role)) + "）：期望 " +
+                    std::to_string(slots[i].rows()) + "x" + std::to_string(slots[i].cols()) +
+                    "，文件里是 " + std::to_string(in[i].rows()) + "x" +
+                    std::to_string(in[i].cols()));
+        }
+        return {};
+    }
+
+    // 载入第二阶段：全部校验通过后才回写（失败 = 状态保持载入前一致）。
+    [[nodiscard]] exstl::Result<void> load_state(std::span<const Tensor> in)
+    {
+        EX_TRY_CHECK(validate_state(in));
+        std::vector<Tensor> slots;
+        EX_TRY_CHECK(state_slots(slots));
+        // 校验阶段已确认数量与形状，这里只剩引擎级回写；**不在这里查槽名**——
+        // 展开后的全量下标不能索引每参数的槽表（越界），而槽名对"写回失败"没有
+        // 诊断价值（形状已在 validate_state 报过）。
+        for (std::size_t i = 0; i < slots.size(); ++i)
+            EX_TRY_CHECK(restore_state_tensor_(slots[i], in[i], "state slot"));
         return {};
     }
     [[nodiscard]] virtual std::uint64_t state_step() const noexcept { return 0; }
@@ -237,39 +360,42 @@ protected:
         if (dst.precision() == src.precision()) return engine_.copy_into(dst, src);
         return engine_.cast_into(src, dst);
     }
+
+    // 逐参数发射（同一组帧内系数）。编译捕获在录制器上走同一条路径，
+    // 只是系数来自运行期标量槽而不是宿主数值。子类可覆写以选择低层融合
+    // （Adam 家族在整段外再包一层 IR-C 录制窗口），数值不变。
+    [[nodiscard]] virtual exstl::Result<void> emit_all_(const UpdateCoefficients& c)
+    {
+        for (std::size_t i = 0; i < params_.size(); ++i)
+            EX_TRY_CHECK(emit_parameter_(i, c));
+        return {};
+    }
 };
 
 // ══════════════════════════════════════════════════════════════════════════
 // SGD — 随机梯度下降
 //
-// 算法：p -= lr * g
-// 实现：dsl::compute_into(leaf(p) + leaf(g) * rparam(-lr), p)
+// 算法：p -= lr * g（无状态：断点里没有状态张量，`state_step()` 恒 0）
 // ══════════════════════════════════════════════════════════════════════════
 class SGD : public Optimizer
 {
-    Scalar lr_;
-
 public:
     SGD(ComputeEngine& engine, std::vector<TensorRef> params, std::vector<TensorRef> grads,
         Scalar lr, PrecisionProfile precision = PrecisionProfile{})
-        : Optimizer(engine, std::move(params), std::move(grads), precision), lr_(lr)
+        : Optimizer(engine, std::move(params), std::move(grads), lr, precision)
     {
     }
 
-    void set_lr(Scalar lr) override { lr_ = lr; }
-
-    [[nodiscard]] exstl::Result<void> step() override
+    [[nodiscard]] UpdateRecipe recipe() const override
+    { return make_recipe(OptimizerKind::Sgd, UpdateMath{}); }
+    [[nodiscard]] exstl::Result<void> state_slots(std::vector<Tensor>&) const override
+    { return {}; }
+    [[nodiscard]] exstl::Result<void> emit_parameter_(std::size_t i,
+                                                      const UpdateCoefficients& c) override
     {
-        EX_TRY(r, validate_sizes_());
-        for (std::size_t i = 0; i < params_.size(); ++i)
-        {
-            // p -= lr * g（目标传递：原地、单 dispatch）
-            auto r = dsl::compute_into(
-                engine_, dsl::leaf(params_[i]) + dsl::leaf(grads_[i]) * dsl::rparam(-lr_),
-                params_[i]);
-            EX_TRY_CHECK(r);
-        }
-        return {};
+        // p -= lr * g（目标传递：原地、单 dispatch）
+        return dsl::compute_into(
+            engine_, dsl::leaf(params_[i]) - dsl::leaf(grads_[i]) * dsl::rparam(c.lr), params_[i]);
     }
 };
 
@@ -278,10 +404,10 @@ public:
 //
 // 算法：v = β*v + (1-β)*g;  p -= lr*v
 // 实现：dsl::compute_into 两步（v = β·v + (1-β)·g；p -= lr·v）
+// β 是**结构**超参（进配方身份：捕获时烘进录制常量），lr 是帧内系数。
 // ══════════════════════════════════════════════════════════════════════════
 class SGDWithMomentum : public Optimizer
 {
-    Scalar lr_;
     Scalar beta_;
     std::vector<Tensor> velocities_;
 
@@ -289,55 +415,38 @@ public:
     SGDWithMomentum(ComputeEngine& engine, std::vector<TensorRef> params,
                     std::vector<TensorRef> grads, Scalar lr, Scalar beta = 0.9,
                     PrecisionProfile precision = PrecisionProfile{})
-        : Optimizer(engine, std::move(params), std::move(grads), precision), lr_(lr), beta_(beta)
+        : Optimizer(engine, std::move(params), std::move(grads), lr, precision), beta_(beta)
     {
         auto v_r = create_zero_buffers_();
         if (!v_r) record_init_error_(v_r.error());  // 不 abort：由 step() 经 Result 上抛
         else velocities_ = std::move(*v_r);
     }
 
-    void set_lr(Scalar lr) override { lr_ = lr; }
-
-    [[nodiscard]] exstl::Result<void> step() override
+    [[nodiscard]] UpdateRecipe recipe() const override
     {
-        EX_TRY(r, check_ready_());
-        EX_TRY(r2, validate_sizes_());
-        const Scalar one_minus_beta = Scalar{1} - beta_;
-
-        for (std::size_t i = 0; i < params_.size(); ++i)
-        {
-            // v = β*v + (1-β)*g（两趟原语融合为单 dispatch 的原地目标传递）
-            auto r = dsl::compute_into(engine_,
-                                       dsl::leaf(velocities_[i]) * dsl::rparam(beta_) +
-                                           dsl::leaf(grads_[i]) * dsl::rparam(one_minus_beta),
-                                       velocities_[i]);
-            EX_TRY_CHECK(r);
-            // p -= lr * v（原地、单 dispatch）
-            r = dsl::compute_into(
-                engine_, dsl::leaf(params_[i]) + dsl::leaf(velocities_[i]) * dsl::rparam(-lr_),
-                params_[i]);
-            EX_TRY_CHECK(r);
-        }
-        return {};
+        UpdateMath math;
+        math.beta1 = beta_;
+        return make_recipe(OptimizerKind::SgdMomentum, math, p_.optimizer);
     }
-
-    // ── 断点状态（P1-2）：每参数 1 个动量缓冲 ─────────────────────────────
-    [[nodiscard]] exstl::Result<void> save_state(std::vector<Tensor>& out) const override
+    [[nodiscard]] exstl::Result<void> state_slots(std::vector<Tensor>& out) const override
     {
-        EX_TRY(r, check_ready_());
         for (const auto& v : velocities_)
             out.push_back(v);
         return {};
     }
-    [[nodiscard]] exstl::Result<void> load_state(std::span<const Tensor> in) override
+    [[nodiscard]] exstl::Result<void> emit_parameter_(std::size_t i,
+                                                      const UpdateCoefficients& c) override
     {
-        EX_TRY(r, check_ready_());
-        if (in.size() != velocities_.size())
-            EX_FAIL("SGD + Momentum 状态张量数不匹配：期望 " + std::to_string(velocities_.size()) +
-                    "（每参数 1 个），实际 " + std::to_string(in.size()));
-        for (std::size_t i = 0; i < in.size(); ++i)
-            EX_TRY_CHECK(restore_state_tensor_(velocities_[i], in[i], "momentum"));
-        return {};
+        const Scalar one_minus_beta = Scalar{1} - beta_;
+        // v = β*v + (1-β)*g（两趟原语融合为单 dispatch 的原地目标传递）
+        EX_TRY_CHECK(dsl::compute_into(engine_,
+                                       dsl::leaf(velocities_[i]) * dsl::rparam(beta_) +
+                                           dsl::leaf(grads_[i]) * dsl::rparam(one_minus_beta),
+                                       velocities_[i]));
+        // p -= lr * v（原地、单 dispatch）
+        return dsl::compute_into(
+            engine_, dsl::leaf(params_[i]) - dsl::leaf(velocities_[i]) * dsl::rparam(c.lr),
+            params_[i]);
     }
 };
 
@@ -381,8 +490,7 @@ protected:
     //     K1  m = β1*m + (1-β1)*g            （m_ owned，直接重赋值）
     //     K2  v = β2*v + (1-β2)*g²           （v_ owned，直接重赋值）
     //     K3  p -= lr * (inv_bc1*m) / (sqrt(inv_bc2*v)+eps)（p 为模型张量，目标传递原地更新）
-    [[nodiscard]] exstl::Result<void> adam_update_(std::size_t i, Scalar inv_bc1, Scalar inv_bc2,
-                                                  Scalar learning_rate)
+    [[nodiscard]] exstl::Result<void> adam_update_(std::size_t i, const UpdateCoefficients& c)
     {
         const Scalar one_minus_beta1 = Scalar{1} - beta1_;
         const Scalar one_minus_beta2 = Scalar{1} - beta2_;
@@ -427,10 +535,9 @@ protected:
         //     delta。旧写法在录制段内每参数各建一张全尺寸占位张量（5× 状态量
         //     峰值的主因，审查 §1 #L1）；融合在 f32 空间算、末次按 p 的存储精度
         //     落回——f32 参数与"先算 delta 再加"逐位一致，f16 参数少一次中间舍入。
-        auto up = dsl::leaf(m_[i]) * dsl::rparam(inv_bc1);
-        auto den = dsl::sqrt(dsl::leaf(v_[i]) * dsl::rparam(inv_bc2)) + dsl::rparam(eps_scaled);
-        auto r = dsl::compute_into(engine_,
-                                   dsl::leaf(params_[i]) - dsl::rparam(learning_rate) * (up / den),
+        auto up = dsl::leaf(m_[i]) * dsl::rparam(c.inv_bias1);
+        auto den = dsl::sqrt(dsl::leaf(v_[i]) * dsl::rparam(c.inv_bias2)) + dsl::rparam(eps_scaled);
+        auto r = dsl::compute_into(engine_, dsl::leaf(params_[i]) - dsl::rparam(c.lr) * (up / den),
                                    params_[i]);
         EX_TRY_CHECK(r);
         return {};
@@ -454,69 +561,22 @@ protected:
         v_ = std::move(*v_r);
     }
 
-    // 偏差修正系数（Adam/AdamW 共用）：给定下一步步数 t_next，
-    // 返回 {inv_bc1, inv_bc2}，其中 bc = 1 - β^t_next。
-    [[nodiscard]] std::pair<Scalar, Scalar> bias_correction_(std::size_t t_next) const
-    {
-        const Scalar bc1 = Scalar{1} - std::pow(beta1_, static_cast<Scalar>(t_next));
-        const Scalar bc2 = Scalar{1} - std::pow(beta2_, static_cast<Scalar>(t_next));
-        return {Scalar{1} / bc1, Scalar{1} / bc2};
-    }
-
 public:
     Adam(ComputeEngine& engine, std::vector<TensorRef> params, std::vector<TensorRef> grads,
          Scalar lr, Scalar beta1 = 0.9, Scalar beta2 = 0.999, Scalar eps = 1e-8,
          PrecisionProfile precision = PrecisionProfile{})
-        : Optimizer(engine, std::move(params), std::move(grads), precision), lr_(lr), beta1_(beta1),
+        : Optimizer(engine, std::move(params), std::move(grads), lr, precision), beta1_(beta1),
           beta2_(beta2), eps_(eps), t_(0)
     { init_moments_(); }
 
-    void set_lr(Scalar lr) override { lr_ = lr; }
-
-    [[nodiscard]] exstl::Result<void> step() override
+    [[nodiscard]] UpdateRecipe recipe() const override
     {
-        EX_TRY(r, check_ready_());
-        EX_TRY(r2, validate_sizes_());
-        // 偏差修正：每步只计算一次（而非每参数重复 pow）
-        const auto next = t_ + 1;
-        const auto [inv_bc1, inv_bc2] = bias_correction_(next);
-        EX_TRY_CHECK(emit_update_(lr_, inv_bc1, inv_bc2));
-        t_ = next;
-        return {};
+        return make_recipe(OptimizerKind::Adam, UpdateMath{beta1_, beta2_, eps_, Scalar{0}},
+                           p_.optimizer);
     }
-
-private:
-    friend class UpdateProgram;
-    // Shared expression builder. Step ownership stays with the caller, so
-    // detached recording cannot advance a live optimizer's bias counter.
-    exstl::Result<void> emit_update_(Scalar lr, Scalar inv_bc1, Scalar inv_bc2)
+    // 断点槽顺序：每参数 m_[i], v_[i]（交替）。**顺序即格式契约**。
+    [[nodiscard]] exstl::Result<void> state_slots(std::vector<Tensor>& out) const override
     {
-        // IR-C（P2）：整个步进录制为一张图——每参数的 K1/K2 状态
-        // 写穿 + K3 中间量 + K4 目标传递融合为**每张量一个多输出 kernel**（f32
-        // 下 4 节点金刚石单 kernel 3 extras；混精度按门禁自动分裂），替代逐表达式
-        // 数百个小 dispatch（P2 前实测 266 设备 kernel/步、host 提交 4.5ms/步）。
-        // CPU begin/end 为 no-op（行为不变）。
-        // （C1 已消灭 2026-11-07：原 optimizer=f16 跳录制门控已删，全精度常态
-        //   走图。历史 NaN 根因 = 融合内联图外持有的持久输出 → 读未初始化内存；
-        //   修法 = K1/K2 目标传递 + 融合器拒绝拼接 into 节点为非尾。见
-        //   docs/contributors/pitfalls.md §2.6/模式 I。）
-        EX_TRY(b, engine_.begin_expr());
-        std::optional<ExprSegment> seg;
-        seg.emplace(engine_owner_);
-        for (std::size_t i = 0; i < params_.size(); ++i)
-        {
-            EX_TRY(ur, adam_update_(i, inv_bc1, inv_bc2, lr));
-        }
-        EX_TRY_CHECK(seg->end());
-        return {};
-    }
-
-public:
-
-    // ── 断点状态（P1-2）：每参数 m_[i], v_[i]（交替）+ 偏置修正计数 t_ ─────
-    [[nodiscard]] exstl::Result<void> save_state(std::vector<Tensor>& out) const override
-    {
-        EX_TRY(r, check_ready_());
         for (std::size_t i = 0; i < m_.size(); ++i)
         {
             out.push_back(m_[i]);
@@ -524,19 +584,32 @@ public:
         }
         return {};
     }
-    [[nodiscard]] exstl::Result<void> load_state(std::span<const Tensor> in) override
+    [[nodiscard]] exstl::Result<void> emit_parameter_(std::size_t i,
+                                                      const UpdateCoefficients& c) override
+    { return adam_update_(i, c); }
+
+protected:
+    // 自适应家族的融合发射：整个步进录制为**一张图**——每参数的 K1/K2 状态
+    // 写穿 + K3 中间量 + K4 目标传递融合为每张量一个多输出 kernel（f32 下 4 节点
+    // 金刚石单 kernel 3 extras；混精度按门禁自动分裂），替代逐表达式数百个小
+    // dispatch（P2 前实测 266 设备 kernel/步、host 提交 4.5ms/步）。
+    // CPU begin/end 为 no-op（行为不变）。
+    // （C1 已消灭 2026-11-07：原 optimizer=f16 跳录制门控已删，全精度常态
+    //   走图。历史 NaN 根因 = 融合内联图外持有的持久输出 → 读未初始化内存；
+    //   修法 = K1/K2 目标传递 + 融合器拒绝拼接 into 节点为非尾。见
+    //   docs/contributors/pitfalls.md §2.6/模式 I。）
+    // 发射顺序即正确性：解耦衰减先写参数，随后自适应更新读的是衰减后的值。
+    [[nodiscard]] exstl::Result<void> emit_all_(const UpdateCoefficients& c) override
     {
-        EX_TRY(r, check_ready_());
-        if (in.size() != 2 * m_.size())
-            EX_FAIL("Adam 状态张量数不匹配：期望 " + std::to_string(2 * m_.size()) +
-                    "（每参数 m/v 交替），实际 " + std::to_string(in.size()));
-        for (std::size_t i = 0; i < m_.size(); ++i)
-        {
-            EX_TRY_CHECK(restore_state_tensor_(m_[i], in[2 * i], "m"));
-            EX_TRY_CHECK(restore_state_tensor_(v_[i], in[2 * i + 1], "v"));
-        }
+        EX_TRY(b, engine_.begin_expr());
+        std::optional<ExprSegment> seg;
+        seg.emplace(engine_owner_);
+        EX_TRY_CHECK(Optimizer::emit_all_(c));
+        EX_TRY_CHECK(seg->end());
         return {};
     }
+
+public:
     [[nodiscard]] std::uint64_t state_step() const noexcept override
     { return static_cast<std::uint64_t>(t_); }
     void set_state_step(std::uint64_t step) noexcept override
@@ -559,6 +632,7 @@ public:
 // ══════════════════════════════════════════════════════════════════════════
 class AdamW : public Adam
 {
+    friend class UpdateProgram;
     Scalar wd_;  // 权重衰减系数
 
 public:
@@ -570,42 +644,23 @@ public:
     {
     }
 
-    // set_lr 复用 Adam::set_lr（lr_ 为 protected，无需 override）
-
-    [[nodiscard]] exstl::Result<void> step() override
+    // 与 Adam 的唯一真实差异 = 衰减规则（解耦、直接作用于参数）。wd == 0 时
+    // 不建衰减节点 ⇒ 配方退化为 `decay=none`（这也是计划身份的一部分：换 wd
+    // 的有无必须重录，不能靠改 lr 模拟）。
+    [[nodiscard]] UpdateRecipe recipe() const override
     {
-        EX_TRY(r, check_ready_());
-        EX_TRY(r2, validate_sizes_());
-        // 偏差修正：每步只计算一次（而非每参数重复 pow）
-        const std::size_t t_next = t_ + 1;
-        const auto [inv_bc1, inv_bc2] = bias_correction_(t_next);
-        const Scalar decay_factor = Scalar{1} - lr_ * wd_;
-
-        // IR-C（P2）：同 Adam——整个步进录制为一张图。⚠ decay 与 adam_update_
-        // 是**同目标（p）的两次 compute_into、无数据依赖边**：执行序 = 节点序
-        // （稳定拓扑序保持列表序），故 decay 必须写在 adam_update_ 之前
-        // （先衰减后更新 = AdamW 语义）；两者不连通 → 各自独立 kernel，天然
-        // 顺序执行，不会同 kernel 双写 p。
-        // （C1 已消灭 2026-11-07：optimizer=f16 跳录制门控已删，见 Adam::step。）
-        EX_TRY(b, engine_.begin_expr());
-        std::optional<ExprSegment> seg;
-        seg.emplace(engine_owner_);
-        for (std::size_t i = 0; i < params_.size(); ++i)
+        return make_recipe(OptimizerKind::AdamW, UpdateMath{beta1_, beta2_, eps_, wd_},
+                           p_.optimizer);
+    }
+    [[nodiscard]] exstl::Result<void> emit_parameter_(std::size_t i,
+                                                      const UpdateCoefficients& c) override
+    {
+        if (recipe().decay == DecayRule::Decoupled)
         {
-            // 权重衰减解耦：p = (1 - lr*wd) * p（目标传递：原地、单 dispatch）
-            if (wd_ != Scalar{0})
-            {
-                EX_TRY(dr,
-                       dsl::compute_into(engine_, dsl::leaf(params_[i]) * dsl::rparam(decay_factor),
-                                         params_[i]));
-            }
-
-            // Adam 更新
-            EX_TRY(ur, adam_update_(i, inv_bc1, inv_bc2, lr_));
+            auto& p = params_[i].get();
+            EX_TRY_CHECK(dsl::compute_into(engine_, dsl::leaf(p) * dsl::rparam(c.decay), p));
         }
-        EX_TRY_CHECK(seg->end());
-        t_ = t_next;  // 全部参数成功才推进步数（失败时不推进）
-        return {};
+        return Adam::emit_parameter_(i, c);
     }
 };
 
@@ -643,7 +698,6 @@ public:
 // ══════════════════════════════════════════════════════════════════════════
 class AdamWQuant : public Optimizer
 {
-    Scalar lr_;
     Scalar beta1_;
     Scalar beta2_;
     Scalar eps_;
@@ -688,7 +742,7 @@ class AdamWQuant : public Optimizer
 
     // 单个参数的 AdamW 更新（三 K 的结构与 Adam 同族：K1 一阶矩、K2 二阶矩、
     // K3 参数更新；此处每 K 都多一趟"尺度前进 + f16 归一写回"）
-    [[nodiscard]] exstl::Result<void> update_one_(std::size_t i, Scalar inv_bc1, Scalar inv_bc2)
+    [[nodiscard]] exstl::Result<void> update_one_(std::size_t i, const UpdateCoefficients& c)
     {
         const Tensor& g = grads_[i];
         const std::size_t rows = g.rows(), cols = g.cols();
@@ -737,9 +791,9 @@ class AdamWQuant : public Optimizer
         auto upd = dsl::compute_into(
             engine_,
             dsl::leaf(params_[i]) -
-                dsl::rparam(lr_) *
-                    (dsl::rparam(inv_bc1) * (dsl::leaf(m16_[i]) * dsl::row_broadcast(sm_[i])) /
-                         (dsl::sqrt(dsl::rparam(inv_bc2) *
+                dsl::rparam(c.lr) *
+                    (dsl::rparam(c.inv_bias1) * (dsl::leaf(m16_[i]) * dsl::row_broadcast(sm_[i])) /
+                         (dsl::sqrt(dsl::rparam(c.inv_bias2) *
                                     (dsl::leaf(v16_[i]) * dsl::row_broadcast(sv_[i]))) +
                           dsl::rparam(eps_)) +
                      dsl::rparam(wd_) * dsl::leaf(params_[i])),
@@ -752,36 +806,21 @@ public:
     AdamWQuant(ComputeEngine& engine, std::vector<TensorRef> params, std::vector<TensorRef> grads,
                Scalar lr, Scalar beta1 = 0.9, Scalar beta2 = 0.999, Scalar eps = 1e-8,
                Scalar weight_decay = 0.01, PrecisionProfile precision = PrecisionProfile{})
-        : Optimizer(engine, std::move(params), std::move(grads), precision), lr_(lr), beta1_(beta1),
+        : Optimizer(engine, std::move(params), std::move(grads), lr, precision), beta1_(beta1),
           beta2_(beta2), eps_(eps), wd_(weight_decay)
     {
         auto r = init_state_();
         if (!r) record_init_error_(r.error());
     }
 
-    void set_lr(Scalar lr) override { lr_ = lr; }
-
-    [[nodiscard]] exstl::Result<void> step() override
+    // 声明（docs 21 §4.13/§4.19 的口径都在这里写死成可比较的事实）：
+    // 槽 = m16(f16)/v16(f16)/sm(f32,rows)/sv(f32,rows)；解码 = 载荷×尺度；
+    // 舍入 = f16 RNE（写回即舍入）；饱和 = 无（上界估计保证 |m|≤sm）；
+    // 持久格式 = 4 个张量按张量记精度。
+    [[nodiscard]] UpdateRecipe recipe() const override
+    { return make_recipe(OptimizerKind::AdamWQuant, UpdateMath{beta1_, beta2_, eps_, wd_}); }
+    [[nodiscard]] exstl::Result<void> state_slots(std::vector<Tensor>& out) const override
     {
-        EX_TRY(r, check_ready_());
-        EX_TRY(r2, validate_sizes_());
-        const Scalar n = static_cast<Scalar>(t_ + 1);
-        const Scalar inv_bc1 = Scalar{1} / (Scalar{1} - std::pow(beta1_, n));
-        const Scalar inv_bc2 = Scalar{1} / (Scalar{1} - std::pow(beta2_, n));
-        for (std::size_t i = 0; i < params_.size(); ++i)
-        {
-            EX_TRY(u, update_one_(i, inv_bc1, inv_bc2));
-        }
-        ++t_;   // 全部参数成功才推进步数（与 Adam 同款）
-        return {};
-    }
-
-    // ── 断点状态（P1-2）：每参数 4 个（m16/v16 载荷 + sm/sv 逐行尺度）+ t_ ──
-    // 载荷是 f16，尺度 f32 —— 文件按张量记录精度，故可直接往返（无需额外
-    // 记住"要除以尺度"之类语义：缩放态本身就是状态）。
-    [[nodiscard]] exstl::Result<void> save_state(std::vector<Tensor>& out) const override
-    {
-        EX_TRY(r, check_ready_());
         for (std::size_t i = 0; i < m16_.size(); ++i)
         {
             out.push_back(m16_[i]);
@@ -791,21 +830,9 @@ public:
         }
         return {};
     }
-    [[nodiscard]] exstl::Result<void> load_state(std::span<const Tensor> in) override
-    {
-        EX_TRY(r, check_ready_());
-        if (in.size() != 4 * m16_.size())
-            EX_FAIL("AdamW（量化状态）状态张量数不匹配：期望 " + std::to_string(4 * m16_.size()) +
-                    "（每参数 m16/v16/sm/sv），实际 " + std::to_string(in.size()));
-        for (std::size_t i = 0; i < m16_.size(); ++i)
-        {
-            EX_TRY_CHECK(restore_state_tensor_(m16_[i], in[4 * i], "m16"));
-            EX_TRY_CHECK(restore_state_tensor_(v16_[i], in[4 * i + 1], "v16"));
-            EX_TRY_CHECK(restore_state_tensor_(sm_[i], in[4 * i + 2], "sm"));
-            EX_TRY_CHECK(restore_state_tensor_(sv_[i], in[4 * i + 3], "sv"));
-        }
-        return {};
-    }
+    [[nodiscard]] exstl::Result<void> emit_parameter_(std::size_t i,
+                                                      const UpdateCoefficients& c) override
+    { return update_one_(i, c); }
     [[nodiscard]] std::uint64_t state_step() const noexcept override
     { return static_cast<std::uint64_t>(t_); }
     void set_state_step(std::uint64_t step) noexcept override
@@ -841,7 +868,6 @@ public:
 // ══════════════════════════════════════════════════════════════════════════
 class AdamWInt8 : public Optimizer
 {
-    Scalar lr_;
     Scalar beta1_;
     Scalar beta2_;
     Scalar eps_;
@@ -885,7 +911,7 @@ class AdamWInt8 : public Optimizer
         return {};
     }
 
-    [[nodiscard]] exstl::Result<void> update_one_(std::size_t i, Scalar inv_bc1, Scalar inv_bc2)
+    [[nodiscard]] exstl::Result<void> update_one_(std::size_t i, const UpdateCoefficients& c)
     {
         const Tensor& g = grads_[i];
         const std::size_t rows = g.rows(), cols = g.cols();
@@ -913,8 +939,8 @@ class AdamWInt8 : public Optimizer
         // ── 融合状态写回 + 参数更新（领域原语：int8 打包状态必须单内核
         //    解码/编码；数值口径见 compute_engine.hpp 公共入口）──────────────
         EX_TRY(r, engine_.quantized_adamw_step(params_[i], g, m_packed_[i], v_packed_[i], sm_[i],
-                                               *sm_new, sv_[i], *sv_new, lr_, beta1_, beta2_, eps_,
-                                               wd_, inv_bc1, inv_bc2));
+                                               *sm_new, sv_[i], *sv_new, c.lr, beta1_, beta2_, eps_,
+                                               wd_, c.inv_bias1, c.inv_bias2));
 
         // ── 尺度提交（写回用的是新尺度，故先换再用）────────────────────────
         sm_[i] = std::move(*sm_new);
@@ -926,35 +952,21 @@ public:
     AdamWInt8(ComputeEngine& engine, std::vector<TensorRef> params, std::vector<TensorRef> grads,
               Scalar lr, Scalar beta1 = 0.9, Scalar beta2 = 0.999, Scalar eps = 1e-8,
               Scalar weight_decay = 0.01, PrecisionProfile precision = PrecisionProfile{})
-        : Optimizer(engine, std::move(params), std::move(grads), precision), lr_(lr), beta1_(beta1),
+        : Optimizer(engine, std::move(params), std::move(grads), lr, precision), beta1_(beta1),
           beta2_(beta2), eps_(eps), wd_(weight_decay)
     {
         auto r = init_state_();
         if (!r) record_init_error_(r.error());
     }
 
-    void set_lr(Scalar lr) override { lr_ = lr; }
-
-    [[nodiscard]] exstl::Result<void> step() override
+    // 声明：槽 = m/v 打包字容器（f32 承载，`PackedWords`）+ sm/sv；
+    // 解码/编码 = `int8_pack.hpp`（量化 round-half-away、NaN→0，|q|≤127）；
+    // 饱和 = 无（|m|≤sm 保证）；持久格式 = f32 容器原始字（原样往返）。
+    // 状态写由领域原语 `quantized_adamw_step` 单内核完成（写集合见槽表）。
+    [[nodiscard]] UpdateRecipe recipe() const override
+    { return make_recipe(OptimizerKind::AdamWInt8, UpdateMath{beta1_, beta2_, eps_, wd_}); }
+    [[nodiscard]] exstl::Result<void> state_slots(std::vector<Tensor>& out) const override
     {
-        EX_TRY(r, check_ready_());
-        EX_TRY(r2, validate_sizes_());
-        const Scalar n = static_cast<Scalar>(t_ + 1);
-        const Scalar inv_bc1 = Scalar{1} / (Scalar{1} - std::pow(beta1_, n));
-        const Scalar inv_bc2 = Scalar{1} / (Scalar{1} - std::pow(beta2_, n));
-        for (std::size_t i = 0; i < params_.size(); ++i)
-        {
-            EX_TRY(u, update_one_(i, inv_bc1, inv_bc2));
-        }
-        ++t_;   // 全部参数成功才推进步数（与 Adam 同款）
-        return {};
-    }
-
-    // ── 断点状态（P1-2）：每参数 4 个（m/v 打包载荷 + sm/sv 逐行尺度）+ t_ ──
-    // 容器/尺度都是 f32 张量（原始字 / 上界），文件按张量记录精度，可直接往返。
-    [[nodiscard]] exstl::Result<void> save_state(std::vector<Tensor>& out) const override
-    {
-        EX_TRY(r, check_ready_());
         for (std::size_t i = 0; i < m_packed_.size(); ++i)
         {
             out.push_back(m_packed_[i]);
@@ -964,21 +976,9 @@ public:
         }
         return {};
     }
-    [[nodiscard]] exstl::Result<void> load_state(std::span<const Tensor> in) override
-    {
-        EX_TRY(r, check_ready_());
-        if (in.size() != 4 * m_packed_.size())
-            EX_FAIL("AdamWInt8 状态张量数不匹配：期望 " + std::to_string(4 * m_packed_.size()) +
-                    "（每参数 m_packed/v_packed/sm/sv），实际 " + std::to_string(in.size()));
-        for (std::size_t i = 0; i < m_packed_.size(); ++i)
-        {
-            EX_TRY_CHECK(restore_state_tensor_(m_packed_[i], in[4 * i], "m_packed"));
-            EX_TRY_CHECK(restore_state_tensor_(v_packed_[i], in[4 * i + 1], "v_packed"));
-            EX_TRY_CHECK(restore_state_tensor_(sm_[i], in[4 * i + 2], "sm"));
-            EX_TRY_CHECK(restore_state_tensor_(sv_[i], in[4 * i + 3], "sv"));
-        }
-        return {};
-    }
+    [[nodiscard]] exstl::Result<void> emit_parameter_(std::size_t i,
+                                                      const UpdateCoefficients& c) override
+    { return update_one_(i, c); }
     [[nodiscard]] std::uint64_t state_step() const noexcept override
     { return static_cast<std::uint64_t>(t_); }
     void set_state_step(std::uint64_t step) noexcept override
@@ -1133,7 +1133,6 @@ newton_schulz_orthogonalize(ComputeEngine& engine, const Tensor& G, std::size_t 
 // ══════════════════════════════════════════════════════════════════════════
 class Muon : public Optimizer
 {
-    Scalar lr_;
     Scalar momentum_;
     bool nesterov_;
     std::size_t ns_steps_;
@@ -1144,7 +1143,7 @@ public:
     Muon(ComputeEngine& engine, std::vector<TensorRef> params, std::vector<TensorRef> grads,
          Scalar lr, Scalar momentum = 0.95f, bool nesterov = true, std::size_t ns_steps = 5,
          Scalar ns_eps = 1e-7f, PrecisionProfile precision = PrecisionProfile{})
-        : Optimizer(engine, std::move(params), std::move(grads), precision), lr_(lr),
+        : Optimizer(engine, std::move(params), std::move(grads), lr, precision),
           momentum_(momentum), nesterov_(nesterov), ns_steps_(ns_steps), ns_eps_(ns_eps)
     {
         auto v_r = create_zero_buffers_();
@@ -1152,13 +1151,29 @@ public:
         else velocities_ = std::move(*v_r);
     }
 
-    void set_lr(Scalar lr) override { lr_ = lr; }
-
-    [[nodiscard]] exstl::Result<void> step() override
+    // 声明：槽 = 每参数 1 个动量缓冲；无偏置修正（state_step 恒 0）；
+    // 无衰减（Muon 的缩放已折进逐参数的 `0.2·sqrt(max(m,n))`，是形状派生常量）。
+    // 矩阵方向：按参数本身的行/列做 NS 正交化（不做转置）；非 2D 参数回退到
+    // 标准 SGD 更新（现有实现的形状分支，见 emit_parameter_）。
+    [[nodiscard]] UpdateRecipe recipe() const override
     {
-        EX_TRY(r, check_ready_());
-        EX_TRY(r2, validate_sizes_());
-        for (std::size_t i = 0; i < params_.size(); ++i)
+        UpdateMath math;
+        math.beta1 = momentum_;      // 动量系数
+        math.eps = ns_eps_;          // NS 归一化 eps
+        math.iterations = static_cast<std::uint32_t>(ns_steps_);
+        math.nesterov = nesterov_;
+        return make_recipe(OptimizerKind::Muon, math, p_.optimizer);
+    }
+    [[nodiscard]] exstl::Result<void> state_slots(std::vector<Tensor>& out) const override
+    {
+        for (const auto& v : velocities_)
+            out.push_back(v);
+        return {};
+    }
+
+    [[nodiscard]] exstl::Result<void> emit_parameter_(std::size_t i,
+                                                      const UpdateCoefficients& c) override
+    {
         {
             const Tensor& g = grads_[i];
 
@@ -1194,39 +1209,20 @@ public:
                 const std::size_t big = m > n ? m : n;
                 const Scalar muon_scale = Scalar{0.2} * std::sqrt(static_cast<Scalar>(big));
                 r = dsl::compute_into(engine_,
-                                      dsl::leaf(params_[i]) +
-                                          dsl::leaf(*ortho_update) * dsl::rparam(-lr_ * muon_scale),
+                                      dsl::leaf(params_[i]) + dsl::leaf(*ortho_update) *
+                                                                  dsl::rparam(-c.lr * muon_scale),
                                       params_[i]);
                 EX_TRY_CHECK(r);
             }
             else
             {
                 // 非 2D 参数（bias 等）：标准 SGD 更新（目标传递：原地、单 dispatch）
-                r = dsl::compute_into(engine_,
-                                      dsl::leaf(params_[i]) + dsl::leaf(update) * dsl::rparam(-lr_),
-                                      params_[i]);
+                r = dsl::compute_into(
+                    engine_, dsl::leaf(params_[i]) + dsl::leaf(update) * dsl::rparam(-c.lr),
+                    params_[i]);
                 EX_TRY_CHECK(r);
             }
         }
-        return {};
-    }
-
-    // ── 断点状态（P1-2）：每参数 1 个动量缓冲（Newton-Schulz 的中间量不驻留）──
-    [[nodiscard]] exstl::Result<void> save_state(std::vector<Tensor>& out) const override
-    {
-        EX_TRY(r, check_ready_());
-        for (const auto& v : velocities_)
-            out.push_back(v);
-        return {};
-    }
-    [[nodiscard]] exstl::Result<void> load_state(std::span<const Tensor> in) override
-    {
-        EX_TRY(r, check_ready_());
-        if (in.size() != velocities_.size())
-            EX_FAIL("Muon 状态张量数不匹配：期望 " + std::to_string(velocities_.size()) +
-                    "（每参数 1 个动量缓冲），实际 " + std::to_string(in.size()));
-        for (std::size_t i = 0; i < in.size(); ++i)
-            EX_TRY_CHECK(restore_state_tensor_(velocities_[i], in[i], "momentum"));
         return {};
     }
 };
@@ -1254,16 +1250,17 @@ struct OptimizerMeta
     bool beta;
     std::uint8_t state_bufs;
     bool half_state;
+    OptimizerKind kind;   // 与更新配方（update_recipe.hpp）的枚举同一身份
 };
 
 inline constexpr OptimizerMeta kOptimizerTable[] = {
-    {"sgd", "SGD", false, 0, false},
-    {"sgd_momentum", "SGD + Momentum", false, 1, false},
-    {"adam", "Adam", true, 2, false},
-    {"adamw", "AdamW", true, 2, false},
-    {"adamwquant", "AdamW（量化状态）", true, 2, true},
-    {"adamwint8", "AdamW（int8 状态）", true, 2, true},
-    {"muon", "Muon", false, 1, false},
+    {"sgd", "SGD", false, 0, false, OptimizerKind::Sgd},
+    {"sgd_momentum", "SGD + Momentum", false, 1, false, OptimizerKind::SgdMomentum},
+    {"adam", "Adam", true, 2, false, OptimizerKind::Adam},
+    {"adamw", "AdamW", true, 2, false, OptimizerKind::AdamW},
+    {"adamwquant", "AdamW（量化状态）", true, 2, true, OptimizerKind::AdamWQuant},
+    {"adamwint8", "AdamW（int8 状态）", true, 2, true, OptimizerKind::AdamWInt8},
+    {"muon", "Muon", false, 1, false, OptimizerKind::Muon},
 };
 
 [[nodiscard]] constexpr std::span<const OptimizerMeta> optimizer_table() noexcept
@@ -1310,7 +1307,7 @@ create_optimizer(std::string_view name, ComputeEngine& engine, std::vector<Tenso
         opt = std::make_unique<SGD>(engine, std::move(params), std::move(grads), lr, precision);
     else if (name == "sgd_momentum")
         opt = std::make_unique<SGDWithMomentum>(engine, std::move(params), std::move(grads), lr,
-                                                0.9, precision);
+                                                beta1, precision);
     else if (name == "adam")
         opt = std::make_unique<Adam>(engine, std::move(params), std::move(grads), lr, beta1, beta2,
                                      1e-8, precision);

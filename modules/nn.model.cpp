@@ -11,6 +11,7 @@ module;
 #include <neuralnet.cpp/train_state.hpp>
 #include <neuralnet.cpp/training_session.hpp>
 #include <neuralnet.cpp/training_group_session.hpp>
+#include <neuralnet.cpp/plan_identity.hpp>
 export module nn.model;
 export import nn.core;
 export namespace nn {
@@ -21,6 +22,10 @@ export namespace nn {
     using nn::Model;
     using nn::ModelFrame;
     using nn::ModelProgram;
+    using nn::ModelRecorder;
+    using nn::LayerStructure;
+    using nn::ModelStructure;
+    using nn::ParameterSlotStructure;
     using nn::TrainingProgram;
     using nn::UpdateProgram;
     using nn::NamedTrainingStepOutput;
@@ -35,6 +40,11 @@ export namespace nn {
     using nn::TrainingStepOutput;
     using nn::TrainingStepReport;
     using nn::dataset_mismatch_reason;
+    using nn::describe_structure_mismatch;
+    using nn::layer_structure;
+    using nn::model_structure;
+    using nn::optimizer_spec_of;
+    using nn::capture_update_plan;
     using nn::load_any_model;
     using nn::load_model;
     using nn::load_text_file;

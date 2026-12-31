@@ -53,6 +53,7 @@ export namespace nn {
     using nn::RLTrainingPipeline;
     using nn::ReinforceObjective;
     using nn::RolloutSource;
+    using nn::CrossEntropyBatch;
     using nn::RunDriver;
     using nn::RunDriverConfig;
     using nn::RunHooks;

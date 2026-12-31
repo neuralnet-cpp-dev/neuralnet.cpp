@@ -369,13 +369,13 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
     if (cfg.checkpoint_every)
     {
         if (const auto* g = spec.as<nn::GptSpec>(); g && g->cla_group > 1)
-            EX_FAIL("CLA shared K/V is incompatible with gradient checkpointing");
+            EX_FAIL("CLA 共享 K/V 与梯度检查点互斥");
         if (const auto* g = spec.as<nn::GptSpec>(); g && !g->arch_layout.empty())
         {
             EX_TRY(layout, nn::parse_gpt_layout(g->arch_layout));
             for (const auto& layer : *layout)
                 if (layer.share_kv)
-                    EX_FAIL("CLA shared K/V is incompatible with gradient checkpointing");
+                    EX_FAIL("CLA 共享 K/V 与梯度检查点互斥");
         }
     }
     model.set_checkpoint_every(cfg.checkpoint_every);

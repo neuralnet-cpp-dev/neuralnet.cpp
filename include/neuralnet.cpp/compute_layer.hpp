@@ -34,6 +34,7 @@
 // L2 计算层（引擎化）— 各子文件已自带依赖 include，这里按拓扑序聚合。
 #include "compute_layer_base.hpp"
 #include "compute_layer_mlp.hpp"
+#include "compute_layer_expression.hpp"
 #include "compute_layer_embedding.hpp"
 #include "compute_layer_bitlinear.hpp"
 #include "compute_layer_conv.hpp"
