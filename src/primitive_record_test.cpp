@@ -1107,7 +1107,140 @@ void section_rejections4()
         "outer_col 行数不被 dk 整除");
 }
 
+// ── [11] 拒绝面收口：有状态效果 / 多结果 / 精度变更 ──────────────────────
+// 断言两点：录制必须失败，且理由带 `model capture:` 前缀（可 grep 的稳定拒绝面）。
+// 基类对这些入口给的是 no-op 或 1×1 占位，静默放过会让计划丢掉整段效果。
+template <class Body> void require_refusal(Body&& body, const std::string& what)
+{
+    exstl::Result<void> outcome = body();
+    if (outcome)
+    {
+        std::printf("[FAIL] %s：录制期未拒绝\n", what.c_str());
+        ++g_fail;
+        return;
+    }
+    const auto& text = outcome.error().message;
+    if (text.rfind("model capture:", 0) == 0)
+    {
+        std::printf("[ OK ] %s → %s\n", what.c_str(), text.c_str());
+        return;
+    }
+    std::printf("[FAIL] %s：拒绝理由没有 'model capture:' 前缀（%s）\n", what.c_str(),
+                text.c_str());
+    ++g_fail;
+}
+
+void section_refusals()
+{
+    std::puts("── [11] 拒绝面收口（offload / 回读 / 多结果 / 精度变更）");
+    auto buf = make_tensor(*g_host, 4, 4);
+    auto src = make_tensor(*g_host, 3, 4);
+    auto dst = make_tensor(*g_host, 3, 4);
+    require_refusal(
+        [&]() -> exstl::Result<void>
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            EX_TRY_CHECK(rec->create_offload_buffer(4096));
+            return exstl::Result<void>{};
+        },
+        "create_offload_buffer");
+    require_refusal(
+        [&]() -> exstl::Result<void>
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            EX_TRY_CHECK(rec->offload_save(buf, 0, src));
+            return exstl::Result<void>{};
+        },
+        "offload_save");
+    require_refusal(
+        [&]() -> exstl::Result<void>
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            EX_TRY_CHECK(rec->offload_restore(buf, 0, 3, 4));
+            return exstl::Result<void>{};
+        },
+        "offload_restore");
+    require_refusal(
+        [&]() -> exstl::Result<void>
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            EX_TRY_CHECK(rec->submit_scalar_readback(0, src));
+            return exstl::Result<void>{};
+        },
+        "submit_scalar_readback");
+    require_refusal(
+        [&]() -> exstl::Result<void>
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            // public 虚入口经基类引用调用：override 的可见性不影响虚分派。
+            nn::ComputeEngine& base = *rec;
+            EX_TRY_CHECK(base.copy_into(dst, src));
+            return exstl::Result<void>{};
+        },
+        "copy_into");
+    require_refusal(
+        [&]() -> exstl::Result<void>
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            nn::ComputeEngine& base = *rec;
+            EX_TRY_CHECK(base.cast_into(src, dst));
+            return exstl::Result<void>{};
+        },
+        "cast_into");
+    require_refusal(
+        [&]() -> exstl::Result<void>
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            EX_TRY_CHECK(rec->cast(src, nn::Precision::F16));
+            return exstl::Result<void>{};
+        },
+        "cast 跨精度");
+    require_refusal(
+        [&]() -> exstl::Result<void>
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            nn::ExprSpec spec;
+            EX_TRY_CHECK(rec->eval_expr_reduce_into(spec, {}, 3, 4, dst));
+            return exstl::Result<void>{};
+        },
+        "eval_expr_reduce_into");
+    require_refusal(
+        [&]() -> exstl::Result<void>
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            nn::ExprSpec spec;
+            nn::Tensor outs[] = {dst};
+            EX_TRY_CHECK(rec->eval_expr_multi_into(spec, {}, 3, 4, outs));
+            return exstl::Result<void>{};
+        },
+        "eval_expr_multi_into");
+}
+
+// ── [12] 分桶：合法维度命中，其余明确未匹配 ──────────────────────────────
+// 产品侧（TextTrainer）用同一份 `accepts_shape` 判据决定整步是否走计划：
+// 任一 micro-batch 未命中就整步回退顺序执行。这里锁定判据本身。
+// 「计划存在但资源忙」在本工程不存在：执行是同步的，没有在途计划，
+// 所以只区分「命中某个桶」与「未匹配任何桶」。
+void section_buckets(nn::ComputeEngine& host)
+{
+    std::puts("── [12] 分桶：批宽命中与未匹配");
+    auto factory = [](nn::ModelRecorder& rec) { return nn::build_mnist_mlp_model(rec); };
+    const auto wide = EX_UNWRAP(nn::TrainingProgram::capture(factory, 784, 4, 0));
+    const auto narrow = EX_UNWRAP(nn::TrainingProgram::capture(factory, 784, 2, 0));
+    const auto batch4 = make_tensor(host, 784, 4);
+    const auto batch3 = make_tensor(host, 784, 3);
+    const auto batch2 = make_tensor(host, 784, 2);
+    CHECK(wide.accepts_shape(batch4, 0), "宽桶命中 (784,4)");
+    CHECK(!wide.accepts_shape(batch3, 0), "宽桶不命中 (784,3)");
+    CHECK(narrow.accepts_shape(batch2, 0), "窄桶命中 (784,2)");
+    CHECK(!narrow.accepts_shape(batch4, 0), "窄桶不命中 (784,4)");
+    CHECK(!wide.accepts_shape(batch4, 1), "文档数不符 ⇒ 不命中");
+    CHECK(!wide.accepts_shape(batch3, 0) && !narrow.accepts_shape(batch3, 0),
+          "(784,3) 未匹配任何桶（调用方回退顺序执行）");
+}
+
 // ── [7] 诊断：直接原语 vs 前端表达式（不作通过判据）──────────────────────
+
 void report_expression_relation(nn::ComputeEngine& engine)
 {
     const auto a = make_tensor(engine, 5, 3, 0.5f, 0.011f);
@@ -1136,6 +1269,8 @@ int main(int argc, char** argv)
     section_rejections3();
     section_scan(*engine);
     section_rejections4();
+    section_refusals();
+    section_buckets(*g_host);
     report_expression_relation(*engine);
     if (g_fail != 0)
     {
