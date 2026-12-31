@@ -22,6 +22,7 @@ export namespace nn {
     using nn::Model;
     using nn::ModelFrame;
     using nn::ModelProgram;
+    using nn::ModelRecorder;
     using nn::LayerStructure;
     using nn::ModelStructure;
     using nn::ParameterSlotStructure;
