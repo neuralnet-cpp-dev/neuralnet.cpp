@@ -31,6 +31,15 @@
 #define NN_TEST_COUNTER g_fail
 #include "test_common.hpp"
 
+import nn.expr;
+import nn.engine;
+import nn.layer;
+import nn.loss;
+import nn.opt;
+import nn.model;
+import nn.train;
+import nn.domain;
+
 namespace
 {
 int g_fail = 0;

@@ -13,8 +13,6 @@
 #include <vector>
 #include <kvrec/kvrecord.hpp>
 
-import nn.kvrecord;
-import nn.engine;
 using kvrec::detail::append_u64;
 using kvrec::detail::append_u32;
 using kvrec::KeyValueRecord;
@@ -33,7 +31,6 @@ void expect(bool ok, const char* name)
     }
     else std::printf("  [ ok ] %s\n", name);
 }
-
 
 // ── 用例 1：v1 round-trip（含空记录）────────────────────────────────
 void test_v1_roundtrip()

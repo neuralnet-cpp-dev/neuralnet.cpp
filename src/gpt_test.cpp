@@ -21,6 +21,22 @@
 #include <string>
 #include <string_view>
 #include "test_common.hpp"
+// 聚合体必须在此（任何嵌套子用例的文本 include 之前）自带全域 import：
+// 本 wrapper 把多个子用例展平成一个 TU，子用例历史上的依赖面由公共头兜底，
+// 单看各自 import 列表推不出真实面（见 CMakeLists 的 nn_source_modules）。
+import nn.cli;
+import nn.core;
+import nn.dataset;
+import nn.domain;
+import nn.engine;
+import nn.expr;
+import nn.kvrecord;
+import nn.layer;
+import nn.loss;
+import nn.model;
+import nn.opt;
+import nn.tokenizer;
+import nn.train;
 #include <vector>
 
 #include "gpt_gradcheck.cpp"

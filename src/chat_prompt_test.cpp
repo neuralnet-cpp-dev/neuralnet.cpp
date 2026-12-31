@@ -36,20 +36,13 @@
 
 #ifndef _WIN32
 #include <sys/wait.h>   // WEXITSTATUS
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
-import nn.expr;
-import nn.kvrecord;
-import nn.layer;
-import nn.loss;
-import nn.model;
-import nn.opt;
-import nn.tokenizer;
-import nn.train;
 #endif
+import nn.tokenizer;
+import nn.expr;
+import nn.engine;
+import nn.layer;
+import nn.model;
+import nn.domain;
 
 namespace
 {

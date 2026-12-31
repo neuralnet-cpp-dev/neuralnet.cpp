@@ -35,19 +35,13 @@
 
 #define NN_TEST_COUNTER g_failures
 #include "test_common.hpp"
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
 import nn.expr;
-import nn.kvrecord;
+import nn.engine;
 import nn.layer;
 import nn.loss;
-import nn.model;
 import nn.opt;
-import nn.tokenizer;
-import nn.train;
+import nn.model;
+import nn.domain;
 using nn::trit_pack::words_per_row;
 using nn::i8_pack::at;
 using nn::trit_pack::latent_row_scale;
@@ -99,8 +93,6 @@ nn::ModelSpec ternary_spec()
     if (!f) return 0;
     return static_cast<std::uint64_t>(f.tellg());
 }
-
-
 
 void test_model_and_checkpoint_roles()
 {

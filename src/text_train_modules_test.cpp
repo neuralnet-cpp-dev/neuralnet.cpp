@@ -33,19 +33,15 @@
 
 #define NN_TEST_COUNTER g_fail
 #include "test_common.hpp"
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
 import nn.expr;
-import nn.kvrecord;
+import nn.engine;
 import nn.layer;
 import nn.loss;
-import nn.model;
 import nn.opt;
-import nn.tokenizer;
+import nn.model;
 import nn.train;
+import nn.domain;
+import nn.cli;
 using nn::cli::TextTrainCheckpointLog;
 using nn::cli::is_forbidden_resume_flag;
 using nn::cli::save_text_train_model;

@@ -24,6 +24,10 @@
 #include <utility>
 #include <vector>
 
+import nn.expr;
+import nn.engine;
+import nn.loss;
+
 namespace
 {
 int g_fail = 0;

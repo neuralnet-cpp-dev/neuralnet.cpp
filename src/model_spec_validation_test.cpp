@@ -21,19 +21,11 @@
 #include <vector>
 #include <exstl/errors.hpp>
 #include <kvrec/kvrecord.hpp>
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
 import nn.expr;
-import nn.kvrecord;
+import nn.engine;
 import nn.layer;
-import nn.loss;
 import nn.model;
-import nn.opt;
-import nn.tokenizer;
-import nn.train;
+import nn.domain;
 using nn::detail::read_matrix_v5;
 using nn::detail::spec_from_kv;
 using nn::detail::spec_to_kv;
@@ -47,8 +39,6 @@ using nn::NormPlace;
 using nn::NormType;
 using nn::PosEncodingType;
 using nn::TransformerSpec;
-
-
 
 namespace
 {

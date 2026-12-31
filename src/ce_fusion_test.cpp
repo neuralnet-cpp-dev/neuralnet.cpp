@@ -25,19 +25,10 @@
 
 #include "test_common.hpp"
 #include <exstl/errors.hpp>
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
 import nn.expr;
-import nn.kvrecord;
+import nn.engine;
 import nn.layer;
 import nn.loss;
-import nn.model;
-import nn.opt;
-import nn.tokenizer;
-import nn.train;
 using nn::dsl::row;
 using nn::dsl::col_broadcast;
 using nn::dsl::col_reduce_sum;
@@ -47,7 +38,6 @@ using nn::dsl::leaf;
 using nn::dsl::rparam;
 using nn::dsl::rsqrt;
 using nn::Scalar;
-
 
 int g_fail = 0;
 

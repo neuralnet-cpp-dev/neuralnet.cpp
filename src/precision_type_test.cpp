@@ -18,19 +18,7 @@
 
 #define NN_TEST_COUNTER g_failures
 #include "test_common.hpp"
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
 import nn.expr;
-import nn.kvrecord;
-import nn.layer;
-import nn.loss;
-import nn.model;
-import nn.opt;
-import nn.tokenizer;
-import nn.train;
 using nn::detail::float_to_half_bits;
 using nn::detail::half_bits_to_float;
 
@@ -38,7 +26,6 @@ namespace
 {
 
 int g_failures = 0;
-
 
 // f16 位型 → f32（测试内独立引用实现，不复用被测代码）
 float ref_half_to_float(std::uint16_t h)

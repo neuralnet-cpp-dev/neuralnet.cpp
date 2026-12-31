@@ -470,6 +470,75 @@ add_library(neuralnet::nn ALIAS neuralnet_cpp)
 # （35 号 D8）：消费方经 `-fmodule-file` 从 BMI 取声明，不必重复 parse；
 # 因此这里没有 PCH 目标属性，也没有 REUSE_FROM 或共享头目标。
 
+# ── 按目标派生域模块集合（隔离性，2026-12 构建性能整改）───────────────────
+# **唯一真源 = 源文件里的 `import nn.<域>;`**。旧口径是每个可执行目标一律
+# `nn_use_modules(<target> ${NN_ALL_MODULES})` —— 结果 build.ninja 里**每一条**
+# 编译边都把 13 个 PCM 全部列为真实依赖（不是 order-only），隔离性归零：
+# 改任何一个域头 → 相关 PCM 重建 → 全部消费方 TU 失效 → 全部 exe 重链。
+# 现在按目标实际 import 的域挂依赖，改 tokenizer 不再惊动 layer/模型侧。
+# 递归沿**同目录的引号 include**（.cpp / .hpp / .h）走，深度上限 8、带 visited
+# 去重：聚合型测试 wrapper 用 `#include "x.cpp"` 展平子用例（实测深度恰为 1），
+# 测试 fixture 头（test_common*.hpp）自带 import，两者都必须计入。
+# 找不到 import（异常形态）时保守回退到全域：宁可慢，也不能漏 PCM 依赖导致
+# 消费方拿到旧实例化。
+function(nn_source_modules out)
+    set(_mods "")
+    set(_queue "")
+    foreach(_src IN LISTS ARGN)
+        get_filename_component(_abs "${_src}" ABSOLUTE
+            BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+        list(APPEND _queue "${_abs}")
+    endforeach()
+    set(_visited "")
+    set(_is_wrapper FALSE)
+    list(LENGTH _queue _ql)
+    set(_depth 0)
+    while(_ql GREATER 0 AND _depth LESS 8)
+        set(_next "")
+        foreach(_f IN LISTS _queue)
+            if(_f IN_LIST _visited)
+                continue()
+            endif()
+            if(NOT EXISTS "${_f}")
+                continue()
+            endif()
+            list(APPEND _visited "${_f}")
+            file(READ "${_f}" _t)
+            string(REGEX MATCHALL "import[ \t]+nn\\.[A-Za-z0-9_]+" _found "${_t}")
+            foreach(_m IN LISTS _found)
+                string(REGEX REPLACE "import[ \t]+nn\\." "" _name "${_m}")
+                list(APPEND _mods "${_name}")
+            endforeach()
+            get_filename_component(_dir "${_f}" DIRECTORY)
+            string(REGEX MATCHALL "#include[ \t]+\"[A-Za-z0-9_./+-]+\\.(cpp|hpp|h)\"" _incs "${_t}")
+            foreach(_inc IN LISTS _incs)
+                string(REGEX REPLACE "^#include[ \t]+\"" "" _n "${_inc}")
+                string(REGEX REPLACE "\"$" "" _n "${_n}")
+                if(_n MATCHES "\\.cpp$")
+                    set(_is_wrapper TRUE)
+                endif()
+                if(EXISTS "${_dir}/${_n}")
+                    list(APPEND _next "${_dir}/${_n}")
+                endif()
+            endforeach()
+        endforeach()
+        set(_queue "${_next}")
+        list(LENGTH _queue _ql)
+        math(EXPR _depth "${_depth} + 1")
+    endwhile()
+    # 聚合型 wrapper（`#include "子用例.cpp"` 展平）：显式回退全域。这类目标的子
+    # 用例在历史上隐式依赖「公共头 import 全部 13 域」兜底，单看它们各自的 import
+    # 列表推不出真实依赖面（实测 expr_cpu_test 因此缺 nn.cli/nn.train 的 dsl 导出）。
+    # 与下面"找不到 import"同一口径：宁可慢，不能少依赖。
+    if(_is_wrapper OR NOT _mods)
+        set(_mods ${NN_ALL_MODULES})
+    endif()
+    if(_mods)
+        list(REMOVE_DUPLICATES _mods)
+    endif()
+    set(${out} "${_mods}" PARENT_SCOPE)
+endfunction()
+
 # ── 便捷函数：统一添加可执行目标 ────────────────────────────────────────
 function(nn_add_executable name)
     add_executable(${name} ${ARGN})
@@ -480,11 +549,10 @@ function(nn_add_executable name)
     # 测试程序）。
     list(APPEND NN_EXECUTABLE_TARGETS ${name})
     set(NN_EXECUTABLE_TARGETS ${NN_EXECUTABLE_TARGETS} PARENT_SCOPE)
-    # P5/D8（35 号）：单点接线——全部可执行目标自动挂全部域模块
-    #（-fmodule-file 链）。同 TU 混用（import + 文本 include 同头）已实测
-    # 合法（thin 模块全局实体）。
-    if(DEFINED NN_ALL_MODULES)
-        nn_use_modules(${name} ${NN_ALL_MODULES})
+    # 单点接线：只挂该目标源文件真正 import 的域模块（见 nn_source_modules）。
+    nn_source_modules(_nn_mods ${ARGN})
+    if(_nn_mods)
+        nn_use_modules(${name} ${_nn_mods})
     endif()
 endfunction()
 

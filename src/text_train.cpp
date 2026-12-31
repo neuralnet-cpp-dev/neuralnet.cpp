@@ -38,19 +38,14 @@
 #include <vector>
 
 #include <exstl/error_macros.hpp>
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
 import nn.expr;
-import nn.kvrecord;
+import nn.engine;
 import nn.layer;
-import nn.loss;
-import nn.model;
 import nn.opt;
-import nn.tokenizer;
+import nn.model;
 import nn.train;
+import nn.domain;
+import nn.cli;
 using nn::cli::EngineConfig;
 using nn::cli::ResumeStateAdoption;
 using nn::cli::TextTrainMemProbe;
@@ -348,7 +343,6 @@ void print_train_banner(const nn::Tokenizer& tokenizer, const TrainConfig& cfg,
     if (auto* g = spec.as<nn::GptSpec>())
         g->weight_quant = (cfg.precision.param == nn::Precision::T1_58) ? nn::WeightQuant::T1_58
                                                                         : nn::WeightQuant::None;
-
 
     // ── 断点恢复（--resume / --resume-epoch / --resume-step）──────────────
     // 角色门禁 / 按文件规格重建模型 / 载入参数都在 recovery 模块里；

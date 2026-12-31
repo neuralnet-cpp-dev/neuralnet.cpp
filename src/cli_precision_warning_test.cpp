@@ -28,21 +28,9 @@
 
 #ifndef _WIN32
 #include <sys/wait.h>   // WEXITSTATUS
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
-import nn.expr;
-import nn.kvrecord;
-import nn.layer;
-import nn.loss;
-import nn.model;
-import nn.opt;
-import nn.tokenizer;
-import nn.train;
-using nn::cli::dangerous_precision_warning;
 #endif
+import nn.expr;
+import nn.cli;
 
 int g_fail = 0;
 

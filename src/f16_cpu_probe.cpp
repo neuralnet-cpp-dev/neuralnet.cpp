@@ -10,20 +10,12 @@
 #include <cstdlib>
 #include <random>
 #include <string>
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
 import nn.expr;
-import nn.kvrecord;
+import nn.engine;
 import nn.layer;
 import nn.loss;
-import nn.model;
 import nn.opt;
-import nn.tokenizer;
-import nn.train;
-
+import nn.domain;
 
 namespace
 {

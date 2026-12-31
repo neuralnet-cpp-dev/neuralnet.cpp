@@ -6,6 +6,14 @@
 #include <string>
 #include <string_view>
 
+import nn.expr;
+import nn.engine;
+import nn.layer;
+import nn.loss;
+import nn.opt;
+import nn.model;
+import nn.domain;
+
 int main(int argc, char** argv)
 {
     bool gpu = false, adamw = false, clip = false, accumulate = false;

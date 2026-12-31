@@ -40,6 +40,13 @@
 #include <exstl/error_macros.hpp>
 #include "test_common.hpp"
 
+import nn.expr;
+import nn.engine;
+import nn.layer;
+import nn.loss;
+import nn.model;
+import nn.train;
+
 static int g_fail = 0;
 
 namespace

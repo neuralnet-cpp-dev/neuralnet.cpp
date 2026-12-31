@@ -29,26 +29,16 @@
 #include <vector>
 
 #include <exstl/error_macros.hpp>
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
 import nn.expr;
-import nn.kvrecord;
 import nn.layer;
-import nn.loss;
 import nn.model;
-import nn.opt;
-import nn.tokenizer;
-import nn.train;
+import nn.cli;
 using nn::cli::Help;
 using nn::ComputeEngine;
 using nn::Matrix;
 using nn::Model;
 using nn::Scalar;
 using nn::Tensor;
-
 
 namespace
 {
@@ -927,7 +917,6 @@ void print_help(const char* prog)
     help.text("matmul_q_i8 (三值权重×int8 激活，W1.58A8) matmul_dsl (融合路径 dsl::matmul)");
     help.text("scan_prefix scan_suffix (RLA/RAPT 状态扫描；尺寸: --batch/--heads/--dk/--seq)");
 }
-
 
 size_t parse_size(const char* val)
 {

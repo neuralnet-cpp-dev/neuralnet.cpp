@@ -19,19 +19,7 @@
 int g_fail = 0;
 
 #include "test_common.hpp"   // 子进程夹具：child_cmd/run_child/normalize_system_rc/read_file_contents
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
 import nn.expr;
-import nn.kvrecord;
-import nn.layer;
-import nn.loss;
-import nn.model;
-import nn.opt;
-import nn.tokenizer;
-import nn.train;
 
 namespace
 {

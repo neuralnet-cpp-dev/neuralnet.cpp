@@ -21,19 +21,13 @@
 #include <random>
 #include <string>
 #include <vector>
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
 import nn.expr;
-import nn.kvrecord;
-import nn.layer;
+import nn.engine;
 import nn.loss;
-import nn.model;
 import nn.opt;
-import nn.tokenizer;
-import nn.train;
+import nn.model;
+import nn.domain;
+import nn.cli;
 using nn::dsl::compute_into;
 using nn::dsl::leaf;
 using nn::cli::parse_gpu_option;
@@ -41,7 +35,6 @@ using nn::dsl::rparam;
 using nn::Matrix;
 using nn::Precision;
 using nn::Scalar;
-
 
 namespace
 {

@@ -19,19 +19,12 @@
 
 #define NN_TEST_COUNTER g_failures
 #include "test_common.hpp"
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
 import nn.expr;
-import nn.kvrecord;
-import nn.layer;
+import nn.engine;
 import nn.loss;
-import nn.model;
 import nn.opt;
-import nn.tokenizer;
-import nn.train;
+import nn.model;
+import nn.domain;
 using nn::dsl::compute;
 using nn::dsl::exp;
 using nn::dsl::leaf;
@@ -41,7 +34,6 @@ namespace
 {
 
 int g_failures = 0;
-
 
 #define CHECK_NEAR(a, b, tol, msg)                                                                 \
     do                                                                                             \

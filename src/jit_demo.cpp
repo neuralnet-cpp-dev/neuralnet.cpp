@@ -19,24 +19,12 @@
 #include <sstream>
 #include <kvrec/kvrecord.hpp>
 
-import nn.cli;
-import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
 import nn.expr;
-import nn.kvrecord;
-import nn.layer;
-import nn.loss;
-import nn.model;
-import nn.opt;
-import nn.tokenizer;
-import nn.train;
+import nn.engine;
 using nn::dsl::compute;
 using nn::fused::kernel_cache_path;
 using nn::dsl::leaf;
 using nn::Scalar;
-
 
 [[maybe_unused]] static double ms(std::chrono::steady_clock::time_point a,
                                   std::chrono::steady_clock::time_point b)
@@ -57,7 +45,6 @@ int main()
         return 77;
     }
     std::printf("GPU: %s\n\n", gpu->describe().device.c_str());
-
 
     // 演示干净起点：清空缓存文件（验证"空缓存 → JIT → 落盘"全过程）
     const std::string cpath = nn::fused::kernel_cache_path();

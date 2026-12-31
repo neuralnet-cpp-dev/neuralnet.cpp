@@ -39,19 +39,23 @@
 #ifndef _WIN32
 #include <sys/wait.h>   // WIFEXITED/WEXITSTATUS（normalize_system_rc）
 #endif
-import nn.cli;
+// ── 模块导入：**只取本头真正用到的域**（隔离性，2026-12 构建性能整改）──────
+// 本头被 86 个测试 TU 包含，它的 import 会成为每条测试编译边的 PCM 依赖。原先这里
+// 通用地 import 全部 13 个域 → nn.model / nn.cli / nn.train 的头闭包（含全部
+// compute_layer*.hpp）挂在每条边上，改任何一个层头都要重编**全部**测试、重链**全部**
+// exe。现在只留本头实际使用的类型来源：
+//   nn::Scalar / nn::Precision → nn.core
+//   nn::Matrix / nn::MatrixT / nn::ComputeEngine / nn::Tensor → nn.expr
+// ⚠ 两条纪律：
+//   1. 在此新增对 nn::Layer / nn::Model / nn::TextTrainer 等的使用时，必须把对应域
+//      加进来（否则编译期即报未声明标识符）；
+//   2. **不要**在本头之后再文本 include 别的库头——import 之后的文本 include 会让
+//      MSVC STL 实体重复定义（见 attn_test.cpp 的 prelude 注释）；需要 model 侧
+//      fixture 就用模板（见下方 snapshot_params）而不是新增头。
+// ⚠ 各测试 TU **必须自带 import 块**：不要再依赖本头兜底（曾有一批 TU 把 import
+//   关在 `#ifndef _WIN32` 里、Windows 上完全靠本头，2026-12 已一并修正）。
 import nn.core;
-import nn.dataset;
-import nn.domain;
-import nn.engine;
 import nn.expr;
-import nn.kvrecord;
-import nn.layer;
-import nn.loss;
-import nn.model;
-import nn.opt;
-import nn.tokenizer;
-import nn.train;
 
 
 // ── 失败断言宏 ─────────────────────────────────────────────────────────────
@@ -294,9 +298,13 @@ inline bool matrices_close(const std::vector<nn::Matrix>& a, const std::vector<n
 }
 
 // ── 参数快照 / L1 位移（训练冒烟"参数确实移动"类断言共用）──────────────────
+// snapshot_params **写成模板**、不具名 nn::Model：本头只 import core/expr，nn.model
+// 的层头闭包不能挂到每条测试编译边上（隔离性）。实参类型由调用方 TU 提供——用到它的
+// 测试本来就自己 import nn.model。
 // 快照 = parameters() 顺序展平为宿主 f32 数组；I/O 失败属测试环境错误 → 终止
 //（EX_ASSERT_ALWAYS：Release 下同样终止，避免随后解引用 UB）。
-inline std::vector<nn::Scalar> snapshot_params(nn::ComputeEngine& eng, nn::Model& model)
+template <class ModelT>
+inline std::vector<nn::Scalar> snapshot_params(nn::ComputeEngine& eng, ModelT& model)
 {
     std::vector<nn::Scalar> out;
     for (auto& t : model.parameters())

@@ -246,9 +246,22 @@ src/ 全量 import 化。动机与实测结论见 `research/modules-import-nn/RE
 - **构建**：显式 BMI 自定义命令（`clang++ --precompile`，`-fmodule-file` 逐依赖传入）+
   INTERFACE 目标 `nn_mod_<域>` 传播标志（`nn_add_module`）。`CMAKE_CXX_SCAN_FOR_MODULES`
   保持 `OFF`——只有模块单元参与，其余 TU 零扫描。
-- **消费方接入**：`nn_add_executable` 单点接线（P5/D8）——全部可执行目标自动
-  `nn_use_modules(<目标> ${NN_ALL_MODULES})`：链接模块 INTERFACE + **`OBJECT_DEPENDS` 把
-  BMI 挂进每个源文件编译边**（真实依赖，见 §8 第 4 条）+ 绕开 ccache launcher。
+- **消费方接入**：`nn_add_executable` 单点接线——**按目标派生域模块集合**
+  （`nn_source_modules`，2026-12 整改）：扫描该目标的源文件（含 `#include` 的 `.cpp`/`.hpp`
+  与其中的聚合型 `#include "子用例.cpp"`）取出 `import nn.<域>;`，只把这些域经
+  `nn_use_modules` 挂上去——链接模块 INTERFACE + **`OBJECT_DEPENDS` 把 BMI 挂进该目标
+  每个源文件的编译边**（真实依赖，见 §8 第 4 条）+ 绕开 ccache launcher。
+  **唯一真源 = 源文件里的 import 块**，CMake 侧不另列表（无漂移）。聚合型 wrapper
+  （`#include "子用例.cpp"` 展平）显式回退全域——子用例历史上的依赖面由公共头兜底，
+  单看各自 import 列表推不出真实面。
+  > 为什么必须按目标派生：旧口径是每个目标一律 `nn_use_modules(<目标> ${NN_ALL_MODULES})`，
+  > 结果 `build.ninja` 里**全部 91 条编译边都真实依赖全部 13 个 PCM**，隔离性归零 ——
+  > 改任意一个域头 = 全部测试重编 + 全部 exe 重链（"改公共头 ≈35 min" 的主因）。
+  > 改后同样的 91 条边上：依赖全部 13 个 PCM 的只剩 11 条（聚合型 wrapper），
+  > `nn.tokenizer` 19 / `nn.dataset` 15 / `nn.opt` 31 / `nn.layer` 53 / `nn.model` 82。
+  > 配套纪律：**每个 TU 自带 import 块**，不要依赖公共测试头兜底（曾有 2 个测试把
+  > `import` 关在 `#ifndef _WIN32` 里、4 个完全没有 import 块，Windows 上恰好被
+  > 公共头 `import` 全部 13 域掩盖；公共头现在只 import `nn.core`+`nn.expr`）。
   残留 `#include <neuralnet.cpp/…>` 由 configure 期 `nn-gate` 门禁拦截（P6-2）。
 - **硬约束**：宏（`EX_TRY` / `EX_UNWRAP` 等）不可导出 → 消费方显式 include **宏岛头**
   `exstl/error_macros.hpp`（P2/D3 拆出，`exstl/errors.hpp`/`exstl/assert.hpp` 经它提供宏）；
