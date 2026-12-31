@@ -282,31 +282,33 @@ void section_rounding_order(nn::ComputeEngine& eng, nn::Precision prec, const ch
 {
     std::printf("── [%s] 旧值次序与舍入点\n", tag);
     {
-        // 1e8 的 f32 ulp = 8（1e7 的 ulp = 1，吞不掉 +1），所以两个 +1 都被吞。
+        // 判别力来自"次序真的改变位型"：1e8 的 ulp = 8，4 是它的半个 ulp。
+        // 旧值先入：(1e8+4) 回到 1e8（半 ulp 舍到偶数），三次都是 → 1e8。
+        // 旧值后置：先攒 12 再一次性加 → 1e8+16。两者差一个 ulp，可逐位区分。
         const float base = round_to(prec, 1.0e8f);
-        const std::vector<float> grad{1.0f, 1.0f, -base};
+        const std::vector<float> grad{4.0f, 4.0f, 4.0f};
         const auto want = ordered_ref(1, 1, {base}, {0.0f, 0.0f, 0.0f}, grad, prec);
-        CHECK(want[0] == 0.0f, "参考自检：旧值先入 → 1e8+1+1-1e8 = 0（两个 1 都被吞）");
+        CHECK(want[0] == base, "参考自检：旧值先入 → 1e8+4+4+4 = 1e8（半 ulp 舍到偶数）");
         auto idx_t = upload_vec(eng, 3, 1, {0.0f, 0.0f, 0.0f});
         auto grad_t = upload_vec(eng, 3, 1, grad, prec);
         auto dst = upload_vec(eng, 1, 1, {base}, prec);
         auto r = eng.scatter_add_rows(dst, idx_t, grad_t);
         EX_ASSERT_ALWAYS(r, "scatter_add_rows failed");
         require_bits(download(eng, dst), [&] { nn::Matrix m(1, 1); m.span()[0] = want[0]; return m; }(),
-                     std::string(tag) + " 旧值先入（1e8+1+1-1e8）");
+                     std::string(tag) + " 旧值先入（1e8+4+4+4）");
     }
     {
         const float base = round_to(prec, 1.0e8f);
-        const std::vector<float> grad{base, 1.0f, 1.0f, -base, 1.0f};
+        const std::vector<float> grad{base, 4.0f, 4.0f, -base, 4.0f};
         const auto want = ordered_ref(1, 1, {0.0f}, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, grad, prec);
-        CHECK(want[0] == 1.0f, "参考自检：升序逐条累加 → 1（重结合会给出别的值）");
+        CHECK(want[0] == 4.0f, "参考自检：升序逐条累加 → 4（成对求和/逆序会给出别的值）");
         auto idx_t = upload_vec(eng, 5, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
         auto grad_t = upload_vec(eng, 5, 1, grad, prec);
         auto dst = upload_vec(eng, 1, 1, {0.0f}, prec);
         auto r = eng.scatter_add_rows(dst, idx_t, grad_t);
         EX_ASSERT_ALWAYS(r, "scatter_add_rows failed");
         require_bits(download(eng, dst), [&] { nn::Matrix m(1, 1); m.span()[0] = want[0]; return m; }(),
-                     std::string(tag) + " 升序累加（1e8+1+1-1e8+1）");
+                     std::string(tag) + " 升序累加（1e8+4+4-1e8+4）");
     }
 }
 
