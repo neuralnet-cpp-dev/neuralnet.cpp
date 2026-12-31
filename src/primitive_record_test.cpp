@@ -711,6 +711,402 @@ void section_rejections3()
         "col2im 输入不是 (C*k*k, B*OH*OW)");
 }
 
+// ── [9] 扫描族：独立串行参考（宿主标量，零引擎调用）──────────────────────
+// 扫描原语的运行态是逐位置的累积，累加序属于数学定义：参考按引擎声明的
+// 行块布局与 (i,j) 升序逐项累加，不使用任何引擎入口。
+void scan_prefix_ref(std::span<const float> K, std::span<const float> V, std::span<const float> P,
+                     std::span<const float> R, std::span<const float> A0, std::span<const float> B0,
+                     bool has_state, std::size_t dk, std::size_t heads, bool causal,
+                     std::span<const float> bnd, bool has_bnd, std::size_t seq, std::size_t rows,
+                     std::span<float> out)
+{
+    const std::size_t BH = rows / dk;
+    std::vector<float> A(dk * dk), B(dk * dk), qv(dk), kv(dk), vv(dk), num(dk), Aq(dk);
+    for (std::size_t bh = 0; bh < BH; ++bh)
+    {
+        const std::size_t r0 = bh * dk, h = bh % heads, batch = bh / heads;
+        std::fill(A.begin(), A.end(), 0.f);
+        std::fill(B.begin(), B.end(), 0.f);
+        if (has_state)
+            for (std::size_t a = 0; a < dk; ++a)
+                for (std::size_t j = 0; j < dk; ++j)
+                {
+                    A[a * dk + j] = A0[(h * dk + a) * dk + j];
+                    B[a * dk + j] = B0[(h * dk + a) * dk + j];
+                }
+        if (!causal)
+            for (std::size_t t = 0; t < seq; ++t)
+                for (std::size_t i = 0; i < dk; ++i)
+                    for (std::size_t j = 0; j < dk; ++j)
+                    {
+                        A[i * dk + j] += K[(r0 + i) * seq + t] * K[(r0 + j) * seq + t];
+                        B[i * dk + j] += V[(r0 + i) * seq + t] * K[(r0 + j) * seq + t];
+                    }
+        for (std::size_t t = 0; t < seq; ++t)
+        {
+            for (std::size_t j = 0; j < dk; ++j)
+            {
+                qv[j] = P[(r0 + j) * seq + t];
+                kv[j] = K[(r0 + j) * seq + t];
+                vv[j] = V[(r0 + j) * seq + t];
+            }
+            if (causal)
+            {
+                if (has_bnd && bnd[batch * seq + t] != 0.f)
+                {
+                    std::fill(A.begin(), A.end(), 0.f);
+                    std::fill(B.begin(), B.end(), 0.f);
+                }
+                for (std::size_t i = 0; i < dk; ++i)
+                    for (std::size_t j = 0; j < dk; ++j)
+                    {
+                        A[i * dk + j] += kv[i] * kv[j];
+                        B[i * dk + j] += vv[i] * kv[j];
+                    }
+            }
+            for (std::size_t i = 0; i < dk; ++i)
+            {
+                float a1 = 0.f, a2 = 0.f;
+                for (std::size_t j = 0; j < dk; ++j)
+                {
+                    a1 += B[i * dk + j] * qv[j];
+                    a2 += A[i * dk + j] * qv[j];
+                }
+                num[i] = a1;
+                Aq[i] = a2;
+            }
+            float s = 0.f;
+            for (std::size_t j = 0; j < dk; ++j)
+                s += qv[j] * Aq[j];
+            for (std::size_t i = 0; i < dk; ++i)
+            {
+                out[(r0 + i) * seq + t] = num[i];
+                out[(rows + r0 + i) * seq + t] = Aq[i];
+                out[(3 * rows + r0 + i) * seq + t] = s;
+            }
+            for (std::size_t j = 0; j < dk; ++j)
+            {
+                float acc = 0.f;
+                for (std::size_t i = 0; i < dk; ++i)
+                    acc += B[i * dk + j] * R[(r0 + i) * seq + t];
+                out[(2 * rows + r0 + j) * seq + t] = acc;
+            }
+            float r = 0.f;
+            for (std::size_t j = 0; j < dk; ++j)
+                r += R[(r0 + j) * seq + t] * num[j];
+            for (std::size_t i = 0; i < dk; ++i)
+                out[(4 * rows + r0 + i) * seq + t] = r;
+        }
+    }
+}
+
+void scan_suffix_ref(std::span<const float> D, std::span<const float> X, std::span<const float> Y,
+                     std::size_t dk, std::size_t heads, bool causal, std::span<const float> bnd,
+                     bool has_bnd, std::size_t seq, std::size_t rows, std::span<float> out)
+{
+    const std::size_t BH = rows / dk;
+    std::vector<float> S(dk * dk), xv(dk), yv(dk);
+    for (std::size_t bh = 0; bh < BH; ++bh)
+    {
+        const std::size_t r0 = bh * dk, dbase = bh * dk * dk, batch = bh / heads;
+        std::fill(S.begin(), S.end(), 0.f);
+        for (std::size_t i = seq; i-- > 0;)
+        {
+            if (causal)
+            {
+                if (i + 1 < seq && has_bnd && bnd[batch * seq + i + 1] != 0.f)
+                    std::fill(S.begin(), S.end(), 0.f);
+                for (std::size_t k = 0; k < dk * dk; ++k)
+                    S[k] += D[(dbase + k) * seq + i];
+            }
+            else
+            {
+                for (std::size_t k = 0; k < dk * dk; ++k)
+                    S[k] = D[(dbase + k) * seq + i];
+            }
+            for (std::size_t j = 0; j < dk; ++j)
+            {
+                xv[j] = X[(r0 + j) * seq + i];
+                yv[j] = Y[(r0 + j) * seq + i];
+            }
+            for (std::size_t r = 0; r < dk; ++r)
+            {
+                float sx = 0.f, sy = 0.f;
+                for (std::size_t c = 0; c < dk; ++c)
+                {
+                    sx += S[r * dk + c] * xv[c];
+                    sy += S[r * dk + c] * yv[c];
+                }
+                out[(r0 + r) * seq + i] = sx;
+                out[(rows + r0 + r) * seq + i] = sy;
+            }
+            for (std::size_t c = 0; c < dk; ++c)
+            {
+                float syt = 0.f;
+                for (std::size_t r = 0; r < dk; ++r)
+                    syt += S[r * dk + c] * yv[r];
+                out[(2 * rows + r0 + c) * seq + i] = syt;
+            }
+        }
+    }
+}
+
+void outer_col_ref(std::span<const float> P, std::span<const float> R, std::span<const float> S,
+                   std::size_t dk, bool has_scale, std::size_t seq, std::size_t rows,
+                   std::span<float> out)
+{
+    for (std::size_t bh = 0; bh < rows / dk; ++bh)
+    {
+        const std::size_t r0 = bh * dk, obase = bh * dk * dk;
+        for (std::size_t t = 0; t < seq; ++t)
+        {
+            const float sv = has_scale ? S[r0 * seq + t] : 1.f;
+            for (std::size_t a = 0; a < dk; ++a)
+                for (std::size_t b = 0; b < dk; ++b)
+                {
+                    const float v = P[(r0 + a) * seq + t] * R[(r0 + b) * seq + t];
+                    out[(obase + a * dk + b) * seq + t] = has_scale ? v * sv : v;
+                }
+        }
+    }
+}
+
+// 与宿主参考比较：容差 1e-6 相对。理由（测量前声明）：参考是标量串行累加，
+// 引擎实现（尤其 GPU shader）的归约可能用不同顺序；计划重放则必须逐位——那是
+// 「同一入口」的构造保证，另由 require_bits 覆盖。
+void require_near_values(nn::ComputeEngine& engine, const nn::Tensor& got,
+                         std::span<const float> want, const std::string& what)
+{
+    const auto m = download(engine, got);
+    const auto s = m.span();
+    if (s.size() != want.size())
+    {
+        std::printf("[FAIL] %s：元素数不同（%zu vs %zu）\n", what.c_str(), s.size(), want.size());
+        ++g_fail;
+        return;
+    }
+    double max_rel = 0.0;
+    for (std::size_t i = 0; i < s.size(); ++i)
+    {
+        const double d = std::fabs(static_cast<double>(s[i]) - want[i]);
+        max_rel = std::max(max_rel, d / (1.0 + std::fabs(want[i])));
+    }
+    if (max_rel <= 1e-6)
+    {
+        std::printf("[ OK ] %s（max_rel %.3g）\n", what.c_str(), max_rel);
+        return;
+    }
+    std::printf("[FAIL] %s：max_rel %.3g 超出 1e-6\n", what.c_str(), max_rel);
+    ++g_fail;
+}
+
+void section_scan(nn::ComputeEngine& engine)
+{
+    std::puts("── [9] scan_prefix / scan_suffix / outer_col");
+    // dk=3、heads=2、batch=2 ⇒ 12 行；seq=5 与 7 两种尾长。
+    constexpr std::size_t dk = 3, heads = 2, batch = 2;
+    const std::size_t rows = batch * heads * dk;
+    for (const std::size_t seq : {std::size_t{5}, std::size_t{7}})
+    {
+        const auto K = make_witness(engine, rows, seq, 0.2f, 0.011f);
+        const auto V = make_witness(engine, rows, seq, -0.4f, 0.007f);
+        const auto Pv = make_witness(engine, rows, seq, 0.3f, -0.005f);
+        const auto Rv = make_witness(engine, rows, seq, 0.6f, 0.003f);
+        const auto A0 = make_witness(engine, heads * dk, dk, 0.1f, 0.02f);
+        const auto B0 = make_witness(engine, heads * dk, dk, -0.2f, 0.015f);
+        // 文档边界：每个 batch 的 t=2 处开始新文档（batch-major 列序）。
+        std::vector<float> bnd(batch * seq, 0.f);
+        for (std::size_t b = 0; b < batch; ++b)
+            bnd[b * seq + 2] = 1.f;
+        auto Bnd = make_witness(engine, 1, batch * seq, 0.f, 0.f);
+        // 见证落在 g_host 上、绑定落在真引擎上：写入必须走各自的引擎。
+        if (auto w = g_host->write(Bnd.host, std::span<const float>(bnd)); !w)
+        {
+            std::puts("[FAIL] 写 boundary 见证失败");
+            ++g_fail;
+        }
+        if (auto w = engine.write(Bnd.live, std::span<const float>(bnd)); !w)
+        {
+            std::puts("[FAIL] 写 boundary 绑定失败");
+            ++g_fail;
+        }
+
+        const auto host_K = read_back(engine, K.live);
+        const auto host_V = read_back(engine, V.live);
+        const auto host_P = read_back(engine, Pv.live);
+        const auto host_R = read_back(engine, Rv.live);
+        const auto host_A0 = read_back(engine, A0.live);
+        const auto host_B0 = read_back(engine, B0.live);
+
+        for (const bool causal : {true, false})
+        {
+            const std::string tag = "seq " + std::to_string(seq) + (causal ? " causal" : " 双向");
+            const nn::Tensor ph[] = {K.host, V.host, Pv.host, Rv.host, A0.host, B0.host, Bnd.host};
+            const auto rec = EX_UNWRAP(record_kernel(
+                ph, {}, 0,
+                [&](nn::ComputeEngine& r)
+                {
+                    return r.scan_prefix_outer(K.host, V.host, Pv.host, Rv.host, A0.host, B0.host,
+                                               true, dk, heads, causal, Bnd.host, true);
+                }));
+            const nn::Tensor pl[] = {K.live, V.live, Pv.live, Rv.live, A0.live, B0.live, Bnd.live};
+            const auto planned = replay(engine, rec, pl).front();
+            const auto direct = EX_UNWRAP(engine.scan_prefix_outer(K.live, V.live, Pv.live, Rv.live,
+                                                                   A0.live, B0.live, true, dk,
+                                                                   heads, causal, Bnd.live, true));
+            require_bits(engine, planned, direct, "scan_prefix 重放 " + tag);
+            std::vector<float> want(rows * 5 * seq);
+            scan_prefix_ref(host_K, host_V, host_P, host_R, host_A0, host_B0, true, dk, heads,
+                            causal, bnd, true, seq, rows, want);
+            require_near_values(engine, direct, want, "scan_prefix 参考 " + tag);
+        }
+
+        // 无初始状态：has_state=false 时运行态从零开始（传 (1,1) dummy）。
+        // 两条不同的 (1,1) dummy：同一个张量不能绑定两个槽（aliased bindings）。
+        const auto dummy0 = make_witness(engine, 1, 1, 0.f, 0.f);
+        const auto dummy1 = make_witness(engine, 1, 1, 0.f, 0.f);
+        const nn::Tensor dh[] = {K.host,      V.host,      Pv.host, Rv.host,
+                                 dummy0.host, dummy1.host, Bnd.host};
+        const auto rec0 =
+            EX_UNWRAP(record_kernel(dh, {}, 0,
+                                    [&](nn::ComputeEngine& r)
+                                    {
+                                        return r.scan_prefix_outer(K.host, V.host, Pv.host, Rv.host,
+                                                                   dummy0.host, dummy1.host, false,
+                                                                   dk, heads, true, Bnd.host, true);
+                                    }));
+        const nn::Tensor dl[] = {K.live,      V.live,      Pv.live, Rv.live,
+                                 dummy0.live, dummy1.live, Bnd.live};
+        const auto planned0 = replay(engine, rec0, dl).front();
+        const auto direct0 = EX_UNWRAP(engine.scan_prefix_outer(K.live, V.live, Pv.live, Rv.live,
+                                                                dummy0.live, dummy1.live, false, dk,
+                                                                heads, true, Bnd.live, true));
+        require_bits(engine, planned0, direct0,
+                     "scan_prefix 重放 无初始状态 seq " + std::to_string(seq));
+        std::vector<float> want0(rows * 5 * seq);
+        scan_prefix_ref(host_K, host_V, host_P, host_R, host_A0, host_B0, false, dk, heads, true,
+                        bnd, true, seq, rows, want0);
+        require_near_values(engine, direct0, want0,
+                            "scan_prefix 参考 无初始状态 seq " + std::to_string(seq));
+
+        // 共享参数：P 与 R 是同一条存储（计划里读槽重复）。
+        // 同一张量只作为一绑定出现：读槽重复由录制器自己记录。
+        const nn::Tensor sh[] = {K.host, V.host, Pv.host, A0.host, B0.host, Bnd.host};
+        const auto rec_share =
+            EX_UNWRAP(record_kernel(sh, {}, 0,
+                                    [&](nn::ComputeEngine& r)
+                                    {
+                                        return r.scan_prefix_outer(K.host, V.host, Pv.host, Pv.host,
+                                                                   A0.host, B0.host, true, dk,
+                                                                   heads, true, Bnd.host, true);
+                                    }));
+        const nn::Tensor sl[] = {K.live, V.live, Pv.live, A0.live, B0.live, Bnd.live};
+        require_bits(
+            engine, replay(engine, rec_share, sl).front(),
+            EX_UNWRAP(engine.scan_prefix_outer(K.live, V.live, Pv.live, Pv.live, A0.live, B0.live,
+                                               true, dk, heads, true, Bnd.live, true)),
+            "scan_prefix 重放 P≡R seq " + std::to_string(seq));
+
+        // 后缀扫描：反向顺序 + 文档边界 + 跨位置状态。
+        const auto D = make_witness(engine, rows * dk, seq, 0.05f, 0.004f);
+        for (const bool causal : {true, false})
+        {
+            const std::string tag = "seq " + std::to_string(seq) + (causal ? " causal" : " 双向");
+            const nn::Tensor sh2[] = {D.host, Pv.host, Rv.host, Bnd.host};
+            const auto rec = EX_UNWRAP(record_kernel(sh2, {}, 0,
+                                                     [&](nn::ComputeEngine& r)
+                                                     {
+                                                         return r.scan_suffix_outer(
+                                                             D.host, Pv.host, Rv.host, dk, heads,
+                                                             causal, Bnd.host, true);
+                                                     }));
+            const nn::Tensor sl2[] = {D.live, Pv.live, Rv.live, Bnd.live};
+            const auto planned = replay(engine, rec, sl2).front();
+            const auto direct = EX_UNWRAP(engine.scan_suffix_outer(D.live, Pv.live, Rv.live, dk,
+                                                                   heads, causal, Bnd.live, true));
+            require_bits(engine, planned, direct, "scan_suffix 重放 " + tag);
+            std::vector<float> want(rows * 3 * seq);
+            scan_suffix_ref(read_back(engine, D.live), host_P, host_R, dk, heads, causal, bnd, true,
+                            seq, rows, want);
+            require_near_values(engine, direct, want, "scan_suffix 参考 " + tag);
+        }
+
+        // 逐列外积：带/不带行内尺度。
+        const auto Sscale = make_witness(engine, rows, seq, 0.9f, -0.008f);
+        for (const bool has_scale : {true, false})
+        {
+            const std::string tag =
+                std::string(has_scale ? "带尺度" : "无尺度") + " seq " + std::to_string(seq);
+            const nn::Tensor oh[] = {Pv.host, Rv.host, Sscale.host};
+            const auto rec = EX_UNWRAP(record_kernel(
+                oh, {}, 0, [&](nn::ComputeEngine& r)
+                { return r.outer_col(Pv.host, Rv.host, Sscale.host, dk, has_scale); }));
+            const nn::Tensor ol[] = {Pv.live, Rv.live, Sscale.live};
+            const auto planned = replay(engine, rec, ol).front();
+            const auto direct =
+                EX_UNWRAP(engine.outer_col(Pv.live, Rv.live, Sscale.live, dk, has_scale));
+            require_bits(engine, planned, direct, "outer_col 重放 " + tag);
+            std::vector<float> want(rows * dk * seq);
+            outer_col_ref(host_P, host_R, read_back(engine, Sscale.live), dk, has_scale, seq, rows,
+                          want);
+            require_near_values(engine, direct, want, "outer_col 参考 " + tag);
+        }
+    }
+}
+
+// ── [10] 批次 4 的录制期拒绝 ──────────────────────────────────────────────
+void section_rejections4()
+{
+    std::puts("── [10] 批次 4 录制期拒绝");
+    constexpr std::size_t dk = 3, heads = 2;
+    const auto K = make_tensor(*g_host, 12, 5);
+    const auto bad_rows = make_tensor(*g_host, 11, 5);
+    const auto bnd = make_tensor(*g_host, 1, 8);
+    const auto a0 = make_tensor(*g_host, heads * dk, dk);
+    require_rejected(
+        [&]
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            const nn::Tensor in[] = {bad_rows, bad_rows, bad_rows, bad_rows, a0, a0, bnd};
+            if (!rec->begin_kernel(in, {}, 0)) return false;
+            // 11 行不能被 H*dk=6 整除。
+            return bool(rec->scan_prefix_outer(bad_rows, bad_rows, bad_rows, bad_rows, a0, a0, true,
+                                               dk, heads, true, bnd, true));
+        },
+        "scan_prefix 行数不被 H*dk 整除");
+    require_rejected(
+        [&]
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            const nn::Tensor in[] = {K, K, K, K, a0, a0, bnd};
+            if (!rec->begin_kernel(in, {}, 0)) return false;
+            // boundary 必须是 (1, B*seq) = (1, 2*5) = (1,10)，这里给 8。
+            return bool(
+                rec->scan_prefix_outer(K, K, K, K, a0, a0, true, dk, heads, true, bnd, true));
+        },
+        "scan_prefix boundary 不是 (1, B*seq)");
+    require_rejected(
+        [&]
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            const nn::Tensor in[] = {K, K, K, bnd};
+            if (!rec->begin_kernel(in, {}, 0)) return false;
+            // D 必须是 (B*H*dk*dk, seq) = (36,5)，这里用 (12,5)。
+            return bool(rec->scan_suffix_outer(K, K, K, dk, heads, true, bnd, true));
+        },
+        "scan_suffix D 行数不是 B*H*dk*dk");
+    require_rejected(
+        [&]
+        {
+            auto rec = std::make_shared<nn::ModelRecorder>();
+            const nn::Tensor in[] = {K, K, K};
+            if (!rec->begin_kernel(in, {}, 0)) return false;
+            // 12 行不能被 dk=5 整除。
+            return bool(rec->outer_col(K, K, K, 5, true));
+        },
+        "outer_col 行数不被 dk 整除");
+}
+
 // ── [7] 诊断：直接原语 vs 前端表达式（不作通过判据）──────────────────────
 void report_expression_relation(nn::ComputeEngine& engine)
 {
@@ -738,6 +1134,8 @@ int main(int argc, char** argv)
     section_rejections2();
     section_window(*engine);
     section_rejections3();
+    section_scan(*engine);
+    section_rejections4();
     report_expression_relation(*engine);
     if (g_fail != 0)
     {
