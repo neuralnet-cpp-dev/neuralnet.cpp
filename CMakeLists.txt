@@ -1393,11 +1393,17 @@ endif()
 install(TARGETS ${NN_APP_TARGETS} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # ── 测试 / 验证目标 ────────────────────────────────────────────────────
-# 构建门 = (NN_BUILD_APPS OR NN_ENABLE_TESTS)：默认（顶层工程 NN_BUILD_APPS=ON）
-#   就把全部回归可执行文件编出来，方便本地**直接跑**（无需每次重配）；
-#   `-DNN_ENABLE_TESTS=OFF -DNN_BUILD_APPS=OFF` 才是"纯库、零测试产物"。
-# （ctest 注册另算，见下方 NN_ENABLE_TESTS 门——只编不注册 = 本地手跑。）
-if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
+# 构建门 = **NN_ENABLE_TESTS**（编译门与注册门合一，2026-12 性能口径变更）。
+# 变更原因（实测）：本库是 header-only + 模板，每个可执行文件都要独立做一次
+#   全库 -O3 codegen（thin LTO 把它整体推到链接期，单 exe 链接数十秒）。旧门
+#   `NN_BUILD_APPS OR NN_ENABLE_TESTS` 让默认（顶层 NN_BUILD_APPS=ON）也把
+#   ~71 个测试程序全部编出来 —— 改一行公共头就要 84 次全库 codegen，占掉
+#   "改公共头"墙钟的绝大部分。
+# 现在的口径：`release`（tests OFF）= 只编 13 个 app，日常改动循环走它；
+#   需要跑测试时用 `dev`（tests ON）或 `ninja <某个测试目标>` 单个构建。
+# 旧的"只编不注册（NN_BUILD_APPS=ON + NN_ENABLE_TESTS=OFF + 手工跑）"不再
+#   成立——直接开 NN_ENABLE_TESTS 而不跑 ctest 即可，等价且少一个组合。
+if(NN_ENABLE_TESTS)
 
     # ══════════════════════════════════════════════════════════════════════
     # 测试目标（19 个，按功能域分组合并）
@@ -1537,9 +1543,9 @@ if(NN_BUILD_APPS OR NN_ENABLE_TESTS)
 
     # -- P2a: TrainingSession (Model + Optimizer 同生共死, docs/internal/29) --
     nn_add_test_target(training_session_test)
-    if(NN_ENABLE_TESTS OR NN_ENABLE_PROBES)
-        nn_add_test_target(step_graph_test)
-    endif()
+    # step_graph_test 的轨迹导入依赖探针门（NN_STEP_TRACE），但 `probes` preset
+    # 继承 dev 已带 NN_ENABLE_TESTS=ON，故无需在此重复判 NN_ENABLE_PROBES。
+    nn_add_test_target(step_graph_test)
 
     # ── RL 公共基础：有序 tensor schema / 具名张量 / 梯度包（docs/internal/31 §3）
     nn_add_test_target(tensor_schema_test)

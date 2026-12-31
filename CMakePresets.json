@@ -24,13 +24,13 @@
       "name": "release",
       "inherits": "base",
       "displayName": "Release（本机最优）",
-      "description": "日常开发/跑应用：-O3 -funroll-loops -march=native + ccache（模块消费方 TU 自动绕开 launcher）。产物只保证能在本机同代 CPU 上跑（换机/分发用 portable）。对应 AGENTS『cmake -B build -G Ninja』。"
+      "description": "日常开发/跑应用：-O3 -funroll-loops -march=native + ccache（模块消费方 TU 自动绕开 launcher）。**只编 13 个 app，不编测试程序**（2026-12 起测试目标的编译门 = NN_ENABLE_TESTS）——改公共头的重编重链循环走这个 preset。产物只保证能在本机同代 CPU 上跑（换机/分发用 portable）。对应 AGENTS『cmake -B build -G Ninja』。"
     },
     {
       "name": "dev",
       "inherits": "release",
       "displayName": "Release + 测试",
-      "description": "本仓开发主用：在 release 基础上打开 NN_ENABLE_TESTS（build/ 下生成全部 *_test/gradcheck，并注册 ctest）。对应 AGENTS『-DNN_ENABLE_TESTS=ON && ctest』。",
+      "description": "本仓开发主用：在 release 基础上打开 NN_ENABLE_TESTS（**编译 + 注册**全部 *_test/gradcheck 到 ctest）。跑整仓测试用这个；日常改一行只想编一个目标时用 `ninja <目标名>`。对应 AGENTS『-DNN_ENABLE_TESTS=ON && ctest』。",
       "cacheVariables": {
         "NN_ENABLE_TESTS": "ON"
       }
